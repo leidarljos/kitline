@@ -23,11 +23,14 @@ git config user.name "Rohit Goswami"
 git config commit.gpgsign false
 git commit --allow-empty -m "init"
 kitline triage . --trunk main --out plan.org
+kitline triage verify plan.org
 kitline stamp -m "subject line" > msg.txt
 git commit --allow-empty -F msg.txt
 kitline track HEAD
-kitline triage verify plan.org
 #+end_src
 
-stamp prints a message carrying Kitline-Change. Commit that message, then
-track prints the id. verify re-checks every DROP row.
+verify re-checks every DROP row, parent-before-child order, cited
+commits, each branch tip, the ahead and behind counts, and the snapshot.
+=#+include= and =#+exclude= select the heads in that snapshot.
+stamp prints a message carrying Kitline-Change. Commit that message,
+then track prints the id.

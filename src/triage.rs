@@ -7,8 +7,12 @@
 //! grouped into stacks: a head whose tip contains another head is stacked
 //! on it. ORDER lists parents first, which is the land sequence.
 //! Rows use full ref names. Git commands take the commit sha.
-//! `triage verify` re-reads that ref and re-runs each DROP check.
+//! `triage verify` re-reads each ref and re-runs each DROP check.
 //! It rejects an ORDER that lists a parent after its child.
+//! Each cited sha has to peel to a commit, the recorded tip has to
+//! match that ref, and ahead, behind, and the snapshot have to match
+//! the repo. The snapshot covers the heads selected by `#+include`
+//! and `#+exclude`. Empty lists select every head.
 
 use crate::gitutil;
 use clap::Parser;
@@ -246,7 +250,16 @@ fn plan(cli: &TriageCli) -> Result<(), String> {
         rows.push(classify(&ctx, head, kept, &mut patches)?);
     }
     let land = land_plan(&bare, &rows)?;
-    let mut text = render(&repo, &cli.trunk, &cli.remote, &trunk_sha, &snap, &rows)?;
+    let mut text = render(
+        &repo,
+        &cli.trunk,
+        &cli.remote,
+        &trunk_sha,
+        &cli.include,
+        &cli.exclude,
+        &snap,
+        &rows,
+    )?;
     text.push_str(&land.text);
     write_text(&cli.out, &text)?;
     for bucket in [
@@ -270,13 +283,13 @@ fn plan(cli: &TriageCli) -> Result<(), String> {
 
 fn verify(path: &Path) -> Result<(), String> {
     let text = fs::read_to_string(path).map_err(|e| format!("bad plan: {e}"))?;
-    let (repo, trunk, remote, drops) = parse_drops(&text)?;
-    require_full_history(&repo)?;
+    let plan = parse_plan(&text)?;
+    require_full_history(&plan.repo)?;
     let scratch = scratch_dir()?;
     let bare = scratch.path.join("bare.git");
-    clone_bare(&repo, &bare)?;
-    let trunk_ref = trunk_ref(&bare, &trunk, &remote)?;
-    let trunk_sha = trunk_tip(&bare, &trunk, &remote)?;
+    clone_bare(&plan.repo, &bare)?;
+    let trunk_ref = trunk_ref(&bare, &plan.trunk, &plan.remote)?;
+    let trunk_sha = trunk_tip(&bare, &plan.trunk, &plan.remote)?;
     let trunk_tree = git_ok(
         &bare,
         &[
@@ -294,7 +307,7 @@ fn verify(path: &Path) -> Result<(), String> {
     };
     let mut failed = Vec::new();
     let mut patches = PatchCache::new();
-    for row in &drops {
+    for row in &plan.drops {
         if row.grade != row.check || row.check.is_empty() {
             failed.push(format!("drop does not hold: {}", escape_cell(&row.branch)));
             continue;
@@ -304,8 +317,7 @@ fn verify(path: &Path) -> Result<(), String> {
             failed.push(format!("drop does not hold: {}", escape_cell(&row.branch)));
             continue;
         }
-        // Re-read the live tip of the full ref. The sha in the plan is only
-        // the evidence from plan time.
+        // Grade uses the live tip. The sha cell has to name that tip too.
         let live = live_sha(&bare, &full)?;
         let holds = check_holds(&ctx, &live, &row.check, &mut patches)?;
         if !holds {
@@ -313,6 +325,7 @@ fn verify(path: &Path) -> Result<(), String> {
         }
     }
     order_holds(&bare, &text, &mut failed)?;
+    repo_holds(&bare, &trunk_ref, &trunk_sha, &plan, &mut failed)?;
     if failed.is_empty() {
         Ok(())
     } else {
@@ -540,11 +553,14 @@ fn join_list(items: &[String]) -> String {
     items.join(",")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render(
     repo: &Path,
     trunk: &str,
     remote: &str,
     trunk_sha: &str,
+    include: &[String],
+    exclude: &[String],
     snap: &str,
     rows: &[Row],
 ) -> Result<String, String> {
@@ -561,6 +577,8 @@ fn render(
     buf.push_str(&format!("#+trunk: {}\n", escape_cell(trunk.as_bytes())));
     buf.push_str(&format!("#+remote: {}\n", escape_cell(remote.as_bytes())));
     buf.push_str(&format!("#+trunk_sha: {trunk_sha}\n"));
+    push_globs(&mut buf, "include", include);
+    push_globs(&mut buf, "exclude", exclude);
     buf.push_str(&format!("#+snapshot: {snap}\n"));
     buf.push_str(&format!("#+version: {}\n", env!("CARGO_PKG_VERSION")));
     for bucket in [
@@ -651,13 +669,39 @@ fn data_row(row: &Row) -> String {
     s
 }
 
-fn parse_drops(text: &str) -> Result<(PathBuf, String, String, Vec<DropRow>), String> {
+struct PlanRow {
+    branch: Vec<u8>,
+    sha: String,
+    base: String,
+    ahead: String,
+    behind: String,
+    dropped: String,
+}
+
+struct Parsed {
+    repo: PathBuf,
+    trunk: String,
+    remote: String,
+    trunk_sha: String,
+    snapshot: String,
+    include: Vec<String>,
+    exclude: Vec<String>,
+    drops: Vec<DropRow>,
+    rows: Vec<PlanRow>,
+}
+
+fn parse_plan(text: &str) -> Result<Parsed, String> {
     let mut repo = String::new();
     let mut trunk = String::new();
     let mut remote = String::from("origin");
+    let mut trunk_sha = String::new();
+    let mut snapshot = String::new();
+    let mut include = Vec::new();
+    let mut exclude = Vec::new();
     let mut section = String::new();
     let mut header: Vec<String> = Vec::new();
     let mut drops = Vec::new();
+    let mut rows = Vec::new();
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("#+") {
             if let Some((key, value)) = rest.split_once(':') {
@@ -668,6 +712,10 @@ fn parse_drops(text: &str) -> Result<(PathBuf, String, String, Vec<DropRow>), St
                     "repo" => repo = header_text(value)?,
                     "trunk" => trunk = header_text(value)?,
                     "remote" => remote = header_text(value)?,
+                    "trunk_sha" => trunk_sha = header_text(value)?,
+                    "snapshot" => snapshot = header_text(value)?,
+                    "include" => include.push(header_text(value)?),
+                    "exclude" => exclude.push(header_text(value)?),
                     _ => {}
                 }
             }
@@ -678,7 +726,7 @@ fn parse_drops(text: &str) -> Result<(PathBuf, String, String, Vec<DropRow>), St
             header.clear();
             continue;
         }
-        if section != "DROP" || !line.starts_with('|') {
+        if !line.starts_with('|') {
             continue;
         }
         let cells = cells(line);
@@ -692,6 +740,11 @@ fn parse_drops(text: &str) -> Result<(PathBuf, String, String, Vec<DropRow>), St
         let mut branch = Vec::new();
         let mut grade = String::new();
         let mut check = String::new();
+        let mut sha = String::new();
+        let mut base = String::new();
+        let mut ahead = String::new();
+        let mut behind = String::new();
+        let mut dropped = String::new();
         for (i, cell) in cells.iter().enumerate() {
             let Some(name) = header.get(i) else {
                 continue;
@@ -700,22 +753,163 @@ fn parse_drops(text: &str) -> Result<(PathBuf, String, String, Vec<DropRow>), St
                 "branch" => branch = unescape_cell(cell)?,
                 "grade" => grade = cell_string(cell)?,
                 "check" => check = cell_string(cell)?,
+                "sha" => sha = cell_string(cell)?,
+                "base" => base = cell_string(cell)?,
+                "ahead" => ahead = cell_string(cell)?,
+                "behind" => behind = cell_string(cell)?,
+                "dropped" => dropped = cell_string(cell)?,
                 _ => {}
             }
         }
         if branch.is_empty() {
-            return Err("DROP row has no branch".into());
+            if section == "DROP" {
+                return Err("DROP row has no branch".into());
+            }
+            return Err("row has no branch".into());
         }
-        drops.push(DropRow {
+        if section == "DROP" {
+            drops.push(DropRow {
+                branch: branch.clone(),
+                grade,
+                check,
+            });
+        }
+        rows.push(PlanRow {
             branch,
-            grade,
-            check,
+            sha,
+            base,
+            ahead,
+            behind,
+            dropped,
         });
     }
     if repo.is_empty() || trunk.is_empty() {
         return Err("plan is missing repo or trunk".into());
     }
-    Ok((PathBuf::from(repo), trunk, remote, drops))
+    Ok(Parsed {
+        repo: PathBuf::from(repo),
+        trunk,
+        remote,
+        trunk_sha,
+        snapshot,
+        include,
+        exclude,
+        drops,
+        rows,
+    })
+}
+
+fn push_globs(buf: &mut String, key: &str, globs: &[String]) {
+    for pat in globs {
+        buf.push_str(&format!("#+{key}: {}\n", escape_cell(pat.as_bytes())));
+    }
+}
+
+fn plan_repo(field: &str, branch: &str, plan: &str, repo: &str) -> String {
+    if branch.is_empty() {
+        format!("{field}: plan {plan} repo {repo}")
+    } else {
+        format!("{field} {branch}: plan {plan} repo {repo}")
+    }
+}
+
+fn same_count(plan: &str, repo: u64) -> bool {
+    plan.parse::<u64>().ok() == Some(repo)
+}
+
+/// A full hex string passes `rev-parse --verify` on its own.
+/// `^{commit}` requires the object to peel to a commit.
+fn commit_oid(repo: &Path, sha: &str) -> Option<String> {
+    if sha.is_empty() || sha.bytes().any(|b| b == b'\n' || b == b'\r') {
+        return None;
+    }
+    let spec = format!("{sha}^{{commit}}");
+    let out = gitutil::git(
+        repo,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &spec,
+        ],
+    );
+    if out.status != 0 {
+        return None;
+    }
+    let got = out.stdout.trim();
+    if got == sha {
+        Some(got.to_string())
+    } else {
+        None
+    }
+}
+
+fn repo_holds(
+    repo: &Path,
+    trunk_ref: &[u8],
+    trunk_sha: &str,
+    plan: &Parsed,
+    failed: &mut Vec<String>,
+) -> Result<(), String> {
+    if plan.trunk_sha != trunk_sha {
+        failed.push(plan_repo("trunk_sha", "", &plan.trunk_sha, trunk_sha));
+    } else if !plan.trunk_sha.is_empty() && commit_oid(repo, &plan.trunk_sha).is_none() {
+        failed.push(plan_repo("trunk_sha", "", &plan.trunk_sha, "unresolved"));
+    }
+    // The globs stored on `#+include` and `#+exclude`. Empty lists select every head.
+    let heads = selected_heads(repo, trunk_ref, &plan.include, &plan.exclude)?;
+    let live_snap = snapshot(&heads);
+    if plan.snapshot != live_snap {
+        failed.push(plan_repo("snapshot", "", &plan.snapshot, &live_snap));
+    }
+    for row in &plan.rows {
+        let branch = escape_cell(&row.branch);
+        let full = head_ref(&row.branch);
+        if branch_exists(repo, &full)? {
+            let tip = live_sha(repo, &full)?;
+            if row.sha != tip {
+                failed.push(plan_repo("sha", &branch, &row.sha, &tip));
+            } else if commit_oid(repo, &row.sha).is_none() {
+                failed.push(plan_repo("sha", &branch, &row.sha, "unresolved"));
+            }
+            match gitutil::ahead_behind(repo, trunk_sha, &tip) {
+                Some((ahead, behind)) => {
+                    if !same_count(&row.ahead, ahead) {
+                        failed.push(plan_repo("ahead", &branch, &row.ahead, &ahead.to_string()));
+                    }
+                    if !same_count(&row.behind, behind) {
+                        failed.push(plan_repo(
+                            "behind",
+                            &branch,
+                            &row.behind,
+                            &behind.to_string(),
+                        ));
+                    }
+                }
+                None => {
+                    failed.push(plan_repo("ahead", &branch, &row.ahead, "unresolved"));
+                    failed.push(plan_repo("behind", &branch, &row.behind, "unresolved"));
+                }
+            }
+        } else {
+            failed.push(plan_repo("sha", &branch, &row.sha, "unresolved"));
+            failed.push(plan_repo("ahead", &branch, &row.ahead, "unresolved"));
+            failed.push(plan_repo("behind", &branch, &row.behind, "unresolved"));
+        }
+        if !row.base.is_empty() && commit_oid(repo, &row.base).is_none() {
+            failed.push(plan_repo("base", &branch, &row.base, "unresolved"));
+        }
+        for part in row.dropped.split(',') {
+            if part.is_empty() {
+                continue;
+            }
+            if commit_oid(repo, part).is_none() {
+                failed.push(plan_repo("dropped", &branch, part, "unresolved"));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn parse_order(text: &str) -> Result<Vec<Vec<u8>>, String> {
