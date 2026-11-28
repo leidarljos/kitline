@@ -112,38 +112,14 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Rewrite matches the EasyBuild 5.4.2 rpath wrapper line
+      - name: Rewrite matches the EasyBuild 5.4.0 and 5.4.2 rpath wrappers
         shell: bash
         run: |
           set -euo pipefail
-          root=$(mktemp -d)
-          mkdir -p "$root/gcc_wrapper"
-          # Verbatim lines 62 and 67 of
-          # easybuild/scripts/rpath_wrapper_template.sh.in
-          # at tag easybuild-framework-v5.4.2.
-          cat > "$root/gcc_wrapper/gcc" << 'EOF'
-          log "$PYTHON_EXE ${PYTHON_OPTIONS} $RPATH_ARGS_PY '$CMD' '%(rpath_filter)s' '%(rpath_include)s' $*"
-          readarray -d '' -t CMD_ARGS < <( "$PYTHON_EXE" ${PYTHON_OPTIONS} "$RPATH_ARGS_PY" "$CMD" '%(rpath_filter)s' '%(rpath_include)s' "$@" )
-          EOF
-          filter='/lib.*,/usr.*,/tmp/.*,.*/\.\./.*,/workspace/target/.*'
-          out=$(python3 .github/scripts/eessi-rpath-filter.py "$root" "$filter")
-          printf '%s\n' "$out"
-          test "$out" = "rewrote 1 rpath wrappers"
-          cat > "$root/expected" << 'EOF'
-          log "$PYTHON_EXE ${PYTHON_OPTIONS} $RPATH_ARGS_PY '$CMD' '%(rpath_filter)s' '%(rpath_include)s' $*"
-          readarray -d '' -t CMD_ARGS < <( "$PYTHON_EXE" ${PYTHON_OPTIONS} "$RPATH_ARGS_PY" "$CMD" '%(rpath_filter)s,/lib.*,/usr.*,/tmp/.*,.*/\.\./.*,/workspace/target/.*' '%(rpath_include)s' "$@" )
-          EOF
-          diff -u "$root/expected" "$root/gcc_wrapper/gcc"
-          old=$(mktemp -d)
-          mkdir -p "$old/gcc_wrapper"
-          cat > "$old/gcc_wrapper/gcc" << 'EOF'
-          rpath_args.py $CMD '/lib.*,/usr.*'
-          EOF
-          if python3 .github/scripts/eessi-rpath-filter.py "$old" '/tmp/.*' 2>"$old/err"; then
-            printf '%s\n' "the 5.4.0 call was treated as the 5.4.2 wrapper" >&2
-            exit 1
-          fi
-          grep -F -q "no rpath wrapper was rewritten" "$old/err"
+          # Render rpath_wrapper_template.sh.in the way prepare_rpath_wrappers
+          # does, for the 5.4.0 form (also 5.3.1) and the 5.4.2 form (also
+          # 5.4.1). A wrapper that matches neither form still fails closed.
+          python3 .github/scripts/eessi-rpath-selftest.py
 
       - uses: EESSI/github-action-eessi@834df09f7d60de47f10a7cbf59b470d69b9e2852 # v3.4.0
         with:
@@ -178,11 +154,13 @@ jobs:
           case "$(command -v gcc)" in *rpath_wrappers*) ;; *) echo "gcc is not the RPATH wrapper" >&2; exit 1 ;; esac
           unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS RUSTC_WRAPPER
           export CFLAGS=-O2 CXXFLAGS=-O2
-          # The shipped wrapper passes a filter that was baked in when
-          # EESSI built the module. It does not read EASYBUILD_RPATH_FILTER.
-          # EasyBuild 5.4.2's rpath_wrapper_template.sh.in calls
-          # "$RPATH_ARGS_PY" "$CMD" with the filter and the include as
-          # two single-quoted arguments. rpath_args.py turns every
+          # buildenv/default-foss-2026.1 was written by EasyBuild 5.4.0.
+          # That template calls
+          # $PYTHON_EXE -E -O -s -S <rpath_args.py> $CMD '<filter>' '<include>' "$@".
+          # EasyBuild 5.4.1 and 5.4.2 call
+          # "$RPATH_ARGS_PY" "$CMD" '<filter>' '<include>' "$@".
+          # The wrapper does not read EASYBUILD_RPATH_FILTER. rpath_args.py
+          # reads the filter from its second argument and turns every
           # absolute -L and LIBRARY_PATH entry into -rpath unless the
           # filter matches. Rust 1.95.0 passes -L $tmpdir/raw-dylibs.
           # GCC passes the same library directories as lib/../lib64.
@@ -207,7 +185,15 @@ jobs:
           mkdir -p "$RUNNER_TEMP/eessi-rpath"
           cp -a "$src" "$dst"
           chmod -R u+w "$dst"
-          python3 .github/scripts/eessi-rpath-filter.py "$dst" "$EASYBUILD_RPATH_FILTER"
+          out=$(python3 .github/scripts/eessi-rpath-filter.py "$dst" "$EASYBUILD_RPATH_FILTER")
+          printf '%s\n' "$out"
+          case "$out" in
+            *"exactly one known form matched in every wrapper"*) ;;
+            *)
+              echo "rpath rewrite did not match exactly one known form in every wrapper" >&2
+              exit 1
+              ;;
+          esac
           hash -r
           for d in "$dst"/*_wrapper; do
             if [ ! -d "$d" ]; then
@@ -222,7 +208,6 @@ jobs:
             "$dst"/*) ;;
             *) echo "gcc is not the filtered RPATH wrapper" >&2; exit 1 ;;
           esac
-          grep -F -q '"$RPATH_ARGS_PY" "$CMD"' "$dst/gcc_wrapper/gcc"
           grep -F -q '/tmp/.*' "$dst/gcc_wrapper/gcc"
           grep -F -q "$target_re" "$dst/gcc_wrapper/gcc"
           host=$(rustc -vV | sed -n 's/^host: //p')
@@ -495,8 +480,11 @@ jobs:
           path: ${{ runner.temp }}/kitline-${{ matrix.arch }}-linux-eessi-2026.06
           if-no-files-found: error
 
-  # publish waits for eessi. A failed eessi job still publishes the musl
-  # and macOS assets. A failed build does not, and a cancelled run does not.
+  # publish does not require the eessi job to succeed, so the musl
+  # release is not held for CVMFS. A failed or skipped eessi job still
+  # publishes the musl and macOS assets. Each missing EESSI asset is
+  # named in a notice and left out of SHA256SUMS. A failed build does
+  # not publish, and a cancelled run does not.
   publish:
     needs: [build, eessi]
     if: "${{ !cancelled() && needs.build.result == 'success' }}"
@@ -523,6 +511,14 @@ jobs:
           test -f kitline-aarch64-unknown-linux-musl
           test -f kitline-x86_64-apple-darwin
           test -f kitline-aarch64-apple-darwin
+          for f in \
+            kitline-aarch64-linux-eessi-2026.06 \
+            kitline-x86_64-linux-eessi-2026.06
+          do
+            if [ ! -f "$f" ]; then
+              printf 'notice: missing EESSI asset %s\n' "$f"
+            fi
+          done
           set --
           for f in \
             kitline-aarch64-apple-darwin \

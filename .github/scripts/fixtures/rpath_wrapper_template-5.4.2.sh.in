@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+##
+# Copyright 2016-2026 Ghent University
+#
+# This file is part of EasyBuild,
+# originally created by the HPC team of Ghent University (http://ugent.be/hpc/en),
+# with support of Ghent University (http://ugent.be/hpc),
+# the Flemish Supercomputer Centre (VSC) (https://www.vscentrum.be),
+# Flemish Research Foundation (FWO) (http://www.fwo.be/en)
+# and the Department of Economy, Science and Innovation (EWI) (http://www.ewi-vlaanderen.be/en).
+#
+# https://github.com/easybuilders/easybuild
+#
+# EasyBuild is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation v2.
+#
+# EasyBuild is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with EasyBuild.  If not, see <http://www.gnu.org/licenses/>.
+##
+
+# Template wrapper script for compiler/linker commands,
+# which calls out to a Python script (rpath_args.py) to preprocess
+# the list of command line arguments, injecting -rpath flags, etc.,
+# before actually calling the original compiler/linker command.
+#
+# author: Kenneth Hoste (HPC-UGent)
+# author: Alexander Grund (TU Dresden)
+
+set -e
+
+# logging function
+function log {
+    # escape percent signs, since this is a template script
+    # that will templated using Python string templating
+    echo "($$) [$(date "+%%Y-%%m-%%d %%H:%%M:%%S")] $1" >> '%(rpath_wrapper_log)s'
+}
+
+# command name
+CMD=$(basename "$0")
+# Path to directory containing this script.
+# $TOPDIR is not used in this template script, but Toolchain.prepare_rpath_wrappers assumes it is set
+# so it can be used as an anchor to determine the path to the rpath_args.py script
+TOPDIR=$(dirname "$0")
+
+log "found CMD: $CMD | original command: %(orig_cmd)s | orig args: $*)"
+
+PYTHON_EXE='%(python)s'
+RPATH_ARGS_PY=%(rpath_args_py)s
+
+# rpath_args.py script spits out NULL-separated arguments to be passed to the wrapped command;
+# options for 'python' command (see https://docs.python.org/3/using/cmdline.html#miscellaneous-options)
+# * -I: isolated mode: ignore all $PYTHON* environment variables (like $PYTHONPATH) and user site-packages directory
+# * -O: run Python in optimized mode (remove asserts, ignore stuff under __debug__ guard);
+# * -S: disable the import of the module site and the site-dependent manipulations of sys.path that it entails;
+PYTHON_OPTIONS="-I -O -S"
+log "$PYTHON_EXE ${PYTHON_OPTIONS} $RPATH_ARGS_PY '$CMD' '%(rpath_filter)s' '%(rpath_include)s' $*"
+# use readarray to process output obtained from rpath_args.py script,
+# store resulting array in $CMD_ARGS;
+# -d '' specifies that splitting should be done by null character ('\0' in rpath_args.py),
+# -t specifies that delimiters themselves must be removed
+readarray -d '' -t CMD_ARGS < <( "$PYTHON_EXE" ${PYTHON_OPTIONS} "$RPATH_ARGS_PY" "$CMD" '%(rpath_filter)s' '%(rpath_include)s' "$@" )
+
+# exclude location of this wrapper from $PATH to avoid other potential wrappers calling this wrapper
+export PATH=$(echo "$PATH" | tr ':' '\n' | grep -v "^%(wrapper_dir)s$" | tr '\n' ':')
+
+# call original command with modified list of command line arguments
+log "running: %(orig_cmd)s ${CMD_ARGS[*]})"
+'%(orig_cmd)s' "${CMD_ARGS[@]}"

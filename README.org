@@ -19,11 +19,12 @@ that binary is the apple-darwin asset. Set KITLINE_INSTALL_DIR to
 choose a different directory. The musl asset is the portable Linux
 binary. It runs on a glibc host.
 
-The release also ships =kitline-x86_64-linux-eessi-2026.06= and
-=kitline-aarch64-linux-eessi-2026.06=. An EESSI asset needs
-=/cvmfs/software.eessi.io= mounted.
+=kitline-x86_64-linux-eessi-2026.06= and
+=kitline-aarch64-linux-eessi-2026.06= are best-effort. They are built
+when the EESSI job passes, and absent from SHA256SUMS otherwise. An
+EESSI asset needs =/cvmfs/software.eessi.io= mounted.
 
-Download an EESSI asset from the latest release.
+When that job passed, the assets are on the release.
 
 https://github.com/leidarljos/kitline/releases/latest/download/kitline-x86_64-linux-eessi-2026.06
 https://github.com/leidarljos/kitline/releases/latest/download/kitline-aarch64-linux-eessi-2026.06
