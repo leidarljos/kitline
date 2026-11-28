@@ -1,11 +1,15 @@
 #+title: Changelog
 #+options: toc:nil num:nil ^:{}
 
-* Unreleased
+* 0.1.2
 
 ** Added
 
 - =kitline-x86_64-linux-eessi-2026.06= and =kitline-aarch64-linux-eessi-2026.06= are best-effort assets for the EESSI 2026.06 generic tree. Each file is listed in SHA256SUMS when it is present, and left out when it is missing. One architecture can be present while the other is missing. A present file is on the release when the build job succeeded and the run was not cancelled. Each needs =/cvmfs/software.eessi.io= mounted. =install.sh= installs the musl asset on Linux and the apple-darwin asset on macOS.
+
+** Fixed
+
+- The release refuses a newline inside the baked EESSI rpath filter and leaves that wrapper unchanged
 
 * 0.1.1
 
