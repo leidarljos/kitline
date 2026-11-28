@@ -781,3 +781,435 @@ fn p22_verify_fails_after_drop_moves() {
     let err = String::from_utf8_lossy(&moved_repo.stderr);
     assert!(err.contains("refs/heads/v1"), "{err}");
 }
+
+const ABSENT_SHA: &str = "fd1b44617b7bc06ff5de74efa74f204f9e81367c";
+
+struct TopicPlan {
+    root: PathBuf,
+    plan: PathBuf,
+    text: String,
+    topic: String,
+    main_sha: String,
+    ahead: String,
+    behind: String,
+    snapshot: String,
+}
+
+fn verify_bin(plan: &Path) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_kitline"))
+        .args(["triage", "verify", plan.to_str().unwrap()])
+        .output()
+        .unwrap()
+}
+
+fn commit_empty(repo: &Path, msg: &str) {
+    git(repo, &["commit", "-q", "--allow-empty", "-m", msg]);
+}
+
+/// One topic commit on main. ahead is 1 and behind is 0.
+fn topic_plan() -> TopicPlan {
+    let root = tmp();
+    let repo = root.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["config", "user.email", "rgoswami@ieee.org"]);
+    git(&repo, &["config", "user.name", "Rohit Goswami"]);
+    git(&repo, &["config", "commit.gpgsign", "false"]);
+    git(&repo, &["config", "core.hooksPath", "/dev/null"]);
+    commit_empty(&repo, "root");
+    commit_empty(&repo, "main");
+    let main_sha = git(&repo, &["rev-parse", "HEAD"]);
+    git(&repo, &["checkout", "-q", "-b", "topic"]);
+    commit_empty(&repo, "topic");
+    let topic = git(&repo, &["rev-parse", "HEAD"]);
+    git(&repo, &["checkout", "-q", "main"]);
+    assert_ne!(topic, main_sha);
+
+    let plan = root.join("plan.org");
+    let ran = Command::new(env!("CARGO_BIN_EXE_kitline"))
+        .args([
+            "triage",
+            repo.to_str().unwrap(),
+            "--trunk",
+            "main",
+            "--out",
+            plan.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        ran.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    let text = fs::read_to_string(&plan).unwrap();
+    let fresh = verify_bin(&plan);
+    assert_eq!(
+        fresh.status.code(),
+        Some(0),
+        "fresh plan\n{}",
+        String::from_utf8_lossy(&fresh.stderr)
+    );
+    let parsed = parse(&text);
+    let row = parsed.rows.get("refs/heads/topic").expect(&text);
+    let ahead = row.get("ahead").unwrap().clone();
+    let behind = row.get("behind").unwrap().clone();
+    assert_eq!(row.get("sha").map(String::as_str), Some(topic.as_str()));
+    let counts = git(
+        &repo,
+        &[
+            "rev-list",
+            "--left-right",
+            "--count",
+            &format!("{main_sha}...{topic}"),
+        ],
+    );
+    let mut parts = counts.split_whitespace();
+    assert_eq!(parts.next(), Some(behind.as_str()));
+    assert_eq!(parts.next(), Some(ahead.as_str()));
+    assert_ne!(ahead, "99");
+    assert_ne!(behind, "7");
+    let snapshot = parsed.header.get("snapshot").unwrap().clone();
+    assert!(snapshot.starts_with("sha256:"));
+    TopicPlan {
+        root,
+        plan,
+        text,
+        topic,
+        main_sha,
+        ahead,
+        behind,
+        snapshot,
+    }
+}
+
+fn join_row(cells: &[String]) -> String {
+    let mut s = String::from("|");
+    for cell in cells {
+        s.push(' ');
+        s.push_str(cell);
+        s.push_str(" |");
+    }
+    s
+}
+
+fn set_cell(text: &str, branch: &str, column: &str, value: &str) -> String {
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let mut header: Vec<String> = Vec::new();
+    let mut found = false;
+    for line in &mut lines {
+        if line.starts_with("* ") {
+            header.clear();
+            continue;
+        }
+        if !line.starts_with('|') {
+            continue;
+        }
+        let got = cells(line);
+        if got.is_empty() || got.iter().all(|c| dash(c)) {
+            continue;
+        }
+        if header.is_empty() {
+            header = got;
+            continue;
+        }
+        let Some(bi) = header.iter().position(|h| h == "branch") else {
+            continue;
+        };
+        let Some(ci) = header.iter().position(|h| h == column) else {
+            continue;
+        };
+        if got.get(bi).map(String::as_str) != Some(branch) {
+            continue;
+        }
+        let mut next = got;
+        next[ci] = value.to_string();
+        *line = join_row(&next);
+        found = true;
+        break;
+    }
+    assert!(found, "no {column} cell for {branch}");
+    let mut out = lines.join("\n");
+    if text.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+fn set_header(text: &str, key: &str, value: &str) -> String {
+    let prefix = format!("#+{key}:");
+    let mut out = String::new();
+    let mut found = false;
+    for line in text.lines() {
+        if line.starts_with(&prefix) {
+            out.push_str(&format!("#+{key}: {value}"));
+            found = true;
+        } else {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    assert!(found, "no #+{key}");
+    if !text.ends_with('\n') {
+        out.pop();
+    }
+    out
+}
+
+fn assert_verify_names(plan: &Path, text: &str, needle: &str) {
+    fs::write(plan, text).unwrap();
+    let ran = verify_bin(plan);
+    let err = String::from_utf8_lossy(&ran.stderr);
+    assert_ne!(ran.status.code(), Some(0), "{err}");
+    assert!(err.contains(needle), "{err}");
+}
+
+#[test]
+fn verify_rejects_an_absent_branch_sha() {
+    let fix = topic_plan();
+    let object = Command::new("git")
+        .args(["cat-file", "-e", ABSENT_SHA])
+        .current_dir(fix.root.join("repo"))
+        .status()
+        .unwrap();
+    assert!(!object.success());
+    let text = set_cell(&fix.text, "refs/heads/topic", "sha", ABSENT_SHA);
+    assert_verify_names(
+        &fix.plan,
+        &text,
+        &format!("sha refs/heads/topic: plan {ABSENT_SHA} repo {}", fix.topic),
+    );
+}
+
+#[test]
+fn verify_rejects_a_zero_branch_sha() {
+    let fix = topic_plan();
+    let zeros = "0".repeat(40);
+    let text = set_cell(&fix.text, "refs/heads/topic", "sha", &zeros);
+    assert_verify_names(
+        &fix.plan,
+        &text,
+        &format!("sha refs/heads/topic: plan {zeros} repo {}", fix.topic),
+    );
+}
+
+#[test]
+fn verify_rejects_a_stale_branch_tip() {
+    let fix = topic_plan();
+    let object = Command::new("git")
+        .args(["cat-file", "-t", &fix.main_sha])
+        .current_dir(fix.root.join("repo"))
+        .output()
+        .unwrap();
+    assert!(object.status.success());
+    assert_eq!(String::from_utf8_lossy(&object.stdout).trim(), "commit");
+    let text = set_cell(&fix.text, "refs/heads/topic", "sha", &fix.main_sha);
+    assert_verify_names(
+        &fix.plan,
+        &text,
+        &format!(
+            "sha refs/heads/topic: plan {} repo {}",
+            fix.main_sha, fix.topic
+        ),
+    );
+}
+
+#[test]
+fn verify_rejects_a_zero_snapshot() {
+    let fix = topic_plan();
+    let zeros = format!("sha256:{}", "0".repeat(64));
+    assert_ne!(zeros, fix.snapshot);
+    let text = set_header(&fix.text, "snapshot", &zeros);
+    assert_verify_names(
+        &fix.plan,
+        &text,
+        &format!("snapshot: plan {zeros} repo {}", fix.snapshot),
+    );
+}
+
+#[test]
+fn verify_rejects_ahead_behind_that_differ() {
+    let fix = topic_plan();
+    let text = set_cell(&fix.text, "refs/heads/topic", "ahead", "99");
+    let text = set_cell(&text, "refs/heads/topic", "behind", "7");
+    let bad = fix.root.join("counts.org");
+    fs::write(&bad, &text).unwrap();
+    let ran = verify_bin(&bad);
+    let err = String::from_utf8_lossy(&ran.stderr);
+    assert_ne!(ran.status.code(), Some(0), "{err}");
+    assert!(
+        err.contains(&format!(
+            "ahead refs/heads/topic: plan 99 repo {}",
+            fix.ahead
+        )),
+        "{err}"
+    );
+    assert!(
+        err.contains(&format!(
+            "behind refs/heads/topic: plan 7 repo {}",
+            fix.behind
+        )),
+        "{err}"
+    );
+}
+
+#[test]
+fn verify_rejects_a_zero_base() {
+    let fix = topic_plan();
+    let zeros = "0".repeat(40);
+    let text = set_cell(&fix.text, "refs/heads/topic", "base", &zeros);
+    assert_verify_names(
+        &fix.plan,
+        &text,
+        &format!("base refs/heads/topic: plan {zeros} repo unresolved"),
+    );
+}
+
+fn keyword_values(text: &str, key: &str) -> Vec<String> {
+    let prefix = format!("#+{key}:");
+    let mut out = Vec::new();
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix(&prefix) {
+            out.push(rest.strip_prefix(' ').unwrap_or(rest).to_string());
+        }
+    }
+    out
+}
+
+/// `main`, `topic-a` one commit ahead, and `other` one commit ahead.
+fn two_topics() -> (PathBuf, PathBuf) {
+    let root = tmp();
+    let repo = root.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["config", "user.email", "rgoswami@ieee.org"]);
+    git(&repo, &["config", "user.name", "Rohit Goswami"]);
+    git(&repo, &["config", "commit.gpgsign", "false"]);
+    git(&repo, &["config", "core.hooksPath", "/dev/null"]);
+    commit_empty(&repo, "root");
+    commit_empty(&repo, "main");
+    git(&repo, &["checkout", "-q", "-b", "topic-a"]);
+    commit_empty(&repo, "topic-a");
+    git(&repo, &["checkout", "-q", "main"]);
+    git(&repo, &["checkout", "-q", "-b", "other"]);
+    commit_empty(&repo, "other");
+    git(&repo, &["checkout", "-q", "main"]);
+    (root, repo)
+}
+
+fn advance(repo: &Path, branch: &str) -> (String, String) {
+    let old = git(repo, &["rev-parse", branch]);
+    git(repo, &["checkout", "-q", branch]);
+    commit_empty(repo, "again");
+    let new = git(repo, &["rev-parse", "HEAD"]);
+    git(repo, &["checkout", "-q", "main"]);
+    assert_ne!(old, new);
+    (old, new)
+}
+
+struct Filtered {
+    repo: PathBuf,
+    plan: PathBuf,
+    snapshot: String,
+}
+
+fn write_filtered(flag: &str, glob: &str) -> Filtered {
+    let (root, repo) = two_topics();
+    let plan = root.join("plan.org");
+    let ran = Command::new(env!("CARGO_BIN_EXE_kitline"))
+        .args([
+            "triage",
+            repo.to_str().unwrap(),
+            "--trunk",
+            "main",
+            flag,
+            glob,
+            "--out",
+            plan.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        ran.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    let text = fs::read_to_string(&plan).unwrap();
+    let parsed = parse(&text);
+    let tip = git(&repo, &["rev-parse", "topic-a"]);
+    let row = parsed.rows.get("refs/heads/topic-a").expect(&text);
+    assert_eq!(row.get("sha").map(String::as_str), Some(tip.as_str()));
+    assert!(!parsed.rows.contains_key("refs/heads/other"), "{text}");
+    let fresh = verify_bin(&plan);
+    assert_eq!(
+        fresh.status.code(),
+        Some(0),
+        "fresh plan\n{}",
+        String::from_utf8_lossy(&fresh.stderr)
+    );
+    let key = flag.trim_start_matches('-');
+    assert_eq!(keyword_values(&text, key), vec![glob.to_string()]);
+    let other = if key == "include" {
+        "exclude"
+    } else {
+        "include"
+    };
+    assert!(keyword_values(&text, other).is_empty(), "{text}");
+    let snapshot = parsed.header.get("snapshot").unwrap().clone();
+    Filtered {
+        repo,
+        plan,
+        snapshot,
+    }
+}
+
+fn verify_filtered(flag: &str, glob: &str) {
+    let fix = write_filtered(flag, glob);
+    let (old, new) = advance(&fix.repo, "topic-a");
+    let moved = verify_bin(&fix.plan);
+    let err = String::from_utf8_lossy(&moved.stderr);
+    assert_ne!(moved.status.code(), Some(0), "{err}");
+    assert!(
+        err.contains(&format!("sha refs/heads/topic-a: plan {old} repo {new}")),
+        "{err}"
+    );
+}
+
+fn add_branch(repo: &Path, name: &str) {
+    git(repo, &["checkout", "-q", "-b", name, "main"]);
+    commit_empty(repo, name);
+    git(repo, &["checkout", "-q", "main"]);
+}
+
+fn assert_snapshot_rejects(plan: &Path, snapshot: &str) {
+    let ran = verify_bin(plan);
+    let err = String::from_utf8_lossy(&ran.stderr);
+    assert_ne!(ran.status.code(), Some(0), "{err}");
+    assert!(
+        err.contains(&format!("snapshot: plan {snapshot} repo ")),
+        "{err}"
+    );
+    assert!(!err.contains("sha refs/heads/topic-a"), "{err}");
+}
+
+#[test]
+fn verify_filtered_include_plan() {
+    verify_filtered("--include", "topic-*");
+}
+
+#[test]
+fn verify_filtered_exclude_plan() {
+    verify_filtered("--exclude", "other");
+}
+
+#[test]
+fn verify_filtered_plan_rejects_a_new_head() {
+    let included = write_filtered("--include", "topic-*");
+    add_branch(&included.repo, "topic-b");
+    assert_snapshot_rejects(&included.plan, &included.snapshot);
+    let excluded = write_filtered("--exclude", "other");
+    add_branch(&excluded.repo, "wip");
+    assert_snapshot_rejects(&excluded.plan, &excluded.snapshot);
+}

@@ -18,6 +18,9 @@ kitline grades a pile of branches and stamps a change.
 
 triage writes plan.org. DROP is already upstream. STACKS groups the
 rest. ORDER lists them parent before child.
+verify re-checks DROP, that order, cited commits, each branch tip,
+ahead and behind, and the snapshot. `#+include` and `#+exclude`
+select the heads in that snapshot.
 stamp prints a message carrying Kitline-Change. track prints that id.
 ";
 
