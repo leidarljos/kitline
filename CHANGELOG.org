@@ -1,6 +1,16 @@
 #+title: Changelog
 #+options: toc:nil num:nil ^:{}
 
+* 0.1.1
+
+** Fixed
+
+- Linux musl release binaries link statically through rustc, and the release refuses an asset with an =INTERP= header or a =NEEDED= entry
+
+** Changed
+
+- =kitline triage verify= re-checks every DROP row, parent-before-child order, cited commits, each branch tip, and the ahead and behind counts. =#+include= and =#+exclude= select the heads in the =#+snapshot=
+
 * 0.1.0
 
 A workspace file becomes an org report and a POSIX script for the ready slice.
