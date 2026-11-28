@@ -1,6 +1,12 @@
 #+title: Changelog
 #+options: toc:nil num:nil ^:{}
 
+* Unreleased
+
+** Added
+
+- =kitline-x86_64-linux-eessi-2026.06= and =kitline-aarch64-linux-eessi-2026.06=, built on EESSI 2026.06 for the generic tree. Each needs =/cvmfs/software.eessi.io= mounted. =install.sh= installs the musl asset on Linux and the apple-darwin asset on macOS.
+
 * 0.1.1
 
 ** Fixed

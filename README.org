@@ -5,9 +5,28 @@
 
 Triage, stamp, and track are the commands a bot runs. See QUICKSTART.org.
 
-One command installs a prebuilt kitline: curl -fsSL https://github.com/leidarljos/kitline/releases/latest/download/install.sh | sh.
-The script checks SHA256SUMS, then copies the binary to $HOME/.local/bin.
-Set KITLINE_INSTALL_DIR to choose a different directory.
+* Install
+
+One command installs a prebuilt kitline:
+
+#+begin_src sh
+curl -fsSL https://github.com/leidarljos/kitline/releases/latest/download/install.sh | sh
+#+end_src
+
+The script checks SHA256SUMS, then copies the binary to
+$HOME/.local/bin. On Linux that binary is the musl asset. On macOS
+that binary is the apple-darwin asset. Set KITLINE_INSTALL_DIR to
+choose a different directory. The musl asset is the portable Linux
+binary. It runs on a glibc host.
+
+The release also ships =kitline-x86_64-linux-eessi-2026.06= and
+=kitline-aarch64-linux-eessi-2026.06=. An EESSI asset needs
+=/cvmfs/software.eessi.io= mounted.
+
+Download an EESSI asset from the latest release.
+
+https://github.com/leidarljos/kitline/releases/latest/download/kitline-x86_64-linux-eessi-2026.06
+https://github.com/leidarljos/kitline/releases/latest/download/kitline-aarch64-linux-eessi-2026.06
 
 kitline reads one TOML (Tom's Obvious Minimal Language) workspace.
 It writes an org report and a POSIX sh script.

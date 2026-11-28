@@ -93,8 +93,413 @@ jobs:
           path: ${{ runner.temp }}/kitline-${{ matrix.target }}
           if-no-files-found: error
 
+  eessi:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: x86_64
+          - os: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.os }}
+    env:
+      # `eb-local dev` unsets EESSI_SOFTWARE_SUBDIR_OVERRIDE before
+      # `module load EESSI`. The 2026.06 module takes the CPU list from
+      # EESSI_ARCHDETECT_OPTIONS_OVERRIDE.
+      EESSI_ARCHDETECT_OPTIONS_OVERRIDE: ${{ matrix.arch }}/generic
+      ASSET: kitline-${{ matrix.arch }}-linux-eessi-2026.06
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Rewrite matches the EasyBuild 5.4.2 rpath wrapper line
+        shell: bash
+        run: |
+          set -euo pipefail
+          root=$(mktemp -d)
+          mkdir -p "$root/gcc_wrapper"
+          # Verbatim lines 62 and 67 of
+          # easybuild/scripts/rpath_wrapper_template.sh.in
+          # at tag easybuild-framework-v5.4.2.
+          cat > "$root/gcc_wrapper/gcc" << 'EOF'
+          log "$PYTHON_EXE ${PYTHON_OPTIONS} $RPATH_ARGS_PY '$CMD' '%(rpath_filter)s' '%(rpath_include)s' $*"
+          readarray -d '' -t CMD_ARGS < <( "$PYTHON_EXE" ${PYTHON_OPTIONS} "$RPATH_ARGS_PY" "$CMD" '%(rpath_filter)s' '%(rpath_include)s' "$@" )
+          EOF
+          filter='/lib.*,/usr.*,/tmp/.*,.*/\.\./.*,/workspace/target/.*'
+          out=$(python3 .github/scripts/eessi-rpath-filter.py "$root" "$filter")
+          printf '%s\n' "$out"
+          test "$out" = "rewrote 1 rpath wrappers"
+          cat > "$root/expected" << 'EOF'
+          log "$PYTHON_EXE ${PYTHON_OPTIONS} $RPATH_ARGS_PY '$CMD' '%(rpath_filter)s' '%(rpath_include)s' $*"
+          readarray -d '' -t CMD_ARGS < <( "$PYTHON_EXE" ${PYTHON_OPTIONS} "$RPATH_ARGS_PY" "$CMD" '%(rpath_filter)s,/lib.*,/usr.*,/tmp/.*,.*/\.\./.*,/workspace/target/.*' '%(rpath_include)s' "$@" )
+          EOF
+          diff -u "$root/expected" "$root/gcc_wrapper/gcc"
+          old=$(mktemp -d)
+          mkdir -p "$old/gcc_wrapper"
+          cat > "$old/gcc_wrapper/gcc" << 'EOF'
+          rpath_args.py $CMD '/lib.*,/usr.*'
+          EOF
+          if python3 .github/scripts/eessi-rpath-filter.py "$old" '/tmp/.*' 2>"$old/err"; then
+            printf '%s\n' "the 5.4.0 call was treated as the 5.4.2 wrapper" >&2
+            exit 1
+          fi
+          grep -F -q "no rpath wrapper was rewritten" "$old/err"
+
+      - uses: EESSI/github-action-eessi@834df09f7d60de47f10a7cbf59b470d69b9e2852 # v3.4.0
+        with:
+          eessi_stack_version: "2026.06"
+          mount_cvmfs_only: "true"
+          init_direnv: "false"
+
+      - name: Install eb-local 3.6.0
+        run: |
+          set -euo pipefail
+          v=3.6.0; f=eb-local-$v-$(uname -m)-linux-musl
+          case "$(uname -m)" in
+            x86_64)  sum=418d91a0a94107e70e1c2e323106f17c8db90d19b0c7a5a859d65c8529a42f5a ;;
+            aarch64) sum=ae7c31faf76c19a2946cab3865770b720e229eaa656df21f78c1244c66433bda ;;
+            *) echo "unsupported arch" >&2; exit 1 ;;
+          esac
+          d="$RUNNER_TEMP/eb-local"; mkdir -p "$d"
+          curl --proto '=https' --tlsv1.2 -fsSL -o "$d/eb-local" \
+            "https://github.com/stackhands/eb-local/releases/download/v$v/$f"
+          printf '%s  %s\n' "$sum" "$d/eb-local" | sha256sum -c -
+          chmod 0755 "$d/eb-local"
+          echo "$d" >> "$GITHUB_PATH"
+
+      - name: Build against EESSI 2026.06
+        shell: bash
+        run: |
+          set -eo pipefail
+          eval "$(eb-local dev Rust/1.95.0-GCCcore-15.2.0)"
+          set -u
+          test "$EESSI_SOFTWARE_SUBDIR" = "${{ matrix.arch }}/generic"
+          case "$(command -v cargo)" in /cvmfs/*) ;; *) echo "cargo is not EESSI's" >&2; exit 1 ;; esac
+          case "$(command -v gcc)" in *rpath_wrappers*) ;; *) echo "gcc is not the RPATH wrapper" >&2; exit 1 ;; esac
+          unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS RUSTC_WRAPPER
+          export CFLAGS=-O2 CXXFLAGS=-O2
+          # The shipped wrapper passes a filter that was baked in when
+          # EESSI built the module. It does not read EASYBUILD_RPATH_FILTER.
+          # EasyBuild 5.4.2's rpath_wrapper_template.sh.in calls
+          # "$RPATH_ARGS_PY" "$CMD" with the filter and the include as
+          # two single-quoted arguments. rpath_args.py turns every
+          # absolute -L and LIBRARY_PATH entry into -rpath unless the
+          # filter matches. Rust 1.95.0 passes -L $tmpdir/raw-dylibs.
+          # GCC passes the same library directories as lib/../lib64.
+          # Setting --rpath-filter replaces the defaults, so the value
+          # repeats /lib.* and /usr.* and adds /tmp/.*, any '..'
+          # component, and the cargo target directory. The include list
+          # ($ORIGIN, $ORIGIN/../lib, $ORIGIN/../lib64) is not filtered.
+          # eb-local 3.6.0 loads the buildenv wrappers. It does not
+          # regenerate them from --rpath-filter. Copy the wrappers and
+          # append that value to the filter argument they already pass.
+          target_re=$(python3 -c 'import os, re; print(re.escape(os.getcwd() + "/target") + "/.*")')
+          case "$target_re" in
+            *\'* | *,*)
+              echo "cargo target path cannot be used in the rpath filter" >&2
+              exit 1
+              ;;
+          esac
+          export EASYBUILD_RPATH_FILTER="/lib.*,/usr.*,/tmp/.*,.*/\.\./.*,${target_re}"
+          src=$(dirname "$(dirname "$(command -v gcc)")")
+          dst="$RUNNER_TEMP/eessi-rpath/rpath_wrappers"
+          rm -rf "$RUNNER_TEMP/eessi-rpath"
+          mkdir -p "$RUNNER_TEMP/eessi-rpath"
+          cp -a "$src" "$dst"
+          chmod -R u+w "$dst"
+          python3 .github/scripts/eessi-rpath-filter.py "$dst" "$EASYBUILD_RPATH_FILTER"
+          hash -r
+          for d in "$dst"/*_wrapper; do
+            if [ ! -d "$d" ]; then
+              echo "rpath wrapper directory was not copied" >&2
+              exit 1
+            fi
+            PATH="$d:$PATH"
+          done
+          export PATH
+          hash -r
+          case "$(command -v gcc)" in
+            "$dst"/*) ;;
+            *) echo "gcc is not the filtered RPATH wrapper" >&2; exit 1 ;;
+          esac
+          grep -F -q '"$RPATH_ARGS_PY" "$CMD"' "$dst/gcc_wrapper/gcc"
+          grep -F -q '/tmp/.*' "$dst/gcc_wrapper/gcc"
+          grep -F -q "$target_re" "$dst/gcc_wrapper/gcc"
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          export "CARGO_TARGET_$(printf '%s' "$host" | tr 'a-z-' 'A-Z_')_LINKER=$(command -v gcc)"
+          cargo build --locked --release -p kitline
+          install -m 0755 target/release/kitline "$RUNNER_TEMP/$ASSET"
+          eb-local check "$RUNNER_TEMP/$ASSET"
+
+      - name: Reject an RPATH outside the EESSI 2026.06 tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/eessi-link-check.sh" << 'END_CHECK'
+          # DT_RPATH is the tag the EasyBuild rpath wrapper writes
+          # (--disable-new-dtags). ld.so uses DT_RPATH only when DT_RUNPATH
+          # is absent. The buildenv wrapper's include list is the
+          # host_injections directories, the buildenv lib and lib64
+          # directories, and the literals $ORIGIN, $ORIGIN/../lib, and
+          # $ORIGIN/../lib64. Every other absolute -L directory that
+          # survives the filter is appended. An entry is accepted when it
+          # is one of those three literals, or a canonical path under the
+          # EESSI 2026.06 software, compat, or host_injections tree for
+          # this architecture. A /tmp entry is rejected.
+          eessi_under() {
+            local entry=$1 prefix=$2
+            if [ "$entry" = "$prefix" ]; then
+              return 0
+            fi
+            case "$entry" in
+              "$prefix"/*) return 0 ;;
+            esac
+            return 1
+          }
+
+          eessi_origin_literal() {
+            case "$1" in
+              '$ORIGIN'|'$ORIGIN/../lib'|'$ORIGIN/../lib64') return 0 ;;
+            esac
+            return 1
+          }
+
+          eessi_link_check() {
+            local arch=$1
+            local hdr=$2
+            local dyn=$3
+            local line interp="" interp_n=0
+            local rpath="" rpath_n=0 runpath_n=0
+            local loader entry rest canon more lex matched
+            local -a prefixes
+            local prefix pcanon entries=0
+
+            case "$arch" in
+              x86_64) loader="lib64/ld-linux-x86-64.so.2" ;;
+              aarch64) loader="lib64/ld-linux-aarch64.so.1" ;;
+              *) printf '%s\n' "unsupported arch '$arch'" >&2; return 1 ;;
+            esac
+            # The compiler records compat/.../lib64/ld-linux-*.so.*.
+            # That lib64 directory is a symlink to usr/lib64, so
+            # realpath -m rewrites the path. Equality is against the
+            # path readelf prints.
+            local expected_interp="/cvmfs/software.eessi.io/versions/2026.06/compat/linux/${arch}/${loader}"
+            prefixes=(
+              "/cvmfs/software.eessi.io/versions/2026.06/software/linux/${arch}"
+              "/cvmfs/software.eessi.io/versions/2026.06/compat/linux/${arch}"
+              "/cvmfs/software.eessi.io/host_injections/2026.06/software/linux/${arch}"
+            )
+
+            interp_n=0
+            while IFS= read -r line || [ -n "$line" ]; do
+              case "$line" in
+                *'[Requesting program interpreter: '*)
+                  interp_n=$((interp_n + 1))
+                  interp=${line#*[Requesting program interpreter: }
+                  interp=${interp%]*}
+                  ;;
+              esac
+            done < <(printf '%s\n' "$hdr")
+            if [ "$interp_n" -ne 1 ]; then
+              printf '%s\n' "PT_INTERP count is $interp_n" >&2
+              return 1
+            fi
+            case "$interp" in
+              *..*) printf '%s\n' "PT_INTERP contains .." >&2; return 1 ;;
+            esac
+            if [ "$interp" != "$expected_interp" ]; then
+              printf '%s\n' "PT_INTERP '$interp' is not the compat loader" >&2
+              return 1
+            fi
+
+            rpath_n=0
+            runpath_n=0
+            while IFS= read -r line || [ -n "$line" ]; do
+              case "$line" in
+                *'(RUNPATH)'*)
+                  runpath_n=$((runpath_n + 1))
+                  ;;
+                *'(RPATH)'*)
+                  rpath_n=$((rpath_n + 1))
+                  case "$line" in
+                    *'Library rpath: ['*']'*)
+                      rpath=${line#*Library rpath: [}
+                      rpath=${rpath%]*}
+                      ;;
+                    *)
+                      printf '%s\n' "DT_RPATH line has no Library rpath value" >&2
+                      return 1
+                      ;;
+                  esac
+                  ;;
+              esac
+            done < <(printf '%s\n' "$dyn")
+            if [ "$runpath_n" -ne 0 ]; then
+              printf '%s\n' "DT_RUNPATH is present" >&2
+              return 1
+            fi
+            if [ "$rpath_n" -ne 1 ]; then
+              printf '%s\n' "DT_RPATH count is $rpath_n" >&2
+              return 1
+            fi
+            if [ -z "$rpath" ]; then
+              printf '%s\n' "DT_RPATH is empty" >&2
+              return 1
+            fi
+
+            rest=$rpath
+            entries=0
+            while :; do
+              case "$rest" in
+                *:*)
+                  entry=${rest%%:*}
+                  rest=${rest#*:}
+                  more=1
+                  ;;
+                *)
+                  entry=$rest
+                  rest=
+                  more=0
+                  ;;
+              esac
+              if [ -z "$entry" ]; then
+                printf '%s\n' "DT_RPATH has an empty entry" >&2
+                return 1
+              fi
+              entries=$((entries + 1))
+              if eessi_origin_literal "$entry"; then
+                if [ "$more" = 0 ]; then
+                  break
+                fi
+                continue
+              fi
+              case "$entry" in
+                *..*) printf '%s\n' "DT_RPATH entry contains ..: $entry" >&2; return 1 ;;
+              esac
+              lex=$(realpath -sm -- "$entry")
+              if [ "$entry" != "$lex" ]; then
+                printf '%s\n' "DT_RPATH entry is not canonical: $entry" >&2
+                return 1
+              fi
+              matched=0
+              for prefix in "${prefixes[@]}"; do
+                if eessi_under "$entry" "$prefix"; then
+                  matched=1
+                  canon=$(realpath -m -- "$entry")
+                  pcanon=$(realpath -m -- "$prefix")
+                  if ! eessi_under "$canon" "$pcanon"; then
+                    printf '%s\n' "DT_RPATH entry resolves outside the EESSI tree: $entry" >&2
+                    return 1
+                  fi
+                  break
+                fi
+              done
+              if [ "$matched" -ne 1 ]; then
+                printf '%s\n' "DT_RPATH entry is outside the EESSI tree: $entry" >&2
+                return 1
+              fi
+              if [ "$more" = 0 ]; then
+                break
+              fi
+            done
+            if [ "$entries" -lt 1 ]; then
+              printf '%s\n' "DT_RPATH has no entries" >&2
+              return 1
+            fi
+            return 0
+          }
+          END_CHECK
+          . "$RUNNER_TEMP/eessi-link-check.sh"
+          expect_fail() {
+            if eessi_link_check "$1" "$2" "$3" 2>/dev/null; then
+              printf '%s\n' "accepted $4" >&2
+              exit 1
+            fi
+          }
+          dyn_rpath() {
+            printf '%s\n' \
+              " 0x0000000000000001 (NEEDED)             Shared library: [libc.so.6]" \
+              " 0x000000000000000f (RPATH)              Library rpath: [$1]" \
+              " 0x0000000000000000 (NULL)               0x0"
+          }
+          dyn_runpath_only() {
+            printf '%s\n' \
+              " 0x0000000000000001 (NEEDED)             Shared library: [libc.so.6]" \
+              " 0x000000000000001d (RUNPATH)            Library runpath: [$1]" \
+              " 0x0000000000000000 (NULL)               0x0"
+          }
+          # shellcheck disable=SC2016
+          origin='$ORIGIN' \
+            origin_lib='$ORIGIN/../lib' \
+            origin_lib64='$ORIGIN/../lib64' \
+            origin_bad='$ORIGIN/../../tmp'
+          for arch in x86_64 aarch64; do
+            case "$arch" in
+              x86_64) loader=lib64/ld-linux-x86-64.so.2 ;;
+              aarch64) loader=lib64/ld-linux-aarch64.so.1 ;;
+            esac
+            hdr="      [Requesting program interpreter: /cvmfs/software.eessi.io/versions/2026.06/compat/linux/${arch}/${loader}]"
+            tree="/cvmfs/software.eessi.io/versions/2026.06/software/linux/${arch}"
+            compat="/cvmfs/software.eessi.io/versions/2026.06/compat/linux/${arch}"
+            inj="/cvmfs/software.eessi.io/host_injections/2026.06/software/linux/${arch}"
+            be="${tree}/generic/software/buildenv/default-foss-2026.1"
+            gcccore="${tree}/generic/software/GCCcore/15.2.0/lib64"
+            good="${tree}/generic"
+            listed="${inj}/generic/rpath_overrides/OpenMPI/system-GCC/lib"
+            listed="${listed}:${inj}/generic/rpath_overrides/OpenMPI/system-GCC/lib64"
+            listed="${listed}:${inj}/generic/rpath_overrides/OpenMPI/system/lib"
+            listed="${listed}:${inj}/generic/rpath_overrides/OpenMPI/system/lib64"
+            listed="${listed}:${be}/lib:${be}/lib64"
+            listed="${listed}:${origin}:${origin_lib}:${origin_lib64}"
+            realistic="${listed}:${gcccore}"
+            expect_fail "$arch" "$hdr" "$(dyn_rpath "/cvmfs/softwareXeessi.io/versions/2026.06/software/linux/${arch}/generic/lib")" "softwareX"
+            expect_fail "$arch" "$hdr" "$(dyn_rpath "${tree}/generic/../../tmp/evil")" "dotdot"
+            expect_fail "$arch" "$hdr" "$(dyn_rpath "${tree}/generic/../../../../../../../tmp/evil")" "dotdot long"
+            expect_fail "$arch" "$hdr" "$(dyn_rpath "${gcccore}:/tmp/evil")" "tmp entry"
+            expect_fail "$arch" "$hdr" "$(dyn_rpath "${listed}:/tmp/rustcABCDEF/raw-dylibs:${gcccore}")" "rustc tmp"
+            expect_fail "$arch" "$hdr" "$(dyn_rpath "${good}:/tmp/evil")" "second entry"
+            bad="      [Requesting program interpreter: /cvmfs/software.eessi.io/versions/2026.06/compat/linux/${arch}/not-the-loader]"
+            expect_fail "$arch" "$bad" "$(dyn_rpath "$gcccore")" "foreign interpreter"
+            expect_fail "$arch" "$hdr" "$(dyn_runpath_only "$gcccore")" "RUNPATH only"
+            both=$(printf '%s\n' \
+              " 0x000000000000000f (RPATH)              Library rpath: [${gcccore}]" \
+              " 0x000000000000001d (RUNPATH)            Library runpath: [${gcccore}]")
+            expect_fail "$arch" "$hdr" "$both" "RPATH and RUNPATH"
+            expect_fail "$arch" "$hdr" "$(dyn_rpath "${origin_lib}:${origin_bad}")" "origin escape"
+            expect_fail "$arch" "$hdr" "$(dyn_rpath "${tree}/generic/./lib")" "dot slash"
+            expect_fail "$arch" "$hdr" "$(dyn_rpath "${tree}X/generic/lib")" "arch suffix"
+            expect_fail "$arch" "$hdr" "$(dyn_rpath "${tree}/generic/software/ScaLAPACK/2.2.2-gompi-2026.1-fb/lib/../lib64")" "lib dotdot"
+            eessi_link_check "$arch" "$hdr" "$(dyn_rpath "${origin_lib}:${gcccore}")"
+            eessi_link_check "$arch" "$hdr" "$(dyn_rpath "$realistic")"
+            eessi_link_check "$arch" "$hdr" "$(dyn_rpath "${gcccore}:${compat}/lib64")"
+            eessi_link_check "$arch" "$hdr" "$(dyn_rpath "${tree}/generic/software/ScaLAPACK/2.2.2-gompi-2026.1-fb/lib64")"
+            eessi_link_check "$arch" "$hdr" "$(dyn_rpath "${tree}/generic/lib")"
+            eessi_link_check "$arch" "$hdr" "$(dyn_rpath "$good")"
+            eessi_link_check "$arch" "$hdr" "$(dyn_rpath "${good}:${good}")"
+          done
+
+      - name: Loader is the compat ld.so and RPATH stays in the EESSI tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          b="$RUNNER_TEMP/$ASSET"
+          . "$RUNNER_TEMP/eessi-link-check.sh"
+          hdr=$(readelf -lW "$b")
+          dyn=$(readelf -dW "$b")
+          eessi_link_check "${{ matrix.arch }}" "$hdr" "$dyn"
+          env -i PATH=/usr/bin:/bin "$b" --version
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: eessi-${{ matrix.arch }}
+          path: ${{ runner.temp }}/kitline-${{ matrix.arch }}-linux-eessi-2026.06
+          if-no-files-found: error
+
+  # publish waits for eessi. A failed eessi job still publishes the musl
+  # and macOS assets. A failed build does not, and a cancelled run does not.
   publish:
-    needs: build
+    needs: [build, eessi]
+    if: "${{ !cancelled() && needs.build.result == 'success' }}"
     runs-on: ubuntu-22.04
     permissions:
       contents: write
@@ -118,13 +523,20 @@ jobs:
           test -f kitline-aarch64-unknown-linux-musl
           test -f kitline-x86_64-apple-darwin
           test -f kitline-aarch64-apple-darwin
-          sha256sum \
+          set --
+          for f in \
             kitline-aarch64-apple-darwin \
+            kitline-aarch64-linux-eessi-2026.06 \
             kitline-aarch64-unknown-linux-musl \
             kitline-x86_64-apple-darwin \
-            kitline-x86_64-unknown-linux-musl \
-            install.sh \
-            > SHA256SUMS
+            kitline-x86_64-linux-eessi-2026.06 \
+            kitline-x86_64-unknown-linux-musl
+          do
+            if [ -f "$f" ]; then
+              set -- "$@" "$f"
+            fi
+          done
+          sha256sum "$@" install.sh > SHA256SUMS
 
       - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
