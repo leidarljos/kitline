@@ -20,11 +20,13 @@ choose a different directory. The musl asset is the portable Linux
 binary. It runs on a glibc host.
 
 =kitline-x86_64-linux-eessi-2026.06= and
-=kitline-aarch64-linux-eessi-2026.06= are best-effort. They are built
-when the EESSI job passes, and absent from SHA256SUMS otherwise. An
-EESSI asset needs =/cvmfs/software.eessi.io= mounted.
+=kitline-aarch64-linux-eessi-2026.06= are best-effort. Each file is
+listed in SHA256SUMS when it is present, and left out when it is
+missing. One architecture can be present while the other is
+missing. An EESSI asset needs =/cvmfs/software.eessi.io= mounted.
 
-When that job passed, the assets are on the release.
+A present EESSI file is on the release when the build job succeeded
+and the run was not cancelled.
 
 https://github.com/leidarljos/kitline/releases/latest/download/kitline-x86_64-linux-eessi-2026.06
 https://github.com/leidarljos/kitline/releases/latest/download/kitline-aarch64-linux-eessi-2026.06

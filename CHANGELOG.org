@@ -5,7 +5,7 @@
 
 ** Added
 
-- =kitline-x86_64-linux-eessi-2026.06= and =kitline-aarch64-linux-eessi-2026.06= are best-effort assets for the EESSI 2026.06 generic tree. They are built when the EESSI job passes, and absent from SHA256SUMS otherwise. Each needs =/cvmfs/software.eessi.io= mounted. =install.sh= installs the musl asset on Linux and the apple-darwin asset on macOS.
+- =kitline-x86_64-linux-eessi-2026.06= and =kitline-aarch64-linux-eessi-2026.06= are best-effort assets for the EESSI 2026.06 generic tree. Each file is listed in SHA256SUMS when it is present, and left out when it is missing. One architecture can be present while the other is missing. A present file is on the release when the build job succeeded and the run was not cancelled. Each needs =/cvmfs/software.eessi.io= mounted. =install.sh= installs the musl asset on Linux and the apple-darwin asset on macOS.
 
 * 0.1.1
 
