@@ -17,13 +17,13 @@ import sys
 # (the 5.3.1 template is the same file). The log line on the previous
 # line quotes the same words but ends in $(echo \"$@\"), so it does not match.
 FORM_540 = re.compile(
-    "\\$PYTHON_EXE -E -O -s -S (\\S+) \\$CMD '([^']*)' '([^']*)' \"\\$@\""
+    "\\$PYTHON_EXE -E -O -s -S (\\S+) \\$CMD '([^'\\n]*)' '([^'\\n]*)' \"\\$@\""
 )
 # rpath_wrapper_template.sh.in line 67 at easybuild-framework-v5.4.2
 # (the 5.4.1 template is the same file). The log line uses $RPATH_ARGS_PY
 # and '$CMD' without these quotes.
 FORM_542 = re.compile(
-    "\"\\$RPATH_ARGS_PY\" \"\\$CMD\" '([^']*)' '([^']*)' \"\\$@\""
+    "\"\\$RPATH_ARGS_PY\" \"\\$CMD\" '([^'\\n]*)' '([^'\\n]*)' \"\\$@\""
 )
 
 

@@ -154,6 +154,16 @@ def main():
         if (bad / "gcc_wrapper" / "gcc").read_text() != original:
             fail("a wrapper matching neither form was modified")
 
+        newline = tmp / "newline"
+        (newline / "gcc_wrapper").mkdir(parents=True)
+        original = call_540("foo\nbar")
+        (newline / "gcc_wrapper" / "gcc").write_text(original)
+        proc = run_filter(newline)
+        if proc.returncode != 1 or "no rpath wrapper was rewritten" not in proc.stderr:
+            fail(f"a newline inside the filter quotes was accepted: {proc.returncode} {proc.stderr!r}")
+        if (newline / "gcc_wrapper" / "gcc").read_text() != original:
+            fail("a newline inside the filter quotes was modified")
+
         mixed = tmp / "mixed-file"
         (mixed / "gcc_wrapper").mkdir(parents=True)
         blob = old_540 + "\n" + old_542 + "\n"
