@@ -8,6 +8,7 @@ mod change;
 mod error;
 mod forge;
 mod gitcmd;
+pub mod gitenv;
 mod kit;
 mod rev;
 mod trailer;

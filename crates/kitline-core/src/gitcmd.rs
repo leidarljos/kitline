@@ -9,25 +9,9 @@ pub fn git(repo: Option<&Path>, args: &[&str]) -> Result<Vec<u8>> {
 
 pub fn git_stdin(repo: Option<&Path>, args: &[&str], stdin: Option<&[u8]>) -> Result<Vec<u8>> {
     let mut cmd = Command::new("git");
-    // Inherited GIT_DIR beats a later -C, and GIT_CONFIG_COUNT can install
-    // a trailer command. Drop every GIT_* variable, then set only the ones
-    // this process means to set. The repo is named by -C or by the cwd.
-    for (key, _) in std::env::vars_os() {
-        let Some(name) = key.to_str() else {
-            continue;
-        };
-        if name.starts_with("GIT_") {
-            cmd.env_remove(&key);
-        }
-    }
-    cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        // /etc/gitattributes is not config. Keep it out of patch ids.
-        .env("GIT_ATTR_NOSYSTEM", "1")
-        .env("LC_ALL", "C")
-        .env("TZ", "UTC")
-        .arg("--no-pager");
+    crate::gitenv::configure(&mut cmd);
+    // /etc/gitattributes is not Git configuration. Exclude it in both modes.
+    cmd.env("GIT_ATTR_NOSYSTEM", "1").arg("--no-pager");
     if let Some(repo) = repo {
         cmd.arg("-C").arg(repo);
     } else {

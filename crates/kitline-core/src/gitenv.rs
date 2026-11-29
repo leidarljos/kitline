@@ -1,0 +1,192 @@
+//! How kitline runs git: one place for the environment every call gets.
+//!
+//! Hermetic (the default) replaces the global and system config with
+//! `/dev/null`, so an operator's aliases, signing, `url.*.insteadOf`,
+//! `trailer.*` commands or diff settings cannot change what kitline reads or
+//! the change id it stamps.
+//!
+//! Some hosts forbid replacing the config: a guard in front of `git` refuses
+//! `GIT_CONFIG_GLOBAL`, because a replacement file could drop the shared
+//! hooks path. Kitline then uses the operator's own config, which is theirs
+//! to trust, and pins with `-c` the settings that change output it parses.
+//! It never moves `HOME` or `XDG_CONFIG_HOME` to dodge such a guard.
+//!
+//! Both modes drop every inherited `GIT_*` variable first: an inherited
+//! `GIT_DIR` beats `-C`, and `GIT_CONFIG_COUNT` can install a command.
+//!
+//! `KITLINE_GIT_CONFIG=hermetic` or `operator` chooses the mode. Unset, the
+//! first git call probes whether the git on `PATH` accepts a replacement
+//! config and picks hermetic when it does.
+
+use std::process::{Command, Stdio};
+use std::sync::OnceLock;
+
+/// The environment variable that forces a mode.
+pub const MODE_ENV: &str = "KITLINE_GIT_CONFIG";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// Global and system config replaced by `/dev/null`.
+    Hermetic,
+    /// The operator's config, with output-affecting keys pinned.
+    Operator,
+}
+
+/// Settings that change the text of commands kitline parses, pinned in
+/// operator mode. Hermetic mode reads git's defaults, which these restate.
+const PINNED: &[&str] = &[
+    "color.ui=false",
+    "core.quotePath=false",
+    "core.pager=cat",
+    "core.fsmonitor=false",
+    "log.showSignature=false",
+    "log.decorate=false",
+    "diff.noprefix=false",
+    "diff.mnemonicPrefix=false",
+    "diff.relative=false",
+];
+// Signing keys are left alone: kitline never creates a commit or a tag, and
+// a guard may read a signing override as skipping a safety check.
+
+fn parse_mode(value: &str) -> Option<Mode> {
+    match value.trim() {
+        "hermetic" => Some(Mode::Hermetic),
+        "operator" => Some(Mode::Operator),
+        _ => None,
+    }
+}
+
+fn drop_git_env(cmd: &mut Command) {
+    for (key, _) in std::env::vars_os() {
+        if key.to_str().is_some_and(|name| name.starts_with("GIT_")) {
+            cmd.env_remove(&key);
+        }
+    }
+}
+
+fn apply_mode(cmd: &mut Command, mode: Mode) {
+    drop_git_env(cmd);
+    cmd.env("LC_ALL", "C")
+        .env("TZ", "UTC")
+        .env("GIT_PAGER", "cat")
+        .env("GIT_TERMINAL_PROMPT", "0");
+    match mode {
+        Mode::Hermetic => {
+            cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1");
+        }
+        Mode::Operator => {
+            for pin in PINNED {
+                cmd.arg("-c").arg(pin);
+            }
+        }
+    }
+}
+
+/// Whether the `git` on `PATH` runs with its config replaced.
+fn hermetic_allowed() -> bool {
+    let mut probe = Command::new("git");
+    apply_mode(&mut probe, Mode::Hermetic);
+    probe
+        .arg("version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// The mode for this process, decided once.
+pub fn mode() -> Mode {
+    static MODE: OnceLock<Mode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        if let Some(forced) = std::env::var(MODE_ENV).ok().as_deref().and_then(parse_mode) {
+            return forced;
+        }
+        if hermetic_allowed() {
+            Mode::Hermetic
+        } else {
+            eprintln!(
+                "kitline: git refuses a replacement config here; using the operator's config with output settings pinned ({MODE_ENV}=operator)"
+            );
+            Mode::Operator
+        }
+    })
+}
+
+/// Configure a fresh `Command::new("git")` before any other argument.
+pub fn configure(cmd: &mut Command) {
+    apply_mode(cmd, mode());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn envs(cmd: &Command) -> Vec<(String, Option<String>)> {
+        cmd.get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn modes_parse_and_reject_anything_else() {
+        assert_eq!(parse_mode("hermetic"), Some(Mode::Hermetic));
+        assert_eq!(parse_mode(" operator "), Some(Mode::Operator));
+        assert_eq!(parse_mode("off"), None);
+    }
+
+    #[test]
+    fn hermetic_replaces_config_and_adds_no_pins() {
+        let mut cmd = Command::new("git");
+        apply_mode(&mut cmd, Mode::Hermetic);
+        let env = envs(&cmd);
+        assert!(env.contains(&("GIT_CONFIG_GLOBAL".into(), Some("/dev/null".into()))));
+        assert!(env.contains(&("GIT_CONFIG_SYSTEM".into(), Some("/dev/null".into()))));
+        assert_eq!(cmd.get_args().count(), 0);
+    }
+
+    #[test]
+    fn operator_never_replaces_config_and_pins_output_settings() {
+        let mut cmd = Command::new("git");
+        apply_mode(&mut cmd, Mode::Operator);
+        let env = envs(&cmd);
+        for name in [
+            "GIT_CONFIG_GLOBAL",
+            "GIT_CONFIG_SYSTEM",
+            "GIT_CONFIG",
+            "HOME",
+            "XDG_CONFIG_HOME",
+        ] {
+            assert!(
+                !env.iter().any(|(k, v)| k == name && v.is_some()),
+                "{name} must not be set in operator mode"
+            );
+        }
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args.len(), PINNED.len() * 2);
+        assert!(args
+            .windows(2)
+            .any(|w| w[0] == "-c" && w[1] == "core.fsmonitor=false"));
+    }
+
+    #[test]
+    fn both_modes_drop_inherited_git_variables() {
+        std::env::set_var("GIT_DIR", "/tmp/elsewhere");
+        for mode in [Mode::Hermetic, Mode::Operator] {
+            let mut cmd = Command::new("git");
+            apply_mode(&mut cmd, mode);
+            assert!(envs(&cmd).contains(&("GIT_DIR".into(), None)), "{mode:?}");
+        }
+        std::env::remove_var("GIT_DIR");
+    }
+}
