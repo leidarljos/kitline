@@ -148,6 +148,14 @@ pub fn list_files(dir: &Path, rev: &str) -> Vec<String> {
     if rev.is_empty() {
         return Vec::new();
     }
+    let gix = store::with_view(dir, |v| v.list_files(rev));
+    if gix.is_some() {
+        return store::checked(&format!("ls-tree {rev}"), gix, || list_files_once(dir, rev));
+    }
+    list_files_once(dir, rev)
+}
+
+fn list_files_once(dir: &Path, rev: &str) -> Vec<String> {
     ok(dir, &["ls-tree", "-r", "--name-only", rev])
         .unwrap_or_default()
         .lines()
@@ -157,6 +165,13 @@ pub fn list_files(dir: &Path, rev: &str) -> Vec<String> {
 }
 
 pub fn ref_exists(dir: &Path, name: &str) -> bool {
+    let gix = store::with_view(dir, |v| {
+        Some(v.has_ref(&format!("refs/heads/{name}"))? || v.has_ref(&format!("refs/tags/{name}"))?)
+    });
+    store::checked(&format!("ref {name}"), gix, || ref_exists_once(dir, name))
+}
+
+fn ref_exists_once(dir: &Path, name: &str) -> bool {
     git(
         dir,
         &[
@@ -182,6 +197,11 @@ pub fn ref_exists(dir: &Path, name: &str) -> bool {
 }
 
 pub fn tag_exists(dir: &Path, name: &str) -> bool {
+    let gix = store::with_view(dir, |v| v.has_ref(&format!("refs/tags/{name}")));
+    store::checked(&format!("tag {name}"), gix, || tag_exists_once(dir, name))
+}
+
+fn tag_exists_once(dir: &Path, name: &str) -> bool {
     git(
         dir,
         &[
@@ -276,7 +296,12 @@ pub fn commits_on(dir: &Path, base: &str, tip: &str) -> Vec<String> {
         return Vec::new();
     }
     let range = range_of(base, tip);
-    store::rev_list(dir, &range, || rev_list_once(dir, &range))
+    store::rev_list(dir, &range, || {
+        let gix = store::with_view(dir, |v| v.range(base, tip));
+        store::checked(&format!("rev-list {range}"), gix, || {
+            rev_list_once(dir, &range)
+        })
+    })
 }
 
 /// The commit lists of many (base, tip) pairs, run in parallel ahead of
@@ -287,6 +312,13 @@ pub fn prefetch_commits(dir: &Path, pairs: &[(String, String)]) {
         .filter(|(_, t)| !t.is_empty())
         .map(|(b, t)| range_of(b, t))
         .collect();
+    if store::with_view(dir, |_| Some(())).is_some() && !*store::GIX_CHECK {
+        // in process: no git start-up to hide behind threads
+        for (b, t) in pairs.iter().filter(|(_, t)| !t.is_empty()) {
+            commits_on(dir, b, t);
+        }
+        return;
+    }
     store::prefetch_ranges(dir, &ranges, |r| rev_list_once(dir, r));
 }
 

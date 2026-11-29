@@ -47,6 +47,55 @@ struct Repo {
 
 static REPOS: LazyLock<Mutex<HashMap<PathBuf, Repo>>> = LazyLock::new(Default::default);
 
+/// KITLINE_GIX=0 keeps every read on git processes.
+static USE_GIX: LazyLock<bool> =
+    LazyLock::new(|| std::env::var("KITLINE_GIX").as_deref() != Ok("0"));
+/// KITLINE_GIX_CHECK=1 asks git as well for every gix answer, reports each
+/// difference on stderr and keeps git's answer.
+pub static GIX_CHECK: LazyLock<bool> =
+    LazyLock::new(|| std::env::var("KITLINE_GIX_CHECK").as_deref() == Ok("1"));
+
+thread_local! {
+    // gix handles are not Send without gix's parallel feature; the planner
+    // reads from one thread, so each thread keeps its own views.
+    static VIEWS: std::cell::RefCell<HashMap<PathBuf, Option<crate::gixview::View>>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+/// Runs `f` on the gix view of `dir`, when gix is on and opens the repository.
+pub fn with_view<T>(dir: &Path, f: impl FnOnce(&crate::gixview::View) -> Option<T>) -> Option<T> {
+    if !*USE_GIX {
+        return None;
+    }
+    VIEWS.with(|v| {
+        let mut map = v.borrow_mut();
+        let view = map
+            .entry(dir.to_path_buf())
+            .or_insert_with(|| crate::gixview::open(dir));
+        view.as_ref().and_then(f)
+    })
+}
+
+/// The gix answer, checked against git under KITLINE_GIX_CHECK, else git's.
+pub fn checked<T: PartialEq + std::fmt::Debug>(
+    what: &str,
+    gix: Option<T>,
+    git: impl FnOnce() -> T,
+) -> T {
+    match gix {
+        Some(a) if *GIX_CHECK => {
+            let b = git();
+            if a != b {
+                eprintln!("kitline gix check: {what}: gix {a:?} git {b:?}");
+                return b;
+            }
+            a
+        }
+        Some(a) => a,
+        None => git(),
+    }
+}
+
 fn with_repo<T>(dir: &Path, f: impl FnOnce(&Path, &mut Repo) -> T) -> T {
     let mut map = REPOS.lock().unwrap_or_else(|e| e.into_inner());
     let repo = map.entry(dir.to_path_buf()).or_default();
@@ -134,14 +183,37 @@ impl Repo {
         if let Some(hit) = self.names.get(name) {
             return Some(hit.clone());
         }
-        let got = self.ask(dir, "info", name)?.map(|(oid, _, _)| oid);
+        let via_gix = with_view(dir, |v| v.resolve(name));
+        let got = match via_gix {
+            Some(oid) if !*GIX_CHECK => Some(oid),
+            other => {
+                let git = self.ask(dir, "info", name)?.map(|(oid, _, _)| oid);
+                if let Some(a) = &other {
+                    if Some(a) != git.as_ref() {
+                        eprintln!("kitline gix check: resolve {name}: gix {a} git {git:?}");
+                    }
+                }
+                git
+            }
+        };
         self.names.insert(name.to_string(), got.clone());
         Some(got)
     }
 
     fn graph(&mut self, dir: &Path) -> Option<&Graph> {
         if self.graph.is_none() {
-            self.graph = Some(load_graph(dir));
+            let rows = with_view(dir, |v| v.graph());
+            let g = match rows {
+                Some(rows) => {
+                    let g = graph_from_rows(rows.rows);
+                    if *GIX_CHECK {
+                        check_graph(&g, load_graph(dir).as_ref());
+                    }
+                    Some(g)
+                }
+                None => load_graph(dir),
+            };
+            self.graph = Some(g);
         }
         self.graph.as_ref().and_then(|g| g.as_ref())
     }
@@ -198,37 +270,7 @@ fn load_graph(dir: &Path) -> Option<Graph> {
         }
     }
     trees.resize(parents.len(), String::new());
-    // Generation numbers: 1 at a root, else one more than the largest parent.
-    // An ancestor always has a smaller number, which bounds every walk.
-    let n = parents.len();
-    let mut gen = vec![0u32; n];
-    let mut stack: Vec<(u32, bool)> = Vec::new();
-    for start in 0..n as u32 {
-        if gen[start as usize] != 0 {
-            continue;
-        }
-        stack.push((start, false));
-        while let Some((c, expanded)) = stack.pop() {
-            if gen[c as usize] != 0 {
-                continue;
-            }
-            if expanded {
-                let g = parents[c as usize]
-                    .iter()
-                    .map(|&p| gen[p as usize])
-                    .max()
-                    .unwrap_or(0);
-                gen[c as usize] = g + 1;
-            } else {
-                stack.push((c, true));
-                for &p in &parents[c as usize] {
-                    if gen[p as usize] == 0 {
-                        stack.push((p, false));
-                    }
-                }
-            }
-        }
-    }
+    let gen = generations(&parents);
     Some(Graph {
         index,
         parents,
@@ -263,12 +305,24 @@ pub fn rev(dir: &Path, name: &str) -> Option<Option<String>> {
 
 /// Type and bytes of the object `name` (a blob as `rev:path`, a commit).
 pub fn contents(dir: &Path, name: &str) -> Option<Option<(String, Vec<u8>)>> {
-    with_repo(dir, |d, r| {
+    let gix = with_view(dir, |v| v.contents(name));
+    if let Some(got) = &gix {
+        if !*GIX_CHECK {
+            return Some(Some(got.clone()));
+        }
+    }
+    let git = with_repo(dir, |d, r| {
         Some(
             r.ask(d, "contents", name)?
                 .map(|(_, kind, body)| (kind, body)),
         )
-    })
+    });
+    if let (Some(a), Some(b)) = (&gix, &git) {
+        if Some(a) != b.as_ref() {
+            eprintln!("kitline gix check: contents {name} differ");
+        }
+    }
+    git
 }
 
 /// Whether `older` is an ancestor of `newer` or the same commit, as
@@ -487,4 +541,111 @@ pub fn prefetch_ranges(dir: &Path, ranges: &[String], run: impl Fn(&str) -> Vec<
             r.ranges.insert(k, v);
         }
     });
+}
+
+fn generations(parents: &[Vec<u32>]) -> Vec<u32> {
+    // Generation numbers: 1 at a root, else one more than the largest parent.
+    // An ancestor always has a smaller number, which bounds every walk.
+    let n = parents.len();
+    let mut gen = vec![0u32; n];
+    let mut stack: Vec<(u32, bool)> = Vec::new();
+    for start in 0..n as u32 {
+        if gen[start as usize] != 0 {
+            continue;
+        }
+        stack.push((start, false));
+        while let Some((c, expanded)) = stack.pop() {
+            if gen[c as usize] != 0 {
+                continue;
+            }
+            if expanded {
+                let g = parents[c as usize]
+                    .iter()
+                    .map(|&p| gen[p as usize])
+                    .max()
+                    .unwrap_or(0);
+                gen[c as usize] = g + 1;
+            } else {
+                stack.push((c, true));
+                for &p in &parents[c as usize] {
+                    if gen[p as usize] == 0 {
+                        stack.push((p, false));
+                    }
+                }
+            }
+        }
+    }
+    gen
+}
+
+fn graph_from_rows(rows: Vec<(String, Vec<String>, String)>) -> Graph {
+    let mut index: HashMap<String, u32> = HashMap::new();
+    let mut parents: Vec<Vec<u32>> = Vec::new();
+    let id = |s: &str, index: &mut HashMap<String, u32>, parents: &mut Vec<Vec<u32>>| -> u32 {
+        if let Some(&i) = index.get(s) {
+            return i;
+        }
+        let i = parents.len() as u32;
+        index.insert(s.to_string(), i);
+        parents.push(Vec::new());
+        i
+    };
+    let mut tree_of: Vec<(u32, String)> = Vec::new();
+    for (c, ps, t) in rows {
+        let ci = id(&c, &mut index, &mut parents);
+        let pi: Vec<u32> = ps.iter().map(|p| id(p, &mut index, &mut parents)).collect();
+        parents[ci as usize] = pi;
+        tree_of.push((ci, t));
+    }
+    let mut trees = vec![String::new(); parents.len()];
+    for (ci, t) in tree_of {
+        trees[ci as usize] = t;
+    }
+    let gen = generations(&parents);
+    Graph {
+        index,
+        parents,
+        gen,
+        trees,
+    }
+}
+
+type Row = (String, Vec<String>, String);
+
+fn rows_of(g: &Graph) -> Vec<Row> {
+    let mut names = vec![String::new(); g.parents.len()];
+    for (k, &v) in &g.index {
+        names[v as usize] = k.clone();
+    }
+    let mut out: Vec<Row> = (0..g.parents.len())
+        .map(|i| {
+            let ps = g.parents[i]
+                .iter()
+                .map(|&p| names[p as usize].clone())
+                .collect();
+            (names[i].clone(), ps, g.trees[i].clone())
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+fn check_graph(g: &Graph, git: Option<&Graph>) {
+    let Some(git) = git else {
+        eprintln!("kitline gix check: graph: git could not list it");
+        return;
+    };
+    let (a, b) = (rows_of(g), rows_of(git));
+    if a != b {
+        let only_gix: Vec<&Row> = a.iter().filter(|r| !b.contains(r)).take(3).collect();
+        let only_git: Vec<&Row> = b.iter().filter(|r| !a.contains(r)).take(3).collect();
+        eprintln!(
+            "kitline gix check: graph rows only in gix {only_gix:?} only in git {only_git:?}"
+        );
+        eprintln!(
+            "kitline gix check: graph: gix {} commits, git {}, rows differ",
+            a.len(),
+            b.len()
+        );
+    }
 }

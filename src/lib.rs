@@ -1,5 +1,6 @@
 mod emit;
 mod gitutil;
+mod gixview;
 mod model;
 mod plan;
 mod scan;
