@@ -1,7 +1,7 @@
 #+title: Changelog
 #+options: toc:nil num:nil ^:{}
 
-* Unreleased
+* 0.1.3
 
 ** Changed
 
