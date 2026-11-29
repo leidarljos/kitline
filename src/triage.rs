@@ -1628,28 +1628,44 @@ fn require_full_history(repo: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// The refs `--trunk` may name, most specific first: a full ref, a local
+/// branch, the branch on `remote`, and `<remote>/<branch>` as typed.
+fn trunk_candidates(trunk: &str, remote: &str) -> Vec<String> {
+    if trunk.starts_with("refs/") {
+        return vec![trunk.to_string()];
+    }
+    let mut refs = vec![
+        format!("refs/heads/{trunk}"),
+        format!("refs/remotes/{remote}/{trunk}"),
+    ];
+    if let Some(branch) = trunk.strip_prefix(&format!("{remote}/")) {
+        if !branch.is_empty() {
+            refs.push(format!("refs/remotes/{remote}/{branch}"));
+        }
+    }
+    refs.dedup();
+    refs
+}
+
+fn trunk_not_found(trunk: &str, tried: &[String]) -> String {
+    format!("trunk {trunk} is not a head (tried {})", tried.join(", "))
+}
+
 fn trunk_ref(repo: &Path, trunk: &str, remote: &str) -> Result<Vec<u8>, String> {
-    let local = format!("refs/heads/{trunk}");
-    if verify_ref(repo, &local).is_some() {
-        return Ok(local.into_bytes());
-    }
-    let via = format!("refs/remotes/{remote}/{trunk}");
-    if verify_ref(repo, &via).is_some() {
-        return Ok(via.into_bytes());
-    }
-    Err(format!("trunk {trunk} is not a head"))
+    let tried = trunk_candidates(trunk, remote);
+    tried
+        .iter()
+        .find(|spec| verify_ref(repo, spec).is_some())
+        .map(|spec| spec.clone().into_bytes())
+        .ok_or_else(|| trunk_not_found(trunk, &tried))
 }
 
 fn trunk_tip(repo: &Path, trunk: &str, remote: &str) -> Result<String, String> {
-    let local = format!("refs/heads/{trunk}");
-    if let Some(sha) = verify_ref(repo, &local) {
-        return Ok(sha);
-    }
-    let via = format!("refs/remotes/{remote}/{trunk}");
-    if let Some(sha) = verify_ref(repo, &via) {
-        return Ok(sha);
-    }
-    Err(format!("trunk {trunk} is not a head"))
+    let tried = trunk_candidates(trunk, remote);
+    tried
+        .iter()
+        .find_map(|spec| verify_ref(repo, spec))
+        .ok_or_else(|| trunk_not_found(trunk, &tried))
 }
 
 fn verify_ref(repo: &Path, spec: &str) -> Option<String> {
@@ -2152,5 +2168,31 @@ mod order_tests {
         assert_eq!(order.last().copied(), Some(2));
         assert!(order.iter().position(|i| *i == 0).unwrap() < 2);
         assert!(order.iter().position(|i| *i == 1).unwrap() < 2);
+    }
+}
+
+#[cfg(test)]
+mod trunk_tests {
+    use super::{trunk_candidates, trunk_not_found};
+
+    #[test]
+    fn trunk_accepts_a_branch_a_remote_branch_and_a_full_ref() {
+        assert_eq!(
+            trunk_candidates("develop", "origin"),
+            vec!["refs/heads/develop", "refs/remotes/origin/develop"]
+        );
+        assert_eq!(
+            trunk_candidates("origin/develop", "origin"),
+            vec![
+                "refs/heads/origin/develop",
+                "refs/remotes/origin/origin/develop",
+                "refs/remotes/origin/develop",
+            ]
+        );
+        assert_eq!(
+            trunk_candidates("refs/remotes/upstream/main", "origin"),
+            vec!["refs/remotes/upstream/main"]
+        );
+        assert!(trunk_not_found("x", &["refs/heads/x".into()]).contains("tried refs/heads/x"));
     }
 }
