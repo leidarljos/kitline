@@ -1254,7 +1254,8 @@ fn git_stdin(args: &[&str], stdin: &[u8]) -> Result<Out, String> {
 fn command() -> Command {
     let mut cmd = Command::new("git");
     cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        // GIT_CONFIG_NOSYSTEM keeps the system config out; a GIT_CONFIG_SYSTEM
+        // path is refused by git wrappers that keep a hooks path there.
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_COUNT", "0")
         .env("LC_ALL", "C")

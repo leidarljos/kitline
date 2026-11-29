@@ -1,6 +1,12 @@
 #+title: Changelog
 #+options: toc:nil num:nil ^:{}
 
+* Unreleased
+
+** Fixed
+
+- Git runs without a =GIT_CONFIG_SYSTEM= path; =GIT_CONFIG_NOSYSTEM= keeps the system config out, and git wrappers that keep a hooks path in the system config refused the override, so every ref looked missing
+
 * 0.1.0
 
 A workspace file becomes an org report and a POSIX script for the ready slice.
