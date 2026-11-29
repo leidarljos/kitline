@@ -7,6 +7,10 @@
 
 - The version is set once in =[workspace.package]=. =kitline= and =kitline-core= inherit it, and the release stops before the build jobs when the pushed tag without its leading =v= differs from the =kitline= package version.
 
+** Fixed
+
+- The aarch64 EESSI check expected =lib64/ld-linux-aarch64.so.1=. The compat loader the compiler records is =compat/linux/aarch64/lib/ld-linux-aarch64.so.1=. x86_64 stays =lib64/ld-linux-x86-64.so.2=. Both come from one table in =eessi-link-check.sh=, and =--self-test= covers both arches.
+
 * 0.1.2
 
 ** Added
