@@ -1,6 +1,12 @@
 #+title: Changelog
 #+options: toc:nil num:nil ^:{}
 
+* Unreleased
+
+** Changed
+
+- The version is set once in =[workspace.package]=. =kitline= and =kitline-core= inherit it, and the release stops before the build jobs when the pushed tag without its leading =v= differs from the =kitline= package version.
+
 * 0.1.2
 
 ** Added

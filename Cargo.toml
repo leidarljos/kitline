@@ -3,9 +3,12 @@ resolver = "2"
 members = [".", "crates/kitline-core"]
 default-members = [".", "crates/kitline-core"]
 
+[workspace.package]
+version = "0.1.2"
+
 [package]
 name = "kitline"
-version = "0.1.2"
+version.workspace = true
 edition = "2021"
 rust-version = "1.89"
 license = "MIT"

@@ -9,7 +9,36 @@ permissions:
   contents: read
 
 jobs:
+  tag:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Read the pinned toolchain
+        id: pin
+        run: |
+          set -eu
+          : "${GITHUB_OUTPUT:?}"
+          channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)
+          test -n "$channel"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: ${{ steps.pin.outputs.channel }}
+
+      - name: Tag matches the kitline package version
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME#v}"
+          pkg=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "kitline") | .version')
+          if [ -z "$pkg" ] || [ "$tag" != "$pkg" ]; then
+            echo "tag ${tag} does not match kitline package version ${pkg}" >&2
+            exit 1
+          fi
+
   build:
+    needs: [tag]
     strategy:
       fail-fast: false
       matrix:
@@ -94,6 +123,7 @@ jobs:
           if-no-files-found: error
 
   eessi:
+    needs: [tag]
     strategy:
       fail-fast: false
       matrix:
