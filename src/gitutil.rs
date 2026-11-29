@@ -253,24 +253,50 @@ fn merge_tree_once(dir: &Path, left: &str, right: &str) -> (bool, String, Vec<St
     (false, tree, files)
 }
 
+fn range_of(base: &str, tip: &str) -> String {
+    if base.is_empty() {
+        tip.to_string()
+    } else {
+        format!("{base}..{tip}")
+    }
+}
+
+fn rev_list_once(dir: &Path, range: &str) -> Vec<String> {
+    ok(dir, &["rev-list", range])
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 pub fn commits_on(dir: &Path, base: &str, tip: &str) -> Vec<String> {
     if tip.is_empty() {
         return Vec::new();
     }
-    let range = if base.is_empty() {
-        tip.to_string()
-    } else {
-        format!("{base}..{tip}")
-    };
-    store::rev_list(dir, &range, || {
-        ok(dir, &["rev-list", &range])
-            .unwrap_or_default()
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .map(str::to_string)
-            .collect()
-    })
+    let range = range_of(base, tip);
+    store::rev_list(dir, &range, || rev_list_once(dir, &range))
+}
+
+/// The commit lists of many (base, tip) pairs, run in parallel ahead of
+/// commits_on.
+pub fn prefetch_commits(dir: &Path, pairs: &[(String, String)]) {
+    let ranges: Vec<String> = pairs
+        .iter()
+        .filter(|(_, t)| !t.is_empty())
+        .map(|(b, t)| range_of(b, t))
+        .collect();
+    store::prefetch_ranges(dir, &ranges, |r| rev_list_once(dir, r));
+}
+
+/// Whether some commit reachable from `target` has the tree `tree`.
+pub fn tree_on(dir: &Path, target: &str, tree: &str) -> bool {
+    if let Some(hit) = store::tree_on(dir, target, tree) {
+        return hit;
+    }
+    let out = git(dir, &["rev-list", "--format=%T", target]);
+    out.stdout.lines().any(|l| l.trim() == tree)
 }
 
 pub fn commit_message(dir: &Path, sha: &str) -> String {

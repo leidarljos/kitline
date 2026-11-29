@@ -409,6 +409,7 @@ fn prefetch(ws: &Workspace, ws_dir: &Path) {
     // repository name, clone, (base, head) per node in workspace order
     type Heads = Vec<(String, String)>;
     let mut by_repo: Vec<(String, PathBuf, Heads)> = Vec::new();
+    let mut ranges: Vec<(PathBuf, String, String)> = Vec::new();
     for node in &ws.node {
         let repo = node.repo.clone().unwrap_or_else(|| node.id.clone());
         let rel = node
@@ -430,10 +431,31 @@ fn prefetch(ws: &Workspace, ws_dir: &Path) {
             .as_deref()
             .and_then(|b| gitutil::rev(&dir, b))
             .unwrap_or_default();
+        let base = match &node.base_commit {
+            Some(c) => gitutil::expand(&dir, c),
+            None => target.clone(),
+        };
+        if !base.is_empty() && !head.is_empty() {
+            ranges.push((dir.clone(), base, head.clone()));
+        }
         match by_repo.iter_mut().find(|(r, d, _)| *r == repo && *d == dir) {
             Some((_, _, v)) => v.push((target, head)),
             None => by_repo.push((repo, dir, vec![(target, head)])),
         }
+    }
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for (d, _, _) in &ranges {
+        if !dirs.contains(d) {
+            dirs.push(d.clone());
+        }
+    }
+    for d in &dirs {
+        let pairs: Vec<(String, String)> = ranges
+            .iter()
+            .filter(|(x, _, _)| x == d)
+            .map(|(_, b, h)| (b.clone(), h.clone()))
+            .collect();
+        gitutil::prefetch_commits(d, &pairs);
     }
     for (_, dir, nodes) in &by_repo {
         let mut pairs: Vec<(String, String)> =
@@ -659,8 +681,7 @@ fn same_tree_landed(n: &Live) -> bool {
 }
 
 fn tree_on(dir: &Path, target: &str, tree: &str) -> bool {
-    let out = gitutil::git(dir, &["rev-list", "--format=%T", target]);
-    out.stdout.lines().any(|l| l.trim() == tree)
+    gitutil::tree_on(dir, target, tree)
 }
 
 fn pass_refusals(lives: &mut [Live]) {

@@ -30,6 +30,7 @@ struct Graph {
     index: HashMap<String, u32>,
     parents: Vec<Vec<u32>>,
     gen: Vec<u32>,
+    trees: Vec<String>,
 }
 
 #[derive(Default)]
@@ -41,6 +42,7 @@ struct Repo {
     merges: HashMap<(String, String), Merge>,
     counts: HashMap<(String, String), (u64, u64)>,
     ranges: HashMap<String, Vec<String>>,
+    tree_hits: HashMap<(String, String), bool>,
 }
 
 static REPOS: LazyLock<Mutex<HashMap<PathBuf, Repo>>> = LazyLock::new(Default::default);
@@ -158,7 +160,7 @@ impl Repo {
 
 fn load_graph(dir: &Path) -> Option<Graph> {
     let out = git_cmd(dir)
-        .args(["rev-list", "--parents", "--all"])
+        .args(["rev-list", "--parents", "--all", "--format=%T"])
         .stderr(Stdio::null())
         .output()
         .ok()?;
@@ -177,13 +179,25 @@ fn load_graph(dir: &Path) -> Option<Graph> {
         parents.push(Vec::new());
         i
     };
+    // "commit <oid> <parent>..." then the tree on its own line
+    let mut trees: Vec<String> = Vec::new();
+    let mut last: Option<u32> = None;
     for line in text.lines() {
-        let mut it = line.split_whitespace();
-        let Some(c) = it.next() else { continue };
-        let ci = id(c, &mut index, &mut parents);
-        let ps: Vec<u32> = it.map(|p| id(p, &mut index, &mut parents)).collect();
-        parents[ci as usize] = ps;
+        if let Some(rest) = line.strip_prefix("commit ") {
+            let mut it = rest.split_whitespace();
+            let Some(c) = it.next() else { continue };
+            let ci = id(c, &mut index, &mut parents);
+            let ps: Vec<u32> = it.map(|p| id(p, &mut index, &mut parents)).collect();
+            parents[ci as usize] = ps;
+            last = Some(ci);
+        } else if let Some(ci) = last.take() {
+            if trees.len() < parents.len() {
+                trees.resize(parents.len(), String::new());
+            }
+            trees[ci as usize] = line.trim().to_string();
+        }
     }
+    trees.resize(parents.len(), String::new());
     // Generation numbers: 1 at a root, else one more than the largest parent.
     // An ancestor always has a smaller number, which bounds every walk.
     let n = parents.len();
@@ -219,6 +233,7 @@ fn load_graph(dir: &Path) -> Option<Graph> {
         index,
         parents,
         gen,
+        trees,
     })
 }
 
@@ -412,4 +427,64 @@ pub fn rev_list(dir: &Path, range: &str, run: impl FnOnce() -> Vec<String>) -> V
         r.ranges.insert(range.to_string(), got.clone());
     });
     got
+}
+
+/// Whether some commit reachable from `target` (itself included) has the
+/// tree `tree`, as a search of `git rev-list --format=%T target` answers.
+pub fn tree_on(dir: &Path, target: &str, tree: &str) -> Option<bool> {
+    with_repo(dir, |d, r| {
+        let key = (target.to_string(), tree.to_string());
+        if let Some(&hit) = r.tree_hits.get(&key) {
+            return Some(hit);
+        }
+        let t = r.node(d, target)?;
+        let g = r.graph(d)?;
+        let seen = ancestors(g, t);
+        if seen
+            .iter()
+            .zip(&g.trees)
+            .any(|(on, tr)| *on && tr.is_empty())
+        {
+            return None; // a commit without its tree: ask git
+        }
+        let hit = seen.iter().zip(&g.trees).any(|(on, tr)| *on && tr == tree);
+        r.tree_hits.insert(key, hit);
+        Some(hit)
+    })
+}
+
+/// Runs the range lists not yet held on up to eight threads, each through
+/// `run`, and keeps the answers for rev_list.
+pub fn prefetch_ranges(dir: &Path, ranges: &[String], run: impl Fn(&str) -> Vec<String> + Sync) {
+    let todo: Vec<String> = with_repo(dir, |_, r| {
+        let mut v: Vec<String> = Vec::new();
+        for x in ranges {
+            if !r.ranges.contains_key(x) && !v.contains(x) {
+                v.push(x.clone());
+            }
+        }
+        v
+    });
+    if todo.is_empty() {
+        return;
+    }
+    let chunk = todo.len().div_ceil(8);
+    let got: Vec<(String, Vec<String>)> = std::thread::scope(|sc| {
+        let handles: Vec<_> = todo
+            .chunks(chunk)
+            .map(|part| {
+                let run = &run;
+                sc.spawn(move || part.iter().map(|x| (x.clone(), run(x))).collect::<Vec<_>>())
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap_or_default())
+            .collect()
+    });
+    with_repo(dir, |_, r| {
+        for (k, v) in got {
+            r.ranges.insert(k, v);
+        }
+    });
 }
