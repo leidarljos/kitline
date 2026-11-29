@@ -3,6 +3,7 @@ mod gitutil;
 mod model;
 mod plan;
 mod scan;
+mod store;
 mod triage;
 
 pub fn run() -> i32 {

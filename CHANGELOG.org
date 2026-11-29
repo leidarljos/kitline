@@ -3,6 +3,10 @@
 
 * Unreleased
 
+** Changed
+
+- One long-lived view per repository (=src/store.rs=): names and blobs through one =git cat-file --batch-command=, ancestry and ahead/behind counts from the commit graph read once with =git rev-list --parents --all=, trial merges of all node and sibling pairs through one =git merge-tree --stdin=, range lists kept for the run; every answer is git's, and a query the store cannot answer runs the one-off command. A 47-node workspace over six repositories went from 150.8 s to 11.8 s with a byte-identical report and script
+
 ** Fixed
 
 - The pin scan reads only =build.zig.zon=, =Cargo.toml= and =.wrap= blobs; it read every file of a tree, one git call each, so a workspace on a large repository took minutes per node

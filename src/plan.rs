@@ -157,6 +157,7 @@ fn build(cli: &Cli) -> Result<Report, String> {
     };
     let check = ws.publish_check.as_ref().map(|cmd| run_cmd(cmd));
 
+    prefetch(&ws, &ws_dir);
     let mut lives = Vec::new();
     for node in &ws.node {
         lives.push(inspect(node, &ws, &ws_dir)?);
@@ -397,6 +398,54 @@ fn abs_path(base: &Path, p: &str) -> PathBuf {
         std::env::current_dir()
             .unwrap_or_else(|_| PathBuf::from("."))
             .join(joined)
+    }
+}
+
+// The trial merges the plan asks for, run per repository in one git process
+// before the nodes are inspected: each node's head into its base, and every
+// pair of heads in one repository (sibling_notes). A pair missed here is merged
+// on its own when asked for, so this changes the cost, not the answers.
+fn prefetch(ws: &Workspace, ws_dir: &Path) {
+    // repository name, clone, (base, head) per node in workspace order
+    type Heads = Vec<(String, String)>;
+    let mut by_repo: Vec<(String, PathBuf, Heads)> = Vec::new();
+    for node in &ws.node {
+        let repo = node.repo.clone().unwrap_or_else(|| node.id.clone());
+        let rel = node
+            .path
+            .clone()
+            .or_else(|| ws.repos.get(&repo).map(|r| r.path.clone()))
+            .unwrap_or_else(|| repo.clone());
+        let dir = abs_path(ws_dir, &rel);
+        if !dir.exists() || node.gate.is_some() || node.kind.as_deref() == Some("gate") {
+            continue;
+        }
+        let head = node
+            .branch
+            .as_deref()
+            .and_then(|b| gitutil::rev(&dir, b))
+            .unwrap_or_default();
+        let target = node
+            .base
+            .as_deref()
+            .and_then(|b| gitutil::rev(&dir, b))
+            .unwrap_or_default();
+        match by_repo.iter_mut().find(|(r, d, _)| *r == repo && *d == dir) {
+            Some((_, _, v)) => v.push((target, head)),
+            None => by_repo.push((repo, dir, vec![(target, head)])),
+        }
+    }
+    for (_, dir, nodes) in &by_repo {
+        let mut pairs: Vec<(String, String)> =
+            nodes.iter().filter(|(t, h)| t != h).cloned().collect();
+        for i in 0..nodes.len() {
+            for j in (i + 1)..nodes.len() {
+                if nodes[i].1 != nodes[j].1 {
+                    pairs.push((nodes[i].1.clone(), nodes[j].1.clone()));
+                }
+            }
+        }
+        gitutil::prefetch_merges(dir, &pairs);
     }
 }
 

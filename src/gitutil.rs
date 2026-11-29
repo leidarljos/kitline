@@ -2,6 +2,8 @@ use std::ffi::OsStr;
 use std::path::Path;
 use std::process::Command;
 
+use crate::store;
+
 pub struct GitOut {
     pub status: i32,
     pub stdout: String,
@@ -14,7 +16,7 @@ pub struct GitRaw {
     pub stderr: Vec<u8>,
 }
 
-fn git_cmd(dir: &Path) -> Command {
+pub(crate) fn git_cmd(dir: &Path) -> Command {
     let mut cmd = Command::new("git");
     cmd.arg("--no-pager")
         .current_dir(dir)
@@ -68,6 +70,9 @@ pub fn ok(dir: &Path, args: &[&str]) -> Option<String> {
 }
 
 pub fn rev(dir: &Path, spec: &str) -> Option<String> {
+    if let Some(got) = store::rev(dir, spec) {
+        return got;
+    }
     ok(dir, &["rev-parse", "--verify", spec])
 }
 
@@ -78,6 +83,9 @@ pub fn tree_of(dir: &Path, spec: &str) -> Option<String> {
 pub fn is_ancestor(dir: &Path, older: &str, newer: &str) -> bool {
     if older.is_empty() || newer.is_empty() {
         return false;
+    }
+    if let Some(got) = store::is_ancestor(dir, older, newer) {
+        return got;
     }
     git(
         dir,
@@ -101,6 +109,9 @@ pub fn ahead_behind(dir: &Path, target: &str, head: &str) -> Option<(u64, u64)> 
     if target.is_empty() || head.is_empty() {
         return None;
     }
+    if let Some(got) = store::ahead_behind(dir, target, head) {
+        return Some(got);
+    }
     let spec = format!("{target}...{head}");
     let text = ok(
         dir,
@@ -123,6 +134,13 @@ pub fn show_text(dir: &Path, rev: &str, path: &str) -> Option<String> {
         return None;
     }
     let spec = format!("{rev}:{path}");
+    match store::contents(dir, &spec) {
+        Some(None) => return None,
+        Some(Some((kind, body))) if kind == "blob" => {
+            return Some(String::from_utf8_lossy(&body).trim().to_string())
+        }
+        _ => {}
+    }
     ok(dir, &["show", &spec])
 }
 
@@ -193,6 +211,21 @@ pub fn merge_tree(dir: &Path, left: &str, right: &str) -> (bool, String, Vec<Str
     if left.is_empty() || right.is_empty() {
         return (true, String::new(), Vec::new());
     }
+    if let Some(got) = store::merge(dir, left, right) {
+        return got;
+    }
+    let got = merge_tree_once(dir, left, right);
+    store::keep_merge(dir, left, right, &got);
+    got
+}
+
+/// Trial merges of many pairs in one git process; merge_tree then answers
+/// them from memory.
+pub fn prefetch_merges(dir: &Path, pairs: &[(String, String)]) {
+    store::prefetch_merges(dir, pairs);
+}
+
+fn merge_tree_once(dir: &Path, left: &str, right: &str) -> (bool, String, Vec<String>) {
     let out = git(
         dir,
         &[
@@ -229,16 +262,28 @@ pub fn commits_on(dir: &Path, base: &str, tip: &str) -> Vec<String> {
     } else {
         format!("{base}..{tip}")
     };
-    ok(dir, &["rev-list", &range])
-        .unwrap_or_default()
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(str::to_string)
-        .collect()
+    store::rev_list(dir, &range, || {
+        ok(dir, &["rev-list", &range])
+            .unwrap_or_default()
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect()
+    })
 }
 
 pub fn commit_message(dir: &Path, sha: &str) -> String {
+    if let Some(Some((kind, body))) = store::contents(dir, sha) {
+        if kind == "commit" {
+            let text = String::from_utf8_lossy(&body);
+            if !text.contains("\nencoding ") {
+                // The message follows the first empty line of a commit object.
+                let msg = text.split_once("\n\n").map(|(_, m)| m).unwrap_or("");
+                return msg.trim().to_string();
+            }
+        }
+    }
     ok(dir, &["log", "-1", "--format=%B", sha]).unwrap_or_default()
 }
 
