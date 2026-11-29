@@ -70,3 +70,9 @@ Pins come from =build.zig.zon=, Cargo manifests, meson wrap files, and the Cargo
 A run file marks nodes that have already merged.
 =--tickets= is optional.
 =--online= is the only switch that may call =git ls-remote=.
+
+* Release
+
+A release bump sets =[workspace.package] version= in the root
+=Cargo.toml=, runs =cargo update --workspace=, and is tagged
+=v= plus that version. The release refuses a tag that differs.
