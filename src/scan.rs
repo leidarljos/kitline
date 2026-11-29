@@ -22,15 +22,19 @@ pub struct Pin {
 pub fn scan_rev(dir: &Path, rev: &str, metadata_rev: &[String]) -> Vec<Pin> {
     let mut out = Vec::new();
     for file in gitutil::list_files(dir, rev) {
-        if file == ".cargo/config.toml" || file.ends_with("/.cargo/config.toml") {
+        // Only manifests carry pins; the name decides before the blob is read,
+        // so a large tree costs one listing, not one read per file.
+        let zon = file == "build.zig.zon" || file.ends_with("/build.zig.zon");
+        let cargo = file == "Cargo.toml" || file.ends_with("/Cargo.toml");
+        if !(zon || cargo || file.ends_with(".wrap")) {
             continue;
         }
         let Some(text) = gitutil::show_text(dir, rev, &file) else {
             continue;
         };
-        if file == "build.zig.zon" || file.ends_with("/build.zig.zon") {
+        if zon {
             scan_zon(&text, &file, &mut out);
-        } else if file == "Cargo.toml" || file.ends_with("/Cargo.toml") {
+        } else if cargo {
             let root = file == "Cargo.toml";
             scan_cargo(&text, &file, root, metadata_rev, &mut out);
         } else if file.ends_with(".wrap") {

@@ -5,6 +5,7 @@
 
 ** Fixed
 
+- The pin scan reads only =build.zig.zon=, =Cargo.toml= and =.wrap= blobs; it read every file of a tree, one git call each, so a workspace on a large repository took minutes per node
 - Git runs without a =GIT_CONFIG_SYSTEM= path; =GIT_CONFIG_NOSYSTEM= keeps the system config out, and git wrappers that keep a hooks path in the system config refused the override, so every ref looked missing
 
 * 0.1.0
