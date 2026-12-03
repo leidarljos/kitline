@@ -1488,10 +1488,11 @@ dependencies = [
 
 [[package]]
 name = "kitline"
-version = "0.1.0"
+version = "0.1.3"
 dependencies = [
  "clap",
  "gix",
+ "kitline-core",
  "serde",
  "sha2",
  "toml",
@@ -1499,7 +1500,7 @@ dependencies = [
 
 [[package]]
 name = "kitline-core"
-version = "0.1.0"
+version = "0.1.3"
 dependencies = [
  "claimdag",
  "deedar",

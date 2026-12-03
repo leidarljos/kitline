@@ -1,6 +1,36 @@
 #+title: kitline
 #+options: toc:nil num:nil ^:{}
 
+[[file:assets/kitline-logo.png]]
+
+Triage, stamp, and track are the commands a bot runs. See QUICKSTART.org.
+
+* Install
+
+One command installs a prebuilt kitline:
+
+#+begin_src sh
+curl -fsSL https://github.com/leidarljos/kitline/releases/latest/download/install.sh | sh
+#+end_src
+
+The script checks SHA256SUMS, then copies the binary to
+$HOME/.local/bin. On Linux that binary is the musl asset. On macOS
+that binary is the apple-darwin asset. Set KITLINE_INSTALL_DIR to
+choose a different directory. The musl asset is the portable Linux
+binary. It runs on a glibc host.
+
+=kitline-x86_64-linux-eessi-2026.06= and
+=kitline-aarch64-linux-eessi-2026.06= are best-effort. Each file is
+listed in SHA256SUMS when it is present, and left out when it is
+missing. One architecture can be present while the other is
+missing. An EESSI asset needs =/cvmfs/software.eessi.io= mounted.
+
+A present EESSI file is on the release when the build job succeeded
+and the run was not cancelled.
+
+https://github.com/leidarljos/kitline/releases/latest/download/kitline-x86_64-linux-eessi-2026.06
+https://github.com/leidarljos/kitline/releases/latest/download/kitline-aarch64-linux-eessi-2026.06
+
 kitline reads one TOML (Tom's Obvious Minimal Language) workspace.
 It writes an org report and a POSIX sh script.
 The script lists the commands for nodes that are ready to merge.
@@ -51,3 +81,9 @@ A 47-node workspace over six repositories plans in 1.3 s.
 |---|---|
 | =KITLINE_GIX=0= | every read through git processes |
 | =KITLINE_GIX_CHECK=1= | git answers every gix read as well; a difference prints on stderr and git's answer is kept |
+
+* Release
+
+A release bump sets =[workspace.package] version= in the root
+=Cargo.toml=, runs =cargo update --workspace=, and is tagged
+=v= plus that version. The release refuses a tag that differs.

@@ -4,7 +4,7 @@ use sha2::{Digest, Sha256};
 
 use crate::change::{ObjectId, RevId};
 use crate::error::{Error, Result};
-use crate::gitcmd::{git, git_stdin, git_text};
+use crate::gitcmd::{git, git_stdin, git_text, DiffRepo};
 
 /// A revision is the series content and the base it sits on.
 /// The base is not an input to [`RevId`].
@@ -30,6 +30,11 @@ pub fn tree_equal(a: &ObjectId, b: &ObjectId) -> bool {
 }
 
 /// `RevId` of `base..tip`. `base` is recorded and not hashed.
+///
+/// The patch id uses the tracked attributes of `tip`. Another branch's
+/// checkout, an untracked `.gitattributes`, `info/attributes`, and user or
+/// system diff attributes are not part of the id. A clean range keeps the
+/// id it had without those files.
 pub fn revision(repo: &Path, base: &str, tip: &str) -> Result<Revision> {
     let base_id = resolve(repo, base)?;
     let tip_id = resolve(repo, tip)?;
@@ -49,8 +54,11 @@ fn rev_of(repo: &Path, base: &str, tip: &str) -> Result<RevId> {
     let mut hasher = Sha256::new();
     hasher.update(b"kitline-revid-v1\n");
     if !listed.is_empty() {
+        // One shared object repository for the whole range. Its attributes
+        // are the tip's, including for earlier commits in the series.
+        let diff = DiffRepo::open(repo, tip)?;
         for sha in listed.split_whitespace() {
-            feed_commit(&mut hasher, repo, sha)?;
+            feed_commit(&mut hasher, &diff, sha)?;
         }
     }
     let digest = hasher.finalize();
@@ -62,10 +70,10 @@ fn rev_of(repo: &Path, base: &str, tip: &str) -> Result<RevId> {
 /// Per commit, in series order: 20-byte `git patch-id --verbatim`, then the
 /// exact message bytes, then the author ident `Name <email>`. Lengths are
 /// big-endian u32. The base commit is not included.
-fn feed_commit(hasher: &mut Sha256, repo: &Path, sha: &str) -> Result<()> {
-    refuse_merge_or_empty(repo, sha)?;
+fn feed_commit(hasher: &mut Sha256, repo: &DiffRepo, sha: &str) -> Result<()> {
+    refuse_merge_or_empty(repo.path(), sha)?;
     let patch = patch_id(repo, sha)?;
-    let raw = git(Some(repo), &["cat-file", "commit", sha])?;
+    let raw = git(Some(repo.path()), &["cat-file", "commit", sha])?;
     let (headers, message) = split_once(&raw, b"\n\n")
         .ok_or_else(|| Error::Git(format!("commit {sha} has no message separator")))?;
     let author = author_ident(headers)?;
@@ -116,22 +124,19 @@ fn refuse_merge_or_empty(repo: &Path, sha: &str) -> Result<()> {
     Ok(())
 }
 
-fn patch_id(repo: &Path, sha: &str) -> Result<[u8; 20]> {
-    let diff = git(
-        Some(repo),
-        &[
-            "-c",
-            "core.abbrev=40",
-            "diff-tree",
-            "--no-color",
-            "--patch",
-            "--binary",
-            "--root",
-            "-r",
-            "--full-index",
-            sha,
-        ],
-    )?;
+fn patch_id(repo: &DiffRepo, sha: &str) -> Result<[u8; 20]> {
+    let diff = repo.run(&[
+        "-c",
+        "core.abbrev=40",
+        "diff-tree",
+        "--no-color",
+        "--patch",
+        "--binary",
+        "--root",
+        "-r",
+        "--full-index",
+        sha,
+    ])?;
     let out = git_stdin(None, &["patch-id", "--verbatim"], Some(&diff))?;
     let text = String::from_utf8_lossy(&out);
     let hex = text

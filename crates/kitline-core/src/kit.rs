@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::change::{encode_hex, ObjectId, RevId};
 use crate::error::{Error, Result};
-use crate::gitcmd::{git, git_text, TempDir};
+use crate::gitcmd::{git, git_text, shared_repo, DiffRepo, TempDir};
 use crate::rev::{resolve, revision, Revision};
 use crate::trailer::read_commit;
 
@@ -181,12 +181,15 @@ pub fn kit_verify(repo: &Path, kit_dir: &Path, store: &Path) -> Result<Revision>
     let bundle = kit_dir.join("kit.bundle");
     let tmp = TempDir::new()?;
     let clone = tmp.path().join("repo");
+    // Share objects and skip the caller checkout. That tree can be large
+    // and unrelated to the series. `git am` adds a worktree at the base.
     git(
         None,
         &[
             "clone",
             "--quiet",
-            "--local",
+            "--shared",
+            "--no-checkout",
             repo.to_str()
                 .ok_or_else(|| Error::Kit("repo path is not utf-8".into()))?,
             clone
@@ -242,23 +245,9 @@ pub fn kit_verify(repo: &Path, kit_dir: &Path, store: &Path) -> Result<Revision>
 }
 
 fn write_bundle(repo: &Path, base: &ObjectId, tip: &ObjectId, dest: &Path) -> Result<()> {
-    let scratch = TempDir::new()?;
-    let clone = scratch.path().join("repo");
+    let shared = shared_repo(repo)?;
     git(
-        None,
-        &[
-            "clone",
-            "--quiet",
-            "--local",
-            repo.to_str()
-                .ok_or_else(|| Error::Kit("repo path is not utf-8".into()))?,
-            clone
-                .to_str()
-                .ok_or_else(|| Error::Kit("clone path is not utf-8".into()))?,
-        ],
-    )?;
-    git(
-        Some(&clone),
+        Some(shared.path()),
         &["update-ref", "refs/heads/kit-tip", tip.as_str()],
     )?;
     refuse_symlink(dest)?;
@@ -273,7 +262,7 @@ fn write_bundle(repo: &Path, base: &ObjectId, tip: &ObjectId, dest: &Path) -> Re
         .map_err(|e| Error::Kit(format!("{}: {e}", tmp.display())))?;
     let exclude = format!("^{}", base.as_str());
     if let Err(e) = git(
-        Some(&clone),
+        Some(shared.path()),
         &["bundle", "create", tmp_arg, "refs/heads/kit-tip", &exclude],
     ) {
         let _ = std::fs::remove_file(&tmp);
@@ -286,63 +275,44 @@ fn format_series(repo: &Path, base: &str, tip: &str) -> Result<Vec<u8>> {
     if base.starts_with('-') || tip.starts_with('-') {
         return Err(Error::Kit("revision must not be an option".into()));
     }
-    // Resolve before the scratch clone. Clone copies objects, not every ref,
-    // so `refs/kitline/tip` would not exist there.
+    // Resolve on the source. A shared object repository has the commits by
+    // id, including a ref that is not under `refs/heads`, and it does not
+    // copy `format.*` or the checkout's attributes.
     let base_id = resolve(repo, base)?;
     let tip_id = resolve(repo, tip)?;
-    // format-patch in a scratch clone so the source repo's format.headers
-    // (and any other mail config clone does not copy) cannot change the mbox.
-    // diff.renames and format.headers are pinned on the command line as well.
-    let scratch = TempDir::new()?;
-    let clone = scratch.path().join("repo");
-    git(
-        None,
-        &[
-            "clone",
-            "--quiet",
-            "--local",
-            repo.to_str()
-                .ok_or_else(|| Error::Kit("repo path is not utf-8".into()))?,
-            clone
-                .to_str()
-                .ok_or_else(|| Error::Kit("clone path is not utf-8".into()))?,
-        ],
-    )?;
+    let diff = DiffRepo::open(repo, tip_id.as_str())?;
     let range = format!("{}..{}", base_id.as_str(), tip_id.as_str());
-    git(
-        Some(&clone),
-        &[
-            "-c",
-            "format.numbered=auto",
-            "-c",
-            "format.signOff=false",
-            "-c",
-            "format.signature=",
-            "-c",
-            "format.coverLetter=false",
-            "-c",
-            "format.useAutoBase=false",
-            "-c",
-            "format.subjectPrefix=PATCH",
-            "-c",
-            "diff.noprefix=false",
-            "-c",
-            "diff.mnemonicPrefix=false",
-            "-c",
-            "diff.renames=true",
-            "-c",
-            "format.headers=",
-            "-c",
-            "core.abbrev=40",
-            "-c",
-            "i18n.logOutputEncoding=utf-8",
-            "format-patch",
-            "--stdout",
-            "--no-signature",
-            "--end-of-options",
-            &range,
-        ],
-    )
+    diff.run(&[
+        "-c",
+        "format.numbered=auto",
+        "-c",
+        "format.signOff=false",
+        "-c",
+        "format.signature=",
+        "-c",
+        "format.coverLetter=false",
+        "-c",
+        "format.useAutoBase=false",
+        "-c",
+        "format.subjectPrefix=PATCH",
+        "-c",
+        "diff.noprefix=false",
+        "-c",
+        "diff.mnemonicPrefix=false",
+        "-c",
+        "diff.renames=true",
+        "-c",
+        "format.headers=",
+        "-c",
+        "core.abbrev=40",
+        "-c",
+        "i18n.logOutputEncoding=utf-8",
+        "format-patch",
+        "--stdout",
+        "--no-signature",
+        "--end-of-options",
+        &range,
+    ])
 }
 
 /// Apply `series.mbox` with `git am` onto `base` and require the same

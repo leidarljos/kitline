@@ -13,6 +13,36 @@
 - The pin scan reads only =build.zig.zon=, =Cargo.toml= and =.wrap= blobs; it read every file of a tree, one git call each, so a workspace on a large repository took minutes per node
 - Git runs without a =GIT_CONFIG_SYSTEM= path; =GIT_CONFIG_NOSYSTEM= keeps the system config out, and git wrappers that keep a hooks path in the system config refused the override, so every ref looked missing
 
+* 0.1.3
+
+** Changed
+
+- The version is set once in =[workspace.package]=. =kitline= and =kitline-core= inherit it, and the release stops before the build jobs when the pushed tag without its leading =v= differs from the =kitline= package version.
+
+** Fixed
+
+- The aarch64 EESSI check expected =lib64/ld-linux-aarch64.so.1=. The compat loader the compiler records is =compat/linux/aarch64/lib/ld-linux-aarch64.so.1=. x86_64 stays =lib64/ld-linux-x86-64.so.2=. Both come from one table in =eessi-link-check.sh=, and =--self-test= covers both arches.
+
+* 0.1.2
+
+** Added
+
+- =kitline-x86_64-linux-eessi-2026.06= and =kitline-aarch64-linux-eessi-2026.06= are best-effort assets for the EESSI 2026.06 generic tree. Each file is listed in SHA256SUMS when it is present, and left out when it is missing. One architecture can be present while the other is missing. A present file is on the release when the build job succeeded and the run was not cancelled. Each needs =/cvmfs/software.eessi.io= mounted. =install.sh= installs the musl asset on Linux and the apple-darwin asset on macOS.
+
+** Fixed
+
+- The release refuses a newline inside the baked EESSI rpath filter and leaves that wrapper unchanged
+
+* 0.1.1
+
+** Fixed
+
+- Linux musl release binaries link statically through rustc, and the release refuses an asset with an =INTERP= header or a =NEEDED= entry
+
+** Changed
+
+- =kitline triage verify= re-checks every DROP row, parent-before-child order, cited commits, each branch tip, and the ahead and behind counts. =#+include= and =#+exclude= select the heads in the =#+snapshot=
+
 * 0.1.0
 
 A workspace file becomes an org report and a POSIX script for the ready slice.
@@ -26,3 +56,5 @@ A workspace file becomes an org report and a POSIX script for the ready slice.
 - ABI, capnp, and schema claims
 - Patch, privacy, and trailer rules
 - Batch order, cycles, and a rerun after a landing
+- Triage groups stacks and writes the landing order
+- stamp and track for a Kitline-Change trailer
