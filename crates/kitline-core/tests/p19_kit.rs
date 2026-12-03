@@ -11,6 +11,43 @@ fn commit_with_id(repo: &Path, message: &str, author: &str, committer: &str) {
     common::commit(repo, &stamped.message, author, committer);
 }
 
+fn text_edit(parent: &Path) -> (common::Repo, String, String) {
+    let repo = common::repo(parent);
+    common::write(&repo.path, "f", "a\n");
+    common::commit(
+        &repo.path,
+        "base\n",
+        "2020-01-01T00:00:00+0000",
+        "2020-01-01T00:00:00+0000",
+    );
+    let base = common::head(&repo.path);
+    common::write(&repo.path, "f", "a\nb\n");
+    common::commit(
+        &repo.path,
+        "edit the text\n",
+        "2020-01-02T00:00:00+0000",
+        "2020-01-02T00:00:00+0000",
+    );
+    let tip = common::head(&repo.path);
+    (repo, base, tip)
+}
+
+fn sha256_repo(parent: &Path) -> common::Repo {
+    let path = parent.join("repo");
+    std::fs::create_dir_all(&path).unwrap();
+    common::git_here(&[
+        "init",
+        "-q",
+        "--object-format=sha256",
+        "-b",
+        "main",
+        path.to_str().unwrap(),
+    ]);
+    common::git(&path, &["config", "user.name", "Kit Tester"], &[]);
+    common::git(&path, &["config", "user.email", "kit@example.com"], &[]);
+    common::Repo { path }
+}
+
 #[test]
 fn bundle_and_mbox_share_one_rev_and_verify_rejects_a_flipped_byte() {
     let root = common::Tmp::new();
@@ -195,6 +232,276 @@ fn verify_accepts_a_rename_when_diff_renames_is_false() {
     let out = root.path().join("kit");
     let store = root.path().join("store");
     let made = kit_make(&repo.path, &format!("{base}..{tip}"), &out, &store, None).unwrap();
+    let checked = kit_verify(&repo.path, &out, &store).unwrap();
+    assert!(identical(&made.revision, &checked));
+}
+
+#[test]
+fn info_attributes_minus_diff_keeps_one_rev_for_make_verify_and_clone() {
+    let root = common::Tmp::new();
+    let repo = common::repo(root.path());
+    common::write(&repo.path, "f", "a\n");
+    common::commit(
+        &repo.path,
+        "base\n",
+        "2020-01-01T00:00:00+0000",
+        "2020-01-01T00:00:00+0000",
+    );
+    let base = common::head(&repo.path);
+    common::write(&repo.path, "f", "a\nb\n");
+    commit_with_id(
+        &repo.path,
+        "edit the text\n",
+        "2020-01-02T00:00:00+0000",
+        "2020-01-02T00:00:00+0000",
+    );
+    let tip = common::head(&repo.path);
+    let clean = revision(&repo.path, &base, &tip).unwrap();
+
+    let info = repo.path.join(".git/info");
+    std::fs::create_dir_all(&info).unwrap();
+    std::fs::write(info.join("attributes"), "* -diff\n").unwrap();
+    let rev = revision(&repo.path, &base, &tip).unwrap();
+    assert!(identical(&clean, &rev));
+
+    let out = root.path().join("kit");
+    let store = root.path().join("store");
+    let made = kit_make(&repo.path, &format!("{base}..{tip}"), &out, &store, None).unwrap();
+    assert!(identical(&made.revision, &rev));
+    let checked = kit_verify(&repo.path, &out, &store).unwrap();
+    assert!(identical(&made.revision, &checked));
+
+    let fresh = root.path().join("fresh");
+    common::git_here(&[
+        "clone",
+        "-q",
+        "--local",
+        repo.path.to_str().unwrap(),
+        fresh.to_str().unwrap(),
+    ]);
+    let cloned = revision(&fresh, &base, &tip).unwrap();
+    assert!(identical(&rev, &cloned));
+    let checked_fresh = kit_verify(&fresh, &out, &store).unwrap();
+    assert!(identical(&made.revision, &checked_fresh));
+}
+
+#[test]
+fn range_tip_attributes_hold_on_another_branch_and_a_base_only_clone() {
+    let root = common::Tmp::new();
+    let repo = common::repo(root.path());
+    common::write(&repo.path, "f", "a\n");
+    std::fs::create_dir(repo.path.join("dir")).unwrap();
+    common::write(&repo.path, "dir/h", "x\n");
+    common::commit(
+        &repo.path,
+        "base\n",
+        "2020-01-01T00:00:00+0000",
+        "2020-01-01T00:00:00+0000",
+    );
+    let base = common::head(&repo.path);
+    common::git(&repo.path, &["branch", "basepoint"], &[]);
+    common::write(&repo.path, "f", "a\nb\n");
+    common::write(&repo.path, "dir/h", "x\ny\n");
+    commit_with_id(
+        &repo.path,
+        "edit the text\n",
+        "2020-01-02T00:00:00+0000",
+        "2020-01-02T00:00:00+0000",
+    );
+    common::write(&repo.path, "dir/.gitattributes", "* -diff\n");
+    commit_with_id(
+        &repo.path,
+        "mark the directory\n",
+        "2020-01-03T00:00:00+0000",
+        "2020-01-03T00:00:00+0000",
+    );
+    let tip = common::head(&repo.path);
+    common::git(&repo.path, &["branch", "series"], &[]);
+    let at_tip = revision(&repo.path, &base, &tip).unwrap();
+
+    common::git(
+        &repo.path,
+        &["checkout", "-q", "-b", "other", "basepoint"],
+        &[],
+    );
+    common::write(&repo.path, ".gitattributes", "* diff\n");
+    common::commit(
+        &repo.path,
+        "other attributes\n",
+        "2020-01-04T00:00:00+0000",
+        "2020-01-04T00:00:00+0000",
+    );
+    std::fs::create_dir_all(repo.path.join("dir")).unwrap();
+    common::write(&repo.path, "dir/.gitattributes", "* diff\n");
+    let info = repo.path.join(".git/info");
+    std::fs::create_dir_all(&info).unwrap();
+    std::fs::write(info.join("attributes"), "* diff\n").unwrap();
+    let forced = root.path().join("forced-attributes");
+    std::fs::write(&forced, "* diff\n").unwrap();
+    common::git(
+        &repo.path,
+        &["config", "core.attributesFile", forced.to_str().unwrap()],
+        &[],
+    );
+
+    let away = revision(&repo.path, &base, &tip).unwrap();
+    assert!(identical(&at_tip, &away));
+
+    common::git(&repo.path, &["update-ref", "refs/kitline/tip", &tip], &[]);
+    common::git(&repo.path, &["branch", "-D", "series"], &[]);
+    let via_ref = revision(&repo.path, &base, "refs/kitline/tip").unwrap();
+    assert!(identical(&at_tip, &via_ref));
+
+    let bare = root.path().join("bare.git");
+    common::git_here(&[
+        "clone",
+        "-q",
+        "--bare",
+        repo.path.to_str().unwrap(),
+        bare.to_str().unwrap(),
+    ]);
+    let from_bare = revision(&bare, &base, &tip).unwrap();
+    assert!(identical(&at_tip, &from_bare));
+
+    let wt = root.path().join("wt");
+    common::git(
+        &repo.path,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            "--quiet",
+            wt.to_str().unwrap(),
+            "other",
+        ],
+        &[],
+    );
+    let from_wt = revision(&wt, &base, &tip).unwrap();
+    assert!(identical(&at_tip, &from_wt));
+
+    let out = root.path().join("kit");
+    let store = root.path().join("store");
+    let made = kit_make(&repo.path, &format!("{base}..{tip}"), &out, &store, None).unwrap();
+    assert!(identical(&made.revision, &at_tip));
+    let mbox = std::fs::read(out.join("series.mbox")).unwrap();
+    let text = String::from_utf8(mbox).unwrap();
+    assert!(text.contains("GIT binary patch"), "{text}");
+    assert!(text.contains("\n+b\n"), "{text}");
+    assert!(!text.contains("+* -diff"), "{text}");
+    assert!(!text.contains("\n+y\n"), "{text}");
+    let checked = kit_verify(&repo.path, &out, &store).unwrap();
+    assert!(identical(&made.revision, &checked));
+    let checked_bare = kit_verify(&bare, &out, &store).unwrap();
+    assert!(identical(&made.revision, &checked_bare));
+
+    let base_only = root.path().join("base-only");
+    common::git_here(&["init", "-q", "-b", "main", base_only.to_str().unwrap()]);
+    common::git(
+        &base_only,
+        &[
+            "fetch",
+            "-q",
+            "--update-head-ok",
+            repo.path.to_str().unwrap(),
+            "basepoint:refs/heads/main",
+        ],
+        &[],
+    );
+    common::git(&base_only, &["reset", "-q", "--hard", "main"], &[]);
+    assert!(!base_only.join(".gitattributes").exists());
+    assert!(!base_only.join("dir/.gitattributes").exists());
+    let missing = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&base_only)
+        .args(["cat-file", "-e", &format!("{tip}^{{commit}}")])
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(
+        !missing.success(),
+        "base-only clone contains the series tip"
+    );
+    let checked_base = kit_verify(&base_only, &out, &store).unwrap();
+    assert!(identical(&made.revision, &checked_base));
+}
+
+#[test]
+fn user_diff_attributes_do_not_change_the_rev() {
+    let root = common::Tmp::new();
+    let (repo, base, tip) = text_edit(root.path());
+    let clean = revision(&repo.path, &base, &tip).unwrap();
+    let home = root.path().join("home");
+    std::fs::create_dir_all(home.join(".config/git")).unwrap();
+    std::fs::write(home.join(".gitattributes"), "* -diff\n").unwrap();
+    std::fs::write(home.join(".config/git/attributes"), "* -diff\n").unwrap();
+    let expect = clean.rev.to_string();
+    common::reexec(
+        "user_diff_attributes_keep_the_clean_rev",
+        &[
+            ("HOME", home.to_str().unwrap()),
+            ("XDG_CONFIG_HOME", home.join(".config").to_str().unwrap()),
+            ("KITLINE_EXPECT_REV", expect.as_str()),
+        ],
+    );
+}
+
+#[test]
+#[ignore]
+fn user_diff_attributes_keep_the_clean_rev() {
+    let expect = std::env::var("KITLINE_EXPECT_REV").unwrap();
+    let root = common::Tmp::new();
+    let (repo, base, tip) = text_edit(root.path());
+    let got = revision(&repo.path, &base, &tip).unwrap();
+    assert_eq!(got.rev.to_string(), expect);
+}
+
+#[test]
+fn sha256_revision_make_and_verify_keep_tracked_attributes() {
+    let root = common::Tmp::new();
+    let repo = sha256_repo(root.path());
+    common::write(&repo.path, "f", "a\n");
+    std::fs::create_dir(repo.path.join("dir")).unwrap();
+    common::write(&repo.path, "dir/h", "x\n");
+    common::commit(
+        &repo.path,
+        "base\n",
+        "2020-01-01T00:00:00+0000",
+        "2020-01-01T00:00:00+0000",
+    );
+    let base = common::head(&repo.path);
+    assert_eq!(base.len(), 64, "{base}");
+    common::write(&repo.path, "f", "a\nb\n");
+    common::write(&repo.path, "dir/h", "x\ny\n");
+    commit_with_id(
+        &repo.path,
+        "edit the text\n",
+        "2020-01-02T00:00:00+0000",
+        "2020-01-02T00:00:00+0000",
+    );
+    common::write(&repo.path, "dir/.gitattributes", "* -diff\n");
+    commit_with_id(
+        &repo.path,
+        "mark the directory\n",
+        "2020-01-03T00:00:00+0000",
+        "2020-01-03T00:00:00+0000",
+    );
+    let tip = common::head(&repo.path);
+    assert_eq!(tip.len(), 64, "{tip}");
+
+    let rev = revision(&repo.path, &base, &tip).unwrap();
+    let out = root.path().join("kit");
+    let store = root.path().join("store");
+    let made = kit_make(&repo.path, &format!("{base}..{tip}"), &out, &store, None).unwrap();
+    assert!(identical(&made.revision, &rev));
+    let text = String::from_utf8(std::fs::read(out.join("series.mbox")).unwrap()).unwrap();
+    assert!(text.contains("GIT binary patch"), "{text}");
+    assert!(text.contains("\n+b\n"), "{text}");
+    assert!(!text.contains("+* -diff"), "{text}");
+    assert!(!text.contains("\n+y\n"), "{text}");
     let checked = kit_verify(&repo.path, &out, &store).unwrap();
     assert!(identical(&made.revision, &checked));
 }
