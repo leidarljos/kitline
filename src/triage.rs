@@ -1457,7 +1457,12 @@ fn patch_id(repo: &Path, from: &str, to: &str) -> Result<Option<String>, String>
     let diff = git_bytes(
         repo,
         &[
+            "-c",
+            "core.quotePath=true",
             "diff",
+            "--find-renames",
+            "--no-ext-diff",
+            "--no-textconv",
             "--no-color",
             "--binary",
             "--full-index",

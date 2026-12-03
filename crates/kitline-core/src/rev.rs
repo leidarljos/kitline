@@ -128,7 +128,12 @@ fn patch_id(repo: &DiffRepo, sha: &str) -> Result<[u8; 20]> {
     let diff = repo.run(&[
         "-c",
         "core.abbrev=40",
+        "-c",
+        "core.quotePath=true",
         "diff-tree",
+        "--no-renames",
+        "--no-ext-diff",
+        "--no-textconv",
         "--no-color",
         "--patch",
         "--binary",

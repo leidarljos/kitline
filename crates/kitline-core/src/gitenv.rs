@@ -15,9 +15,10 @@
 //! `GIT_DIR` beats `-C`, and `GIT_CONFIG_COUNT` can install a command.
 //!
 //! `KITLINE_GIT_CONFIG=hermetic` or `operator` chooses the mode. Unset, the
-//! first git call probes whether the git on `PATH` accepts a replacement
-//! config and picks hermetic when it does.
+//! first Git call checks whether the replacement hides file-based configuration.
+//! Other values of the mode variable also select automatic detection.
 
+use std::ffi::OsString;
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
@@ -32,13 +33,11 @@ pub enum Mode {
     Operator,
 }
 
-/// Settings that change the text of commands kitline parses, pinned in
-/// operator mode. Hermetic mode reads git's defaults, which these restate.
+/// Settings for machine-readable output when Git reads operator configuration.
 const PINNED: &[&str] = &[
     "color.ui=false",
-    "core.quotePath=false",
+    "core.quotePath=true",
     "core.pager=cat",
-    "core.fsmonitor=false",
     "log.showSignature=false",
     "log.decorate=false",
     "diff.noprefix=false",
@@ -56,17 +55,18 @@ fn parse_mode(value: &str) -> Option<Mode> {
     }
 }
 
-fn drop_git_env(cmd: &mut Command) {
-    for (key, _) in std::env::vars_os() {
-        if key.to_str().is_some_and(|name| name.starts_with("GIT_")) {
-            cmd.env_remove(&key);
-        }
-    }
+fn apply_mode(cmd: &mut Command, mode: Mode) {
+    apply_mode_with_keys(cmd, mode, std::env::vars_os().map(|(key, _)| key));
 }
 
-fn apply_mode(cmd: &mut Command, mode: Mode) {
-    drop_git_env(cmd);
-    cmd.env("LC_ALL", "C")
+fn apply_mode_with_keys(cmd: &mut Command, mode: Mode, keys: impl IntoIterator<Item = OsString>) {
+    for key in keys {
+        if key.to_str().is_some_and(|name| name.starts_with("GIT_")) {
+            cmd.env_remove(key);
+        }
+    }
+    cmd.env("GIT_ATTR_NOSYSTEM", "1")
+        .env("LC_ALL", "C")
         .env("TZ", "UTC")
         .env("GIT_PAGER", "cat")
         .env("GIT_TERMINAL_PROMPT", "0");
@@ -84,11 +84,25 @@ fn apply_mode(cmd: &mut Command, mode: Mode) {
     }
 }
 
-/// Whether the `git` on `PATH` runs with its config replaced.
-fn hermetic_allowed() -> bool {
+/// With no repository and no configuration files in effect, Git reports no keys.
+fn operator_config_needed() -> bool {
     let mut probe = Command::new("git");
     apply_mode(&mut probe, Mode::Hermetic);
-    probe
+    let result = probe
+        .current_dir("/")
+        .args(["config", "--name-only", "--list"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+    match result {
+        Ok(output) if output.status.success() && output.stdout.is_empty() => return false,
+        Err(_) => return false,
+        _ => {}
+    }
+    let mut ordinary = Command::new("git");
+    apply_mode(&mut ordinary, Mode::Operator);
+    ordinary
+        .current_dir("/")
         .arg("version")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -104,13 +118,13 @@ pub fn mode() -> Mode {
         if let Some(forced) = std::env::var(MODE_ENV).ok().as_deref().and_then(parse_mode) {
             return forced;
         }
-        if hermetic_allowed() {
-            Mode::Hermetic
-        } else {
+        if operator_config_needed() {
             eprintln!(
-                "kitline: git refuses a replacement config here; using the operator's config with output settings pinned ({MODE_ENV}=operator)"
+                "kitline: could not establish an empty Git configuration; using the operator's config with output settings pinned ({MODE_ENV}=operator)"
             );
             Mode::Operator
+        } else {
+            Mode::Hermetic
         }
     })
 }
@@ -174,19 +188,16 @@ mod tests {
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         assert_eq!(args.len(), PINNED.len() * 2);
-        assert!(args
-            .windows(2)
-            .any(|w| w[0] == "-c" && w[1] == "core.fsmonitor=false"));
+        assert!(args.windows(2).any(|w| w == ["-c", "core.quotePath=true"]));
+        assert!(!args.iter().any(|v| v.starts_with("core.fsmonitor=")));
     }
 
     #[test]
     fn both_modes_drop_inherited_git_variables() {
-        std::env::set_var("GIT_DIR", "/tmp/elsewhere");
         for mode in [Mode::Hermetic, Mode::Operator] {
             let mut cmd = Command::new("git");
-            apply_mode(&mut cmd, mode);
+            apply_mode_with_keys(&mut cmd, mode, [OsString::from("GIT_DIR")]);
             assert!(envs(&cmd).contains(&("GIT_DIR".into(), None)), "{mode:?}");
         }
-        std::env::remove_var("GIT_DIR");
     }
 }

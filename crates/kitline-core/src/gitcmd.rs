@@ -10,8 +10,7 @@ pub fn git(repo: Option<&Path>, args: &[&str]) -> Result<Vec<u8>> {
 pub fn git_stdin(repo: Option<&Path>, args: &[&str], stdin: Option<&[u8]>) -> Result<Vec<u8>> {
     let mut cmd = Command::new("git");
     crate::gitenv::configure(&mut cmd);
-    // /etc/gitattributes is not Git configuration. Exclude it in both modes.
-    cmd.env("GIT_ATTR_NOSYSTEM", "1").arg("--no-pager");
+    cmd.arg("--no-pager");
     if let Some(repo) = repo {
         cmd.arg("-C").arg(repo);
     } else {
