@@ -2196,3 +2196,7 @@ mod trunk_tests {
         assert!(trunk_not_found("x", &["refs/heads/x".into()]).contains("tried refs/heads/x"));
     }
 }
+
+#[cfg(test)]
+#[path = "triage_hash_tests.rs"]
+mod hash_mode_tests;
