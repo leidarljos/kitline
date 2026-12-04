@@ -267,6 +267,7 @@ fn plan(cli: &TriageCli) -> Result<(), String> {
         partial.push(&row)?;
         rows.push(row);
     }
+    drop_contained(&bare, &heads, &trunk_ref, &mut rows)?;
     let land = land_plan(&bare, &rows)?;
     let mut text = render(
         &repo,
@@ -328,6 +329,7 @@ fn verify(path: &Path) -> Result<(), String> {
     };
     let mut failed = Vec::new();
     let mut patches = PatchCache::new();
+    let heads = selected_heads(&bare, &trunk_ref, &plan.include, &plan.exclude)?;
     for row in &plan.drops {
         if row.grade != row.check || row.check.is_empty() {
             failed.push(format!("drop does not hold: {}", escape_cell(&row.branch)));
@@ -340,7 +342,11 @@ fn verify(path: &Path) -> Result<(), String> {
         }
         // Grade uses the live tip. The sha cell has to name that tip too.
         let live = live_sha(&bare, &full)?;
-        let holds = check_holds(&ctx, &live, &row.check, &mut patches)?;
+        let holds = if row.check == "contained" {
+            contained_by(&bare, &heads, &trunk_ref, &full, &live)?.is_some()
+        } else {
+            check_holds(&ctx, &live, &row.check, &mut patches)?
+        };
         if !holds {
             failed.push(format!("drop does not hold: {}", escape_cell(&row.branch)));
         }
@@ -352,6 +358,76 @@ fn verify(path: &Path) -> Result<(), String> {
     } else {
         Err(failed.join("\n"))
     }
+}
+
+/// Drop a head that another selected head already holds, so a pile of
+/// branches loses the names that add nothing. A head is held when another
+/// head's tip has it as an ancestor (`contained in`), or when two heads
+/// share a tip and its name sorts after the other (`same tip as`), so one of
+/// a set of equal heads stays. The trunk does not count as a holder: a head
+/// the trunk holds is already `ancestor`. Kept and dropped rows are left.
+fn drop_contained(
+    repo: &Path,
+    heads: &[Head],
+    trunk_ref: &[u8],
+    rows: &mut [Row],
+) -> Result<(), String> {
+    for row in rows.iter_mut() {
+        if matches!(row.bucket, Bucket::Keep | Bucket::Drop) {
+            continue;
+        }
+        let Some(other) = contained_by(repo, heads, trunk_ref, &row.branch, &row.sha)? else {
+            continue;
+        };
+        let kind = if other.sha == row.sha {
+            "same tip as"
+        } else {
+            "contained in"
+        };
+        row.grade = "contained".to_string();
+        row.bucket = Bucket::Drop;
+        row.check = "contained".to_string();
+        row.evidence = format!("{kind} {} {}", escape_cell(short_of(&other.name)), other.sha);
+        row.reason = "held by another head".to_string();
+    }
+    Ok(())
+}
+
+/// The selected head that holds `sha`, other than `name` and the trunk: a
+/// head whose tip strictly contains it first, else a head at the same tip
+/// whose name sorts first. One `for-each-ref --contains` per call.
+fn contained_by<'h>(
+    repo: &Path,
+    heads: &'h [Head],
+    trunk_ref: &[u8],
+    name: &[u8],
+    sha: &str,
+) -> Result<Option<&'h Head>, String> {
+    let listed = git_ok(
+        repo,
+        &[
+            "for-each-ref",
+            "--contains",
+            sha,
+            "--format=%(refname)",
+            "refs/heads",
+            "refs/remotes",
+        ],
+    )?;
+    let holders: HashSet<&[u8]> = listed.lines().map(str::as_bytes).collect();
+    let mut same: Option<&Head> = None;
+    for other in heads {
+        if other.name == name || other.name == trunk_ref || !holders.contains(other.name.as_slice()) {
+            continue;
+        }
+        if other.sha != sha {
+            return Ok(Some(other));
+        }
+        if other.name.as_slice() < name && same.is_none() {
+            same = Some(other);
+        }
+    }
+    Ok(same)
 }
 
 fn check_holds(

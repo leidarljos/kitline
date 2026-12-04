@@ -1469,3 +1469,51 @@ fn rewritten_trunk_grades_change_id_and_subject() {
     assert_ne!(moved.status.code(), Some(0), "{err}");
     assert!(err.contains("drop does not hold"), "{err}");
 }
+
+#[test]
+fn held_heads_drop_and_one_of_equal_tips_stays() {
+    let root = tmp();
+    let repo = root.join("repo");
+    init_empty(&repo);
+    commit_file(&repo, "root.txt", "root\n", &["root"]);
+    let base = git(&repo, &["rev-parse", "HEAD"]);
+    commit_file(&repo, "trunk.txt", "trunk\n", &["move the trunk on"]);
+
+    git(&repo, &["checkout", "-q", "-b", "parent", &base]);
+    commit_file(&repo, "p.txt", "p\n", &["first step of a stack"]);
+    git(&repo, &["checkout", "-q", "-b", "child"]);
+    commit_file(&repo, "c.txt", "c\n", &["second step of a stack"]);
+    git(&repo, &["checkout", "-q", "-b", "twin-a", &base]);
+    commit_file(&repo, "t.txt", "t\n", &["one change under two names"]);
+    git(&repo, &["branch", "twin-b"]);
+    branch_from(&repo, &base, "alone", "a.txt", "a\n", &["work nothing else holds"]);
+    git(&repo, &["checkout", "-q", "main"]);
+
+    let plan = root.join("plan.org");
+    let ran = Command::new(env!("CARGO_BIN_EXE_kitline"))
+        .args(["triage", repo.to_str().unwrap(), "--trunk", "main", "--out", plan.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(ran.status.code(), Some(0), "stderr {}", String::from_utf8_lossy(&ran.stderr));
+    let text = fs::read_to_string(&plan).unwrap();
+    let parsed = parse(&text);
+    let section = |name: &str| parsed.section.get(&format!("refs/heads/{name}")).cloned().unwrap_or_default();
+    let field = |name: &str, key: &str| {
+        parsed.rows[&format!("refs/heads/{name}")].get(key).cloned().unwrap_or_default()
+    };
+
+    assert_eq!(section("parent"), "DROP", "{text}");
+    assert_eq!(field("parent", "grade"), "contained");
+    assert!(field("parent", "evidence").starts_with("contained in child "), "{text}");
+    assert_ne!(section("child"), "DROP", "{text}");
+    assert_eq!(section("twin-b"), "DROP", "{text}");
+    assert!(field("twin-b", "evidence").starts_with("same tip as twin-a "), "{text}");
+    assert_ne!(section("twin-a"), "DROP", "{text}");
+    assert_ne!(section("alone"), "DROP", "{text}");
+
+    let verified = Command::new(env!("CARGO_BIN_EXE_kitline"))
+        .args(["triage", "verify", plan.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(verified.status.code(), Some(0), "stderr {}", String::from_utf8_lossy(&verified.stderr));
+}
