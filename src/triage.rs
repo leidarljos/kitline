@@ -1,12 +1,17 @@
 //! Triage phases 1, 2 and 6, plus a landing order.
 //!
 //! Phase 1 inventories every head. Phase 2 grades what is already
-//! upstream with patch-id, cherry and merge-base. Phase 6 records
-//! freshness. The plan lists KEEP, DROP, REBASE, the remaining heads, and
-//! an unrelated head as UNSORTED. Heads that still need a decision are
-//! grouped into stacks: a head whose tip contains another head is stacked
-//! on it. ORDER lists parents first, which is the land sequence.
-//! Rows use full ref names. Git commands take the commit sha.
+//! upstream with patch-id, cherry and merge-base. A rewritten trunk is
+//! the same test again: a non-merge commit ahead of the merge base counts
+//! when its `Kitline-Change` is already on the trunk, or when its subject
+//! has at least six words and that exact line is on the trunk. Phase 6
+//! records freshness. The plan lists KEEP, DROP, REBASE, the remaining
+//! heads, and an unrelated head as UNSORTED. Heads that still need a
+//! decision are grouped into stacks: a head whose tip contains another
+//! head is stacked on it. ORDER lists parents first, which is the land
+//! sequence. Rows use full ref names. Git commands take the commit sha.
+//! Each graded row is appended to `<out>.partial` and removed when the
+//! final plan is written.
 //! `triage verify` re-reads each ref and re-runs each DROP check.
 //! It rejects an ORDER that lists a parent after its child.
 //! Each cited sha has to peel to a commit, the recorded tip has to
@@ -16,6 +21,7 @@
 
 use crate::gitutil;
 use clap::Parser;
+use kitline_core::ChangeId;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
@@ -98,6 +104,13 @@ struct Ctx<'a> {
     trunk_ref: &'a [u8],
     trunk_sha: &'a str,
     trunk_tree: &'a str,
+    marks: &'a TrunkMarks,
+}
+
+/// Change ids and subjects reachable from the trunk. Built once per run.
+struct TrunkMarks {
+    ids: HashSet<ChangeId>,
+    subjects: HashSet<String>,
 }
 
 struct Cherry {
@@ -111,7 +124,7 @@ struct Merge {
     conflicts: Vec<String>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Bucket {
     Keep,
     Drop,
@@ -236,18 +249,23 @@ fn plan(cli: &TriageCli) -> Result<(), String> {
         return Err(format!("trunk {} is not a head", cli.trunk));
     }
     let snap = snapshot(&heads);
+    let marks = trunk_marks(&bare, &trunk_sha)?;
     let ctx = Ctx {
         repo: &bare,
         trunk_ref: &trunk_ref,
         trunk_sha: &trunk_sha,
         trunk_tree: &trunk_tree,
+        marks: &marks,
     };
     let mut rows = Vec::with_capacity(heads.len());
     let mut patches = PatchCache::new();
+    let mut partial = PartialPlan::create(&cli.out)?;
     for head in &heads {
         let short = short_of(&head.name);
         let kept = head.name == trunk_ref || cli.keep.iter().any(|pat| glob_match(pat, short));
-        rows.push(classify(&ctx, head, kept, &mut patches)?);
+        let row = classify(&ctx, head, kept, &mut patches)?;
+        partial.push(&row)?;
+        rows.push(row);
     }
     let land = land_plan(&bare, &rows)?;
     let mut text = render(
@@ -262,6 +280,7 @@ fn plan(cli: &TriageCli) -> Result<(), String> {
     )?;
     text.push_str(&land.text);
     write_text(&cli.out, &text)?;
+    partial.finish()?;
     for bucket in [
         Bucket::Keep,
         Bucket::Drop,
@@ -299,11 +318,13 @@ fn verify(path: &Path) -> Result<(), String> {
             &format!("{trunk_sha}^{{tree}}"),
         ],
     )?;
+    let marks = trunk_marks(&bare, &trunk_sha)?;
     let ctx = Ctx {
         repo: &bare,
         trunk_ref: &trunk_ref,
         trunk_sha: &trunk_sha,
         trunk_tree: &trunk_tree,
+        marks: &marks,
     };
     let mut failed = Vec::new();
     let mut patches = PatchCache::new();
@@ -356,6 +377,7 @@ fn check_holds(
             Ok(hit.is_some() && noop)
         }
         "no-op" => Ok(noop),
+        "change-id" | "subject" => rewritten_holds(ctx, sha, check),
         _ => Ok(false),
     }
 }
@@ -514,27 +536,52 @@ fn decide(
             "squash-equal without no-op",
         ));
     }
+    let note = match rewritten_for(ctx, base, &head.sha)? {
+        Rewritten::Drop(decision) => return Ok(decision),
+        Rewritten::Partial(text) => Some(text),
+        Rewritten::None => None,
+    };
+    Ok(with_note(
+        open_decision(noop, merge, some_up, some_new, &cherries),
+        note,
+    ))
+}
+
+fn open_decision(
+    noop: bool,
+    merge: &Merge,
+    some_up: bool,
+    some_new: bool,
+    cherries: &[Cherry],
+) -> Decision {
     if noop {
-        return Ok(drop_of(
+        return drop_of(
             "no-op",
             format!("merge-tree {}", merge.tree),
             "merge-tree equals trunk",
-        ));
+        );
     }
     if some_up && some_new {
-        return Ok(Decision {
+        return Decision {
             grade: "partial".to_string(),
             bucket: Bucket::Rebase,
             check: String::new(),
             evidence: String::new(),
-            dropped: sha_list(&cherries, true),
+            dropped: sha_list(cherries, true),
             reason: "partial upstream",
-        });
+        };
     }
     if !merge.clean {
-        return Ok(plain("open", Bucket::Rebase, "does not apply"));
+        return plain("open", Bucket::Rebase, "does not apply");
     }
-    Ok(plain("open", Bucket::Rest, "applies"))
+    plain("open", Bucket::Rest, "applies")
+}
+
+fn with_note(mut decision: Decision, note: Option<String>) -> Decision {
+    if let Some(text) = note {
+        decision.evidence = text;
+    }
+    decision
 }
 
 fn sha_list(cherries: &[Cherry], upstream: bool) -> String {
@@ -1544,6 +1591,7 @@ fn locate(repo: &Path) -> Result<PathBuf, String> {
 }
 
 fn clone_bare(src: &Path, dst: &Path) -> Result<(), String> {
+    refuse_tight_disk(src, clone_temp(dst))?;
     let src = src
         .to_str()
         .ok_or_else(|| "repo path is not utf-8".to_string())?;
@@ -2126,6 +2174,486 @@ fn emit_stack(
     }
 }
 
+/// A subject shorter than this is too generic to treat as the same change.
+const MIN_SUBJECT_WORDS: usize = 6;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Upstream {
+    Change,
+    Subject,
+    None,
+}
+
+enum Rewritten {
+    Drop(Decision),
+    Partial(String),
+    None,
+}
+
+struct Logged {
+    sha: String,
+    subject: String,
+    message: String,
+    broken: bool,
+}
+
+fn rewritten_holds(ctx: &Ctx<'_>, sha: &str, check: &str) -> Result<bool, String> {
+    let Some(base) = merge_base(ctx.repo, ctx.trunk_sha, sha)? else {
+        return Ok(false);
+    };
+    match rewritten_for(ctx, &base, sha)? {
+        Rewritten::Drop(decision) => Ok(decision.grade == check),
+        _ => Ok(false),
+    }
+}
+
+/// Change-id first, then a long subject. One log of `base..tip`, merges omitted.
+fn rewritten_for(ctx: &Ctx<'_>, base: &str, sha: &str) -> Result<Rewritten, String> {
+    let range = format!("{base}..{sha}");
+    let logged = git_log(ctx.repo, true, &range)?;
+    let mut by_change = 0usize;
+    let mut by_subject = 0usize;
+    for commit in &logged {
+        match commit_upstream(commit, ctx.marks)? {
+            Upstream::Change => by_change += 1,
+            Upstream::Subject => by_subject += 1,
+            Upstream::None => {}
+        }
+    }
+    Ok(verdict(by_change, by_subject, logged.len()))
+}
+
+fn verdict(by_change: usize, by_subject: usize, n: usize) -> Rewritten {
+    let matched = by_change + by_subject;
+    if n == 0 || matched == 0 {
+        return Rewritten::None;
+    }
+    if matched < n {
+        return Rewritten::Partial(format!("{matched} of {n} upstream by change-id/subject"));
+    }
+    if by_subject == 0 {
+        return Rewritten::Drop(drop_of(
+            "change-id",
+            matched.to_string(),
+            "change-id on trunk",
+        ));
+    }
+    Rewritten::Drop(drop_of(
+        "subject",
+        matched.to_string(),
+        "subject on trunk (rewritten)",
+    ))
+}
+
+fn commit_upstream(commit: &Logged, marks: &TrunkMarks) -> Result<Upstream, String> {
+    if commit.broken {
+        return Ok(Upstream::None);
+    }
+    let on_id = match message_change(&commit.message) {
+        Ok(Some(id)) => marks.ids.contains(&id),
+        Ok(None) => false,
+        Err(err) => return Err(format!("{err} ({})", commit.sha)),
+    };
+    let on_subject = marks.subjects.contains(&commit.subject);
+    Ok(kind_of(on_id, &commit.subject, on_subject))
+}
+
+fn kind_of(change_on_trunk: bool, subject: &str, subject_on_trunk: bool) -> Upstream {
+    if change_on_trunk {
+        Upstream::Change
+    } else if subject_on_trunk && subject_words(subject) >= MIN_SUBJECT_WORDS {
+        Upstream::Subject
+    } else {
+        Upstream::None
+    }
+}
+
+fn subject_words(subject: &str) -> usize {
+    subject.split_whitespace().count()
+}
+
+fn message_change(message: &str) -> Result<Option<ChangeId>, String> {
+    if !message.to_ascii_lowercase().contains("kitline-change:") {
+        return Ok(None);
+    }
+    kitline_core::read(message).map_err(|err| err.to_string())
+}
+
+fn trunk_marks(repo: &Path, trunk: &str) -> Result<TrunkMarks, String> {
+    let logged = git_log(repo, false, trunk)?;
+    let mut ids = HashSet::new();
+    let mut subjects = HashSet::new();
+    for commit in logged {
+        if commit.broken {
+            continue;
+        }
+        if !commit.subject.is_empty() {
+            subjects.insert(commit.subject);
+        }
+        if let Some(id) =
+            message_change(&commit.message).map_err(|err| format!("{err} ({})", commit.sha))?
+        {
+            ids.insert(id);
+        }
+    }
+    Ok(TrunkMarks { ids, subjects })
+}
+
+fn git_log(repo: &Path, no_merges: bool, range: &str) -> Result<Vec<Logged>, String> {
+    let out = if no_merges {
+        git_bytes(
+            repo,
+            &[
+                "log",
+                "-z",
+                "--no-merges",
+                "--format=%H%n%s%n%B",
+                "--end-of-options",
+                range,
+            ],
+        )?
+    } else {
+        git_bytes(
+            repo,
+            &[
+                "log",
+                "-z",
+                "--format=%H%n%s%n%B",
+                "--end-of-options",
+                range,
+            ],
+        )?
+    };
+    if out.status != 0 {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("log {range}: {}", err.trim()));
+    }
+    parse_log(&out.stdout)
+}
+
+fn parse_log(bytes: &[u8]) -> Result<Vec<Logged>, String> {
+    let mut out = Vec::new();
+    for record in bytes.split(|b| *b == 0) {
+        if record.is_empty() {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(record) else {
+            out.push(Logged {
+                sha: String::new(),
+                subject: String::new(),
+                message: String::new(),
+                broken: true,
+            });
+            continue;
+        };
+        let Some((sha, rest)) = text.split_once('\n') else {
+            return Err("commit log record has no subject".into());
+        };
+        if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("commit log sha {sha}"));
+        }
+        let Some((subject, message)) = rest.split_once('\n') else {
+            return Err(format!("commit log record for {sha} has no message"));
+        };
+        out.push(Logged {
+            sha: sha.to_string(),
+            subject: subject.to_string(),
+            message: message.to_string(),
+            broken: false,
+        });
+    }
+    Ok(out)
+}
+
+struct PartialPlan {
+    path: PathBuf,
+    file: fs::File,
+}
+
+impl PartialPlan {
+    fn create(out: &Path) -> Result<Self, String> {
+        let path = partial_path(out);
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| format!("partial plan: {e}"))?;
+            }
+        }
+        let file = fs::File::create(&path).map_err(|e| format!("partial plan: {e}"))?;
+        Ok(Self { path, file })
+    }
+
+    fn push(&mut self, row: &Row) -> Result<(), String> {
+        let line = format!("{}\n", data_row(row));
+        self.file
+            .write_all(line.as_bytes())
+            .map_err(|e| format!("partial plan: {e}"))?;
+        self.file
+            .flush()
+            .map_err(|e| format!("partial plan: {e}"))?;
+        self.file
+            .sync_all()
+            .map_err(|e| format!("partial plan: {e}"))?;
+        Ok(())
+    }
+
+    fn finish(self) -> Result<(), String> {
+        let PartialPlan { path, file } = self;
+        drop(file);
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(format!("partial plan: {err}")),
+        }
+    }
+}
+
+fn partial_path(out: &Path) -> PathBuf {
+    let mut name = out.as_os_str().to_os_string();
+    name.push(".partial");
+    PathBuf::from(name)
+}
+
+fn clone_temp(dst: &Path) -> &Path {
+    match dst.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
+}
+
+/// The bare clone needs about as much room as the objects it copies.
+/// Refuse when the temp filesystem has less than twice that.
+fn refuse_tight_disk(repo: &Path, temp: &Path) -> Result<(), String> {
+    let Some(objects) = repo_objects_bytes(repo)? else {
+        return Ok(());
+    };
+    let free = free_bytes(temp)?;
+    if clone_fits(free, objects) {
+        return Ok(());
+    }
+    Err(space_message(temp, free, objects))
+}
+
+fn clone_fits(free: u64, objects: u64) -> bool {
+    free >= objects.saturating_mul(2)
+}
+
+fn space_message(dir: &Path, free: u64, objects: u64) -> String {
+    let need = objects.saturating_mul(2);
+    format!(
+        "not enough free space in {}: {free} bytes free, need {need} bytes (twice {objects} bytes of git objects)",
+        dir.display()
+    )
+}
+
+fn repo_objects_bytes(repo: &Path) -> Result<Option<u64>, String> {
+    if !repo.exists() {
+        return Ok(None);
+    }
+    if let Ok(bytes) = objects_dir_bytes(repo) {
+        return Ok(Some(bytes));
+    }
+    count_objects_bytes(repo)
+}
+
+fn objects_dir_bytes(repo: &Path) -> Result<u64, String> {
+    let path = objects_path(repo)?;
+    if !path.is_dir() {
+        return Err(format!(
+            "objects path is not a directory: {}",
+            path.display()
+        ));
+    }
+    dir_file_bytes(&path)
+}
+
+fn objects_path(repo: &Path) -> Result<PathBuf, String> {
+    let args = [
+        OsStr::new("-c"),
+        OsStr::new("core.quotePath=false"),
+        OsStr::new("rev-parse"),
+        OsStr::new("--path-format=absolute"),
+        OsStr::new("--git-path"),
+        OsStr::new("objects"),
+    ];
+    let out = gitutil::git_raw(repo, &args);
+    if out.status != 0 {
+        return Err(format!("objects path: {}", stderr_text(&out.stderr)));
+    }
+    let path = trim_ascii(&out.stdout);
+    if path.is_empty() {
+        return Err("objects path is empty".into());
+    }
+    Ok(PathBuf::from(OsStr::from_bytes(path)))
+}
+
+fn dir_file_bytes(root: &Path) -> Result<u64, String> {
+    let mut total = 0u64;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries =
+            fs::read_dir(&dir).map_err(|e| format!("objects size {}: {e}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("objects size {}: {e}", dir.display()))?;
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path)
+                .map_err(|e| format!("objects size {}: {e}", path.display()))?;
+            let kind = meta.file_type();
+            if kind.is_symlink() {
+                continue;
+            }
+            if kind.is_dir() {
+                stack.push(path);
+            } else if kind.is_file() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    Ok(total)
+}
+
+fn count_objects_bytes(repo: &Path) -> Result<Option<u64>, String> {
+    let out = gitutil::git(repo, &["count-objects", "-vH"]);
+    if out.status != 0 {
+        return Ok(None);
+    }
+    parse_count_objects(&out.stdout)
+        .map(Some)
+        .ok_or_else(|| format!("count-objects: {}", out.stdout.trim()))
+}
+
+fn parse_count_objects(text: &str) -> Option<u64> {
+    let mut loose = None;
+    let mut packed = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("size-pack:") {
+            packed = parse_human_bytes(rest.trim());
+        } else if let Some(rest) = line.strip_prefix("size:") {
+            loose = parse_human_bytes(rest.trim());
+        }
+    }
+    Some(loose?.saturating_add(packed?))
+}
+
+fn parse_human_bytes(text: &str) -> Option<u64> {
+    let mut parts = text.split_whitespace();
+    let number = parts.next()?;
+    let unit = parts.next().unwrap_or("bytes");
+    if parts.next().is_some() {
+        return None;
+    }
+    let value: f64 = number.parse().ok()?;
+    if !value.is_finite() || value < 0.0 {
+        return None;
+    }
+    let factor = match unit {
+        "bytes" => 1.0,
+        "KiB" => 1024.0,
+        "MiB" => 1024.0 * 1024.0,
+        "GiB" => 1024.0 * 1024.0 * 1024.0,
+        "TiB" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        _ => return None,
+    };
+    let bytes = value * factor;
+    if !bytes.is_finite() || bytes > u64::MAX as f64 {
+        return None;
+    }
+    Some(bytes.round() as u64)
+}
+
+#[cfg_attr(
+    all(target_os = "linux", target_pointer_width = "64"),
+    allow(dead_code)
+)]
+fn parse_stat_free(text: &str) -> Option<u64> {
+    let mut parts = text.split_whitespace();
+    let avail: u64 = parts.next()?.parse().ok()?;
+    let size: u64 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(avail.saturating_mul(size))
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+fn free_bytes(path: &Path) -> Result<u64, String> {
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.contains(&0) {
+        return Err("temp path contains a nul".into());
+    }
+    let mut c_path = Vec::with_capacity(bytes.len() + 1);
+    c_path.extend_from_slice(bytes);
+    c_path.push(0);
+    let mut st = StatVfs {
+        f_bsize: 0,
+        f_frsize: 0,
+        f_blocks: 0,
+        f_bfree: 0,
+        f_bavail: 0,
+        f_files: 0,
+        f_ffree: 0,
+        f_favail: 0,
+        f_fsid: 0,
+        f_flag: 0,
+        f_namemax: 0,
+        f_type: 0,
+        f_spare: [0; 5],
+    };
+    // glibc `struct statvfs` on 64-bit Linux. `f_bavail` * `f_frsize` is the
+    // space a normal user can still allocate on this filesystem.
+    // SAFETY: `c_path` is NUL-terminated with no interior NUL, and `st` is a
+    // writable `StatVfs` of that layout.
+    let rc = unsafe { statvfs(c_path.as_ptr().cast(), &mut st) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(format!("free space in {}: {err}", path.display()));
+    }
+    if st.f_frsize == 0 {
+        return Err(format!("free space in {}: block size is 0", path.display()));
+    }
+    Ok(st.f_bavail.saturating_mul(st.f_frsize))
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+#[repr(C)]
+struct StatVfs {
+    f_bsize: u64,
+    f_frsize: u64,
+    f_blocks: u64,
+    f_bfree: u64,
+    f_bavail: u64,
+    f_files: u64,
+    f_ffree: u64,
+    f_favail: u64,
+    f_fsid: u64,
+    f_flag: u64,
+    f_namemax: u64,
+    f_type: u32,
+    f_spare: [i32; 5],
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+extern "C" {
+    fn statvfs(path: *const std::os::raw::c_char, buf: *mut StatVfs) -> i32;
+}
+
+#[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+fn free_bytes(path: &Path) -> Result<u64, String> {
+    let text = path
+        .to_str()
+        .ok_or_else(|| "temp path is not utf-8".to_string())?;
+    let out = Command::new("stat")
+        .args(["-f", "-c", "%a %S", text])
+        .output()
+        .map_err(|e| format!("free space in {text}: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("free space in {text}: {}", err.trim()));
+    }
+    let got = String::from_utf8_lossy(&out.stdout);
+    parse_stat_free(&got).ok_or_else(|| format!("free space in {text}: {}", got.trim()))
+}
+
 #[cfg(test)]
 mod order_tests {
     use super::*;
@@ -2162,5 +2690,232 @@ mod order_tests {
         assert_eq!(order.last().copied(), Some(2));
         assert!(order.iter().position(|i| *i == 0).unwrap() < 2);
         assert!(order.iter().position(|i| *i == 1).unwrap() < 2);
+    }
+}
+
+#[cfg(test)]
+mod rule_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static N: AtomicU64 = AtomicU64::new(0);
+
+    fn empty_marks() -> TrunkMarks {
+        TrunkMarks {
+            ids: HashSet::new(),
+            subjects: HashSet::new(),
+        }
+    }
+
+    fn logged(subject: &str, message: &str) -> Logged {
+        Logged {
+            sha: "a".repeat(40),
+            subject: subject.to_string(),
+            message: message.to_string(),
+            broken: false,
+        }
+    }
+
+    fn sample_row(branch: &str) -> Row {
+        Row {
+            branch: branch.as_bytes().to_vec(),
+            sha: "a".repeat(40),
+            base: "b".repeat(40),
+            ahead: 1,
+            behind: 2,
+            author_old: "2020-01-01T00:00:00Z".to_string(),
+            author_new: "2020-01-02T00:00:00Z".to_string(),
+            author_new_epoch: 1,
+            grade: "open".to_string(),
+            bucket: Bucket::Rest,
+            check: String::new(),
+            evidence: String::new(),
+            applies: "yes".to_string(),
+            conflicts: String::new(),
+            dropped: String::new(),
+            reason: "applies".to_string(),
+        }
+    }
+
+    #[test]
+    fn change_id_on_trunk_drops_the_branch() {
+        let id = ChangeId::from_bytes([1u8; 16]);
+        let message = format!("record the parser change on the trunk\n\nKitline-Change: {id}\n");
+        assert_eq!(message_change(&message).unwrap(), Some(id));
+        let mut marks = empty_marks();
+        marks.ids.insert(id);
+        let commit = logged("record the parser change on the trunk", &message);
+        assert_eq!(commit_upstream(&commit, &marks).unwrap(), Upstream::Change);
+        match verdict(2, 0, 2) {
+            Rewritten::Drop(decision) => {
+                assert_eq!(decision.grade, "change-id");
+                assert_eq!(decision.check, "change-id");
+                assert_eq!(decision.bucket, Bucket::Drop);
+                assert_eq!(decision.reason, "change-id on trunk");
+                assert_eq!(decision.evidence, "2");
+            }
+            _ => panic!("expected change-id drop"),
+        }
+    }
+
+    #[test]
+    fn long_subject_on_trunk_drops_the_branch() {
+        let subject = "adjust landing order after formatting pass";
+        assert_eq!(subject_words(subject), 6);
+        let mut marks = empty_marks();
+        marks.subjects.insert(subject.to_string());
+        let commit = logged(subject, &format!("{subject}\n"));
+        assert_eq!(commit_upstream(&commit, &marks).unwrap(), Upstream::Subject);
+        let dotted = logged(
+            "adjust landing order after formatting pass.",
+            "adjust landing order after formatting pass.\n",
+        );
+        assert_eq!(commit_upstream(&dotted, &marks).unwrap(), Upstream::None);
+        match verdict(0, 1, 1) {
+            Rewritten::Drop(decision) => {
+                assert_eq!(decision.grade, "subject");
+                assert_eq!(decision.check, "subject");
+                assert_eq!(decision.reason, "subject on trunk (rewritten)");
+                assert_eq!(decision.evidence, "1");
+                assert_eq!(decision.bucket, Bucket::Drop);
+            }
+            _ => panic!("expected subject drop"),
+        }
+    }
+
+    #[test]
+    fn short_subject_is_not_upstream() {
+        assert!(subject_words("style: fmt") < MIN_SUBJECT_WORDS);
+        assert_eq!(subject_words("one two three four five"), 5);
+        assert_eq!(kind_of(false, "style: fmt", true), Upstream::None);
+        assert_eq!(
+            kind_of(false, "one two three four five", true),
+            Upstream::None
+        );
+        assert_eq!(
+            kind_of(false, "one two three four five six", true),
+            Upstream::Subject
+        );
+        assert_eq!(
+            kind_of(false, "one two three four five six", false),
+            Upstream::None
+        );
+        assert_eq!(
+            kind_of(true, "one two three four five six", true),
+            Upstream::Change
+        );
+        assert_eq!(message_change("style: fmt\n").unwrap(), None);
+    }
+
+    #[test]
+    fn partial_upstream_records_the_count() {
+        match verdict(1, 0, 2) {
+            Rewritten::Partial(text) => {
+                assert_eq!(text, "1 of 2 upstream by change-id/subject");
+            }
+            _ => panic!("expected a partial note"),
+        }
+        assert!(matches!(verdict(0, 0, 3), Rewritten::None));
+        assert!(matches!(verdict(0, 0, 0), Rewritten::None));
+        match verdict(1, 1, 2) {
+            Rewritten::Drop(decision) => {
+                assert_eq!(decision.reason, "subject on trunk (rewritten)");
+                assert_eq!(decision.evidence, "2");
+            }
+            _ => panic!("expected a mixed drop"),
+        }
+    }
+
+    #[test]
+    fn preflight_message_names_the_temp_dir_and_free_space() {
+        let dir = Path::new("/var/tmp/kitline-triage-example");
+        let msg = space_message(dir, 4096, 10000);
+        assert!(msg.contains("/var/tmp/kitline-triage-example"), "{msg}");
+        assert!(msg.contains("4096"), "{msg}");
+        assert!(msg.contains("20000"), "{msg}");
+        assert!(!clone_fits(4096, 10000));
+        assert!(!clone_fits(19999, 10000));
+        assert!(clone_fits(20000, 10000));
+        assert!(clone_fits(0, 0));
+    }
+
+    #[test]
+    fn count_objects_adds_loose_and_pack() {
+        let text = "count: 1\nsize: 0 bytes\nsize-pack: 1.50 KiB\n";
+        assert_eq!(parse_count_objects(text), Some(1536));
+    }
+
+    #[test]
+    fn parse_log_keeps_subject_and_message() {
+        let sha = "a".repeat(40);
+        let raw = format!("{sha}\nsubj\nsubj\n\nbody\n\0");
+        let got = parse_log(raw.as_bytes()).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].subject, "subj");
+        assert_eq!(got[0].message, "subj\n\nbody\n");
+        assert!(!got[0].broken);
+        let broken = parse_log(b"\xff\0").unwrap();
+        assert!(broken[0].broken);
+        assert_eq!(
+            commit_upstream(&broken[0], &empty_marks()).unwrap(),
+            Upstream::None
+        );
+    }
+
+    #[test]
+    fn dir_file_bytes_sums_files_and_skips_symlinks() {
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("kitline-bytes-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("sub/a.txt"), b"abcd").unwrap();
+        fs::write(dir.join("b.txt"), b"ef").unwrap();
+        symlink("a.txt", dir.join("link")).unwrap();
+        assert_eq!(dir_file_bytes(&dir).unwrap(), 6);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn partial_rows_are_appended_then_removed() {
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("kitline-partial-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("plan.org");
+        let mut partial = PartialPlan::create(&out).unwrap();
+        let path = partial_path(&out);
+        partial.push(&sample_row("refs/heads/one")).unwrap();
+        partial.push(&sample_row("refs/heads/two")).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "{text}");
+        assert!(lines[0].contains("refs/heads/one"), "{text}");
+        assert!(lines[1].contains("refs/heads/two"), "{text}");
+        partial.finish().unwrap();
+        assert!(!path.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn free_bytes_matches_stat() {
+        assert_eq!(std::mem::size_of::<StatVfs>(), 112);
+        assert_eq!(std::mem::offset_of!(StatVfs, f_frsize), 8);
+        assert_eq!(std::mem::offset_of!(StatVfs, f_bavail), 32);
+        let dir = std::env::temp_dir();
+        let got = free_bytes(&dir).unwrap();
+        let out = Command::new("stat")
+            .args(["-f", "-c", "%a %S"])
+            .arg(&dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(Some(got), parse_stat_free(&text), "{text}");
     }
 }

@@ -1213,3 +1213,259 @@ fn verify_filtered_plan_rejects_a_new_head() {
     add_branch(&excluded.repo, "wip");
     assert_snapshot_rejects(&excluded.plan, &excluded.snapshot);
 }
+
+const CHANGE: &str = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz";
+const LONG_SUBJECT: &str = "adjust landing order after formatting pass";
+const FIVE_WORDS: &str = "adjust landing order after formatting";
+
+fn init_empty(repo: &Path) {
+    fs::create_dir_all(repo).unwrap();
+    git(repo, &["init", "-q", "-b", "main"]);
+    git(repo, &["config", "user.email", "rgoswami@ieee.org"]);
+    git(repo, &["config", "user.name", "Rohit Goswami"]);
+    git(repo, &["config", "commit.gpgsign", "false"]);
+    git(repo, &["config", "core.hooksPath", "/dev/null"]);
+}
+
+fn commit_file(repo: &Path, name: &str, body: &str, message: &[&str]) {
+    fs::write(repo.join(name), body).unwrap();
+    git(repo, &["add", "--", name]);
+    let mut args = vec!["commit", "-q"];
+    for para in message {
+        args.push("-m");
+        args.push(para);
+    }
+    git(repo, &args);
+}
+
+fn branch_from(repo: &Path, base: &str, name: &str, file: &str, body: &str, message: &[&str]) {
+    git(repo, &["checkout", "-q", "-b", name, base]);
+    commit_file(repo, file, body, message);
+    git(repo, &["checkout", "-q", "main"]);
+}
+
+/// A formatting rewrite keeps the change id or a long subject, and a short
+/// subject such as "style: fmt" does not.
+#[test]
+fn rewritten_trunk_grades_change_id_and_subject() {
+    let root = tmp();
+    let repo = root.join("repo");
+    init_empty(&repo);
+    commit_file(&repo, "root.txt", "root\n", &["root"]);
+    let base = git(&repo, &["rev-parse", "HEAD"]);
+    let id_line = format!("Kitline-Change: {CHANGE}");
+    commit_file(
+        &repo,
+        "id-trunk.txt",
+        "trunk-id\n",
+        &["record the parser change on the trunk", &id_line],
+    );
+    commit_file(&repo, "subj.txt", "trunk-subj\n", &[LONG_SUBJECT]);
+    commit_file(&repo, "five.txt", "trunk-five\n", &[FIVE_WORDS]);
+    commit_file(&repo, "fmt.txt", "trunk-fmt\n", &["style: fmt"]);
+
+    branch_from(
+        &repo,
+        &base,
+        "by-id",
+        "id-side.txt",
+        "side-id\n",
+        &["record the parser change on the trunk", &id_line],
+    );
+    branch_from(
+        &repo,
+        &base,
+        "by-subject",
+        "subj-side.txt",
+        "side-subj\n",
+        &[LONG_SUBJECT],
+    );
+    branch_from(
+        &repo,
+        &base,
+        "short-fmt",
+        "fmt-side.txt",
+        "side-fmt\n",
+        &["style: fmt"],
+    );
+    branch_from(
+        &repo,
+        &base,
+        "five-words",
+        "five-side.txt",
+        "side-five\n",
+        &[FIVE_WORDS],
+    );
+    branch_from(
+        &repo,
+        &base,
+        "not-on-trunk",
+        "fresh.txt",
+        "fresh\n",
+        &["six words do not match trunk"],
+    );
+    git(&repo, &["checkout", "-q", "-b", "partial-up", &base]);
+    commit_file(
+        &repo,
+        "p1.txt",
+        "p1\n",
+        &["record the parser change on the trunk", &id_line],
+    );
+    commit_file(
+        &repo,
+        "p2.txt",
+        "p2\n",
+        &["unique work that stays off the trunk"],
+    );
+    git(&repo, &["checkout", "-q", "main"]);
+    git(&repo, &["checkout", "-q", "-b", "mixed", &base]);
+    commit_file(
+        &repo,
+        "m1.txt",
+        "m1\n",
+        &["record the parser change on the trunk", &id_line],
+    );
+    commit_file(&repo, "m2.txt", "m2\n", &[LONG_SUBJECT]);
+    git(&repo, &["checkout", "-q", "main"]);
+    git(&repo, &["checkout", "-q", "-b", "with-merge", &base]);
+    commit_file(
+        &repo,
+        "merge-side.txt",
+        "merge-side\n",
+        &["record the parser change on the trunk", &id_line],
+    );
+    git(
+        &repo,
+        &[
+            "merge",
+            "--no-ff",
+            "-m",
+            "merge trunk into the side branch",
+            "main",
+        ],
+    );
+    git(&repo, &["checkout", "-q", "main"]);
+    branch_from(
+        &repo,
+        &base,
+        "kept",
+        "kept.txt",
+        "kept\n",
+        &["record the parser change on the trunk", &id_line],
+    );
+
+    let plan = root.join("plan.org");
+    let ran = Command::new(env!("CARGO_BIN_EXE_kitline"))
+        .args([
+            "triage",
+            repo.to_str().unwrap(),
+            "--trunk",
+            "main",
+            "--keep",
+            "kept",
+            "--out",
+            plan.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        ran.status.code(),
+        Some(0),
+        "stdout {}\nstderr {}",
+        String::from_utf8_lossy(&ran.stdout),
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    let text = fs::read_to_string(&plan).unwrap();
+    let parsed = parse(&text);
+    let row = |name: &str| {
+        parsed
+            .rows
+            .get(&format!("refs/heads/{name}"))
+            .unwrap_or_else(|| panic!("missing {name}\n{text}"))
+            .clone()
+    };
+    let section = |name: &str| {
+        parsed
+            .section
+            .get(&format!("refs/heads/{name}"))
+            .cloned()
+            .unwrap_or_default()
+    };
+
+    let by_id = row("by-id");
+    assert_eq!(section("by-id"), "DROP");
+    assert_eq!(by_id.get("grade").map(String::as_str), Some("change-id"));
+    assert_eq!(by_id.get("check").map(String::as_str), Some("change-id"));
+    assert_eq!(
+        by_id.get("reason").map(String::as_str),
+        Some("change-id on trunk")
+    );
+    assert_eq!(by_id.get("evidence").map(String::as_str), Some("1"));
+
+    let by_subject = row("by-subject");
+    assert_eq!(section("by-subject"), "DROP");
+    assert_eq!(by_subject.get("grade").map(String::as_str), Some("subject"));
+    assert_eq!(
+        by_subject.get("reason").map(String::as_str),
+        Some("subject on trunk (rewritten)")
+    );
+    assert_eq!(by_subject.get("evidence").map(String::as_str), Some("1"));
+
+    let mixed = row("mixed");
+    assert_eq!(section("mixed"), "DROP");
+    assert_eq!(mixed.get("grade").map(String::as_str), Some("subject"));
+    assert_eq!(
+        mixed.get("reason").map(String::as_str),
+        Some("subject on trunk (rewritten)")
+    );
+    assert_eq!(mixed.get("evidence").map(String::as_str), Some("2"));
+
+    let merged = row("with-merge");
+    assert_eq!(section("with-merge"), "DROP");
+    assert_eq!(merged.get("grade").map(String::as_str), Some("change-id"));
+    assert_eq!(merged.get("evidence").map(String::as_str), Some("1"));
+
+    let partial = row("partial-up");
+    assert_eq!(section("partial-up"), "REST");
+    assert_eq!(partial.get("grade").map(String::as_str), Some("open"));
+    assert_eq!(
+        partial.get("evidence").map(String::as_str),
+        Some("1 of 2 upstream by change-id/subject")
+    );
+
+    for name in ["short-fmt", "five-words", "not-on-trunk"] {
+        let got = row(name);
+        assert_eq!(section(name), "REST", "{name}");
+        assert_eq!(got.get("grade").map(String::as_str), Some("open"), "{name}");
+        assert_eq!(got.get("evidence").map(String::as_str), Some(""), "{name}");
+    }
+
+    let kept = row("kept");
+    assert_eq!(section("kept"), "KEEP");
+    assert_eq!(kept.get("grade").map(String::as_str), Some("keep"));
+
+    let mut partial_path = plan.as_os_str().to_os_string();
+    partial_path.push(".partial");
+    assert!(!Path::new(&partial_path).exists(), "partial file survived");
+
+    let fresh = verify_bin(&plan);
+    assert_eq!(
+        fresh.status.code(),
+        Some(0),
+        "fresh plan\n{}",
+        String::from_utf8_lossy(&fresh.stderr)
+    );
+
+    git(&repo, &["checkout", "-q", "by-id"]);
+    commit_file(
+        &repo,
+        "extra.txt",
+        "extra\n",
+        &["another unique commit that is not upstream yet"],
+    );
+    git(&repo, &["checkout", "-q", "main"]);
+    let moved = verify_bin(&plan);
+    let err = String::from_utf8_lossy(&moved.stderr);
+    assert_ne!(moved.status.code(), Some(0), "{err}");
+    assert!(err.contains("drop does not hold"), "{err}");
+}
