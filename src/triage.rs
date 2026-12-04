@@ -378,8 +378,13 @@ fn drop_contained(
     strict: bool,
     rows: &mut [Row],
 ) -> Result<(), String> {
+    let trunk_short = short_of(trunk_ref).to_vec();
     for row in rows.iter_mut() {
         if matches!(row.bucket, Bucket::Keep | Bucket::Drop) {
+            continue;
+        }
+        // The trunk under another remote, or as a local head, is the trunk.
+        if short_of(&row.branch) == trunk_short.as_slice() {
             continue;
         }
         let Some(other) = contained_by(repo, heads, trunk_ref, &row.branch, &row.sha)? else {
