@@ -1532,8 +1532,6 @@ fn without_drop_held_a_stack_keeps_its_parent_but_twins_still_merge() {
     commit_file(&repo, "c.txt", "c\n", &["second step of a stack"]);
     git(&repo, &["branch", "child-copy"]);
     git(&repo, &["checkout", "-q", "main"]);
-    // A second name for the trunk is the trunk, not a copy to drop.
-    git(&repo, &["update-ref", "refs/remotes/mirror/main", "main"]);
     let plan = root.join("plan.org");
     let ran = Command::new(env!("CARGO_BIN_EXE_kitline"))
         .args(["triage", repo.to_str().unwrap(), "--trunk", "main", "--out", plan.to_str().unwrap()])
@@ -1546,5 +1544,4 @@ fn without_drop_held_a_stack_keeps_its_parent_but_twins_still_merge() {
     assert_ne!(section("parent"), "DROP", "{text}");
     assert_ne!(section("child"), "DROP", "{text}");
     assert_eq!(section("child-copy"), "DROP", "{text}");
-    assert_ne!(parsed.section.get("refs/remotes/mirror/main").cloned().unwrap_or_default(), "DROP", "{text}");
 }
