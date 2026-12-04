@@ -1491,7 +1491,7 @@ fn held_heads_drop_and_one_of_equal_tips_stays() {
 
     let plan = root.join("plan.org");
     let ran = Command::new(env!("CARGO_BIN_EXE_kitline"))
-        .args(["triage", repo.to_str().unwrap(), "--trunk", "main", "--out", plan.to_str().unwrap()])
+        .args(["triage", repo.to_str().unwrap(), "--trunk", "main", "--drop-held", "--out", plan.to_str().unwrap()])
         .output()
         .unwrap();
     assert_eq!(ran.status.code(), Some(0), "stderr {}", String::from_utf8_lossy(&ran.stderr));
@@ -1516,4 +1516,32 @@ fn held_heads_drop_and_one_of_equal_tips_stays() {
         .output()
         .unwrap();
     assert_eq!(verified.status.code(), Some(0), "stderr {}", String::from_utf8_lossy(&verified.stderr));
+}
+
+#[test]
+fn without_drop_held_a_stack_keeps_its_parent_but_twins_still_merge() {
+    let root = tmp();
+    let repo = root.join("repo");
+    init_empty(&repo);
+    commit_file(&repo, "root.txt", "root\n", &["root"]);
+    let base = git(&repo, &["rev-parse", "HEAD"]);
+    commit_file(&repo, "trunk.txt", "trunk\n", &["move the trunk on"]);
+    git(&repo, &["checkout", "-q", "-b", "parent", &base]);
+    commit_file(&repo, "p.txt", "p\n", &["first step of a stack"]);
+    git(&repo, &["checkout", "-q", "-b", "child"]);
+    commit_file(&repo, "c.txt", "c\n", &["second step of a stack"]);
+    git(&repo, &["branch", "child-copy"]);
+    git(&repo, &["checkout", "-q", "main"]);
+    let plan = root.join("plan.org");
+    let ran = Command::new(env!("CARGO_BIN_EXE_kitline"))
+        .args(["triage", repo.to_str().unwrap(), "--trunk", "main", "--out", plan.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(ran.status.code(), Some(0), "stderr {}", String::from_utf8_lossy(&ran.stderr));
+    let text = fs::read_to_string(&plan).unwrap();
+    let parsed = parse(&text);
+    let section = |name: &str| parsed.section.get(&format!("refs/heads/{name}")).cloned().unwrap_or_default();
+    assert_ne!(section("parent"), "DROP", "{text}");
+    assert_ne!(section("child"), "DROP", "{text}");
+    assert_eq!(section("child-copy"), "DROP", "{text}");
 }

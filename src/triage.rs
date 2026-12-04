@@ -74,6 +74,11 @@ struct TriageCli {
     /// Heads matching a glob are left out of the plan. The trunk stays.
     #[arg(long = "exclude")]
     exclude: Vec<String>,
+    /// Also drop a head whose tip another head contains. Off by default, so a
+    /// stack keeps its parent as a landing step; on for pruning a pile of
+    /// copies. Two heads at one tip always lose the later name.
+    #[arg(long = "drop-held")]
+    drop_held: bool,
     /// Local path or URL. A local repo is cloned into a private bare store.
     repo: PathBuf,
 }
@@ -267,7 +272,7 @@ fn plan(cli: &TriageCli) -> Result<(), String> {
         partial.push(&row)?;
         rows.push(row);
     }
-    drop_contained(&bare, &heads, &trunk_ref, &mut rows)?;
+    drop_contained(&bare, &heads, &trunk_ref, cli.drop_held, &mut rows)?;
     let land = land_plan(&bare, &rows)?;
     let mut text = render(
         &repo,
@@ -361,15 +366,16 @@ fn verify(path: &Path) -> Result<(), String> {
 }
 
 /// Drop a head that another selected head already holds, so a pile of
-/// branches loses the names that add nothing. A head is held when another
-/// head's tip has it as an ancestor (`contained in`), or when two heads
-/// share a tip and its name sorts after the other (`same tip as`), so one of
-/// a set of equal heads stays. The trunk does not count as a holder: a head
+/// branches loses the names that add nothing. Two heads at one tip always
+/// lose the name that sorts later (`same tip as`), so one of them stays.
+/// With `strict` (`--drop-held`), a head whose tip another head's tip has as
+/// an ancestor drops too (`contained in`); without it a stack keeps its parent. The trunk does not count as a holder: a head
 /// the trunk holds is already `ancestor`. Kept and dropped rows are left.
 fn drop_contained(
     repo: &Path,
     heads: &[Head],
     trunk_ref: &[u8],
+    strict: bool,
     rows: &mut [Row],
 ) -> Result<(), String> {
     for row in rows.iter_mut() {
@@ -379,6 +385,9 @@ fn drop_contained(
         let Some(other) = contained_by(repo, heads, trunk_ref, &row.branch, &row.sha)? else {
             continue;
         };
+        if other.sha != row.sha && !strict {
+            continue;
+        }
         let kind = if other.sha == row.sha {
             "same tip as"
         } else {
