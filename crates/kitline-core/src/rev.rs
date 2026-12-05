@@ -124,6 +124,52 @@ fn refuse_merge_or_empty(repo: &Path, sha: &str) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn tree_step_patch_id(
+    repo: &DiffRepo,
+    prev_tree: &str,
+    next_tree: &str,
+) -> Result<[u8; 20]> {
+    if prev_tree == next_tree {
+        return Err(Error::Empty(next_tree.to_string()));
+    }
+    let diff = repo.run(&[
+        "-c",
+        "core.abbrev=40",
+        "-c",
+        "core.quotePath=true",
+        "diff-tree",
+        "--no-renames",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        "--patch",
+        "--binary",
+        "-r",
+        "--full-index",
+        prev_tree,
+        next_tree,
+    ])?;
+    let out = git_stdin(None, &["patch-id", "--verbatim"], Some(&diff))?;
+    let text = String::from_utf8_lossy(&out);
+    let hex = text
+        .split_whitespace()
+        .next()
+        .ok_or_else(|| Error::Git(format!("patch-id returned nothing for {next_tree}")))?;
+    decode_fixed(hex)
+}
+
+pub(crate) fn feed_step(
+    hasher: &mut Sha256,
+    patch: [u8; 20],
+    message: &[u8],
+    author: &[u8],
+) -> Result<()> {
+    hasher.update(patch);
+    feed_bytes(hasher, message)?;
+    feed_bytes(hasher, author)?;
+    Ok(())
+}
+
 fn patch_id(repo: &DiffRepo, sha: &str) -> Result<[u8; 20]> {
     let diff = repo.run(&[
         "-c",

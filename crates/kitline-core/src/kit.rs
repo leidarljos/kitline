@@ -3,11 +3,12 @@ use std::path::{Path, PathBuf};
 
 use deedar::{is_write_once_addr, Body, Client, CreateRequest, DeedId, Kind};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::change::{encode_hex, ObjectId, RevId};
 use crate::error::{Error, Result};
-use crate::gitcmd::{git, git_text, shared_repo, DiffRepo, TempDir};
-use crate::rev::{resolve, revision, Revision};
+use crate::gitcmd::{git, git_stdin, git_text, shared_repo, DiffRepo, TempDir};
+use crate::rev::{feed_step, resolve, revision, tree_step_patch_id, Revision};
 use crate::trailer::read_commit;
 
 const FILES: [&str; 5] = [
@@ -26,17 +27,12 @@ pub struct Made {
     pub tip: ObjectId,
 }
 
-/// `base..tip` written as a deedar set deed.
+/// Write `base..tip` into `out_dir` without opening a deedar store.
 ///
 /// Files in `out_dir`: `manifest.toml`, `series.mbox`, `kit.bundle`,
-/// `MSG.txt`, and `SHA256SUMS`. `supersedes` is the previous kit deed.
-pub fn kit_make(
-    repo: &Path,
-    range: &str,
-    out_dir: &Path,
-    store: &Path,
-    supersedes: Option<&DeedId>,
-) -> Result<Made> {
+/// `MSG.txt`, and `SHA256SUMS`. Every commit in the series must carry
+/// `Kitline-Change`.
+pub fn kit_pack(repo: &Path, range: &str, out_dir: &Path) -> Result<Made> {
     let (base_spec, tip_spec) = split_range(range)?;
     let repo = abs(repo)?;
     let base = resolve(&repo, base_spec)?;
@@ -81,7 +77,21 @@ pub fn kit_make(
     );
     write_bytes(&out_dir.join("MSG.txt"), msg.as_bytes())?;
     write_sums(&out_dir)?;
+    Ok(Made {
+        deed_id,
+        revision,
+        tip,
+    })
+}
 
+fn store_set_deed(
+    out_dir: &Path,
+    store: &Path,
+    deed_id: &DeedId,
+    revision: &Revision,
+    supersedes: Option<&DeedId>,
+) -> Result<()> {
+    let out_dir = abs(out_dir)?;
     let mut members = Vec::new();
     for name in FILES {
         members.push(abs(&out_dir.join(name))?);
@@ -108,27 +118,33 @@ pub fn kit_make(
             supersedes: supersedes.cloned(),
         })
         .map_err(|e| Error::Deed(e.to_string()))?;
-    if deed.id != deed_id {
+    if &deed.id != deed_id {
         return Err(Error::Kit(format!(
             "store minted {} instead of {deed_id}",
             deed.id
         )));
     }
-    Ok(Made {
-        deed_id,
-        revision,
-        tip,
-    })
+    Ok(())
 }
 
-/// Check member addresses, the bundle, the mbox, and the rev.
-/// `git am` of `series.mbox` onto the prerequisite must reproduce the
-/// bundle tip's tree and rev.
-pub fn kit_verify(repo: &Path, kit_dir: &Path, store: &Path) -> Result<Revision> {
-    let repo = abs(repo)?;
-    let kit_dir = abs(kit_dir)?;
-    let store = abs(store)?;
-    check_sums(&kit_dir)?;
+/// `base..tip` written as a deedar set deed.
+///
+/// Files in `out_dir`: `manifest.toml`, `series.mbox`, `kit.bundle`,
+/// `MSG.txt`, and `SHA256SUMS`. `supersedes` is the previous kit deed.
+pub fn kit_make(
+    repo: &Path,
+    range: &str,
+    out_dir: &Path,
+    store: &Path,
+    supersedes: Option<&DeedId>,
+) -> Result<Made> {
+    let made = kit_pack(repo, range, out_dir)?;
+    store_set_deed(out_dir, store, &made.deed_id, &made.revision, supersedes)?;
+    Ok(made)
+}
+
+fn read_manifest(kit_dir: &Path) -> Result<(Manifest, DeedId)> {
+    check_sums(kit_dir)?;
     let manifest: Manifest = {
         let text = std::fs::read_to_string(kit_dir.join("manifest.toml"))
             .map_err(|e| Error::Kit(e.to_string()))?;
@@ -138,45 +154,17 @@ pub fn kit_verify(repo: &Path, kit_dir: &Path, store: &Path) -> Result<Revision>
         return Err(Error::Kit(format!("manifest version {}", manifest.version)));
     }
     let deed_id = DeedId::parse(&manifest.deed).map_err(|e| Error::Deed(e.to_string()))?;
-    let url = format!("file://{}", store.display());
-    let mut client = Client::open(&url).map_err(|e| Error::Deed(e.to_string()))?;
-    let deed = client
-        .get(&deed_id)
-        .map_err(|e| Error::Deed(e.to_string()))?;
-    if deed.kind != Kind::Set {
-        return Err(Error::Kit(format!("deed {} is not a set", deed.id)));
+    let expected_deed = format!("deed-set-kit-{}-{}", manifest.rev, manifest.base);
+    if deed_id.as_str() != expected_deed {
+        return Err(Error::Kit(format!(
+            "manifest deed {} does not match {expected_deed}",
+            deed_id
+        )));
     }
-    let Body::Set { members, .. } = &deed.body else {
-        return Err(Error::Kit("deed body is not a set".into()));
-    };
-    let mut from_deed = BTreeSet::new();
-    for member in members {
-        let Some(hex) = member
-            .to_str()
-            .filter(|text| is_write_once_addr(text))
-            .and_then(|text| text.strip_prefix("sha256:"))
-        else {
-            return Err(Error::Kit(format!(
-                "member {} is not a content address",
-                member.display()
-            )));
-        };
-        let stored = std::fs::read(store.join("bytes").join(hex))
-            .map_err(|e| Error::Kit(format!("bytes/{hex}: {e}")))?;
-        let got = sha256_hex(&stored);
-        if got != hex {
-            return Err(Error::Kit(format!("bytes/{hex} hashes to {got}")));
-        }
-        from_deed.insert(hex.to_string());
-    }
-    let mut from_files = BTreeSet::new();
-    for name in FILES {
-        from_files.insert(file_sha(&kit_dir.join(name))?);
-    }
-    if from_files != from_deed {
-        return Err(Error::Kit("deed members do not match the kit files".into()));
-    }
+    Ok((manifest, deed_id))
+}
 
+fn verify_git_kit(repo: &Path, kit_dir: &Path, manifest: &Manifest) -> Result<Revision> {
     let mbox = std::fs::read(kit_dir.join("series.mbox")).map_err(|e| Error::Kit(e.to_string()))?;
     let bundle = kit_dir.join("kit.bundle");
     let tmp = TempDir::new()?;
@@ -218,6 +206,7 @@ pub fn kit_verify(repo: &Path, kit_dir: &Path, store: &Path) -> Result<Revision>
             manifest.tip
         )));
     }
+    require_change_ids(&clone, &manifest.base, "refs/kitline/tip")?;
     let regenerated = format_series(&clone, &manifest.base, "refs/kitline/tip")?;
     if regenerated != mbox {
         return Err(Error::Kit(
@@ -242,6 +231,83 @@ pub fn kit_verify(repo: &Path, kit_dir: &Path, store: &Path) -> Result<Revision>
     }
     let _ = RevId::parse(&manifest.rev)?;
     Ok(checked)
+}
+
+/// Check `SHA256SUMS`, the bundle, `series.mbox` regeneration, `git am`,
+/// and the revision against `repo`, without opening a deedar store.
+pub fn kit_check(repo: &Path, kit_dir: &Path) -> Result<Made> {
+    let repo = abs(repo)?;
+    let kit_dir = abs(kit_dir)?;
+    let (manifest, deed_id) = read_manifest(&kit_dir)?;
+    let checked = verify_git_kit(&repo, &kit_dir, &manifest)?;
+    let tip = ObjectId::parse(&manifest.tip)?;
+    Ok(Made {
+        deed_id,
+        revision: checked,
+        tip,
+    })
+}
+
+/// Verify `kit_dir` against `repo` and freeze its files into `store`.
+pub fn kit_freeze(
+    repo: &Path,
+    kit_dir: &Path,
+    store: &Path,
+    supersedes: Option<&DeedId>,
+) -> Result<Made> {
+    let made = kit_check(repo, kit_dir)?;
+    store_set_deed(kit_dir, store, &made.deed_id, &made.revision, supersedes)?;
+    let _ = kit_verify(repo, kit_dir, store)?;
+    Ok(made)
+}
+
+/// Check member addresses, the bundle, the mbox, and the rev.
+/// `git am` of `series.mbox` onto the prerequisite must reproduce the
+/// bundle tip's tree and rev.
+pub fn kit_verify(repo: &Path, kit_dir: &Path, store: &Path) -> Result<Revision> {
+    let repo = abs(repo)?;
+    let kit_dir = abs(kit_dir)?;
+    let store = abs(store)?;
+    let (manifest, deed_id) = read_manifest(&kit_dir)?;
+    let url = format!("file://{}", store.display());
+    let mut client = Client::open(&url).map_err(|e| Error::Deed(e.to_string()))?;
+    let deed = client
+        .get(&deed_id)
+        .map_err(|e| Error::Deed(e.to_string()))?;
+    if deed.kind != Kind::Set {
+        return Err(Error::Kit(format!("deed {} is not a set", deed.id)));
+    }
+    let Body::Set { members, .. } = &deed.body else {
+        return Err(Error::Kit("deed body is not a set".into()));
+    };
+    let mut from_deed = BTreeSet::new();
+    for member in members {
+        let Some(hex) = member
+            .to_str()
+            .filter(|text| is_write_once_addr(text))
+            .and_then(|text| text.strip_prefix("sha256:"))
+        else {
+            return Err(Error::Kit(format!(
+                "member {} is not a content address",
+                member.display()
+            )));
+        };
+        let stored = std::fs::read(store.join("bytes").join(hex))
+            .map_err(|e| Error::Kit(format!("bytes/{hex}: {e}")))?;
+        let got = sha256_hex(&stored);
+        if got != hex {
+            return Err(Error::Kit(format!("bytes/{hex} hashes to {got}")));
+        }
+        from_deed.insert(hex.to_string());
+    }
+    let mut from_files = BTreeSet::new();
+    for name in FILES {
+        from_files.insert(file_sha(&kit_dir.join(name))?);
+    }
+    if from_files != from_deed {
+        return Err(Error::Kit("deed members do not match the kit files".into()));
+    }
+    verify_git_kit(&repo, &kit_dir, &manifest)
 }
 
 fn write_bundle(repo: &Path, base: &ObjectId, tip: &ObjectId, dest: &Path) -> Result<()> {
@@ -320,15 +386,25 @@ fn format_series(repo: &Path, base: &str, tip: &str) -> Result<Vec<u8>> {
     ])
 }
 
-/// Apply `series.mbox` with `git am` onto `base` and require the same
-/// tree and rev as `tip`. A `---` line in a message makes am drop the
-/// bytes after it, so the rev no longer matches.
+/// Replay `series.mbox` with `git mailsplit`, `git mailinfo`, and
+/// `git apply --index` onto `base` and require the same tree and rev as `tip`,
+/// without creating commits or overriding hook/signing configuration.
+/// A `---` line in a message makes `mailinfo` drop the bytes after it (just as
+/// `git am` does), so the rev no longer matches.
 fn applied_matches(repo: &Path, mbox: &Path, base: &str, tip: &str) -> Result<()> {
     let scratch = TempDir::new()?;
     let wt = scratch.path().join("wt");
+    let split_dir = scratch.path().join("split");
+    std::fs::create_dir_all(&split_dir).map_err(|e| Error::Kit(e.to_string()))?;
     let wt_arg = wt
         .to_str()
         .ok_or_else(|| Error::Kit("worktree path is not utf-8".into()))?;
+    let split_arg = format!(
+        "-o{}",
+        split_dir
+            .to_str()
+            .ok_or_else(|| Error::Kit("split path is not utf-8".into()))?
+    );
     git(
         Some(repo),
         &["worktree", "add", "--detach", "--quiet", wt_arg, base],
@@ -336,35 +412,100 @@ fn applied_matches(repo: &Path, mbox: &Path, base: &str, tip: &str) -> Result<()
     let mbox_arg = mbox
         .to_str()
         .ok_or_else(|| Error::Kit("mbox path is not utf-8".into()))?;
-    git(
-        Some(&wt),
-        &[
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "commit.gpgsign=false",
-            "-c",
-            "user.name=Kitline",
-            "-c",
-            "user.email=kitline@localhost",
-            "am",
-            "--quiet",
-            mbox_arg,
-        ],
-    )?;
-    let applied = revision(&wt, base, "HEAD")?;
+
+    let result = (|| -> Result<(RevId, String)> {
+        git(None, &["mailsplit", &split_arg, "--", mbox_arg])?;
+        let mut pieces: Vec<std::path::PathBuf> = std::fs::read_dir(&split_dir)
+            .map_err(|e| Error::Kit(e.to_string()))?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| Error::Kit(e.to_string()))?
+            .into_iter()
+            .map(|e| e.path())
+            .collect();
+        pieces.sort();
+        if pieces.is_empty() {
+            return Err(Error::Kit("series.mbox contains no patches".into()));
+        }
+
+        let tip_id = resolve(repo, tip)?;
+        let diff_ctx = DiffRepo::open(repo, tip_id.as_str())?;
+        let mut prev_tree = git_text(Some(&wt), &["rev-parse", "--verify", "HEAD^{tree}"])?;
+        let mut hasher = Sha256::new();
+        hasher.update(b"kitline-revid-v1\n");
+
+        for (idx, piece) in pieces.iter().enumerate() {
+            let msg_path = scratch.path().join(format!("msg-{idx}"));
+            let patch_path = scratch.path().join(format!("patch-{idx}"));
+            let msg_arg = msg_path
+                .to_str()
+                .ok_or_else(|| Error::Kit("msg path is not utf-8".into()))?;
+            let patch_arg = patch_path
+                .to_str()
+                .ok_or_else(|| Error::Kit("patch path is not utf-8".into()))?;
+            let raw_mail = std::fs::read(piece).map_err(|e| Error::Kit(e.to_string()))?;
+            let info = git_stdin(None, &["mailinfo", msg_arg, patch_arg], Some(&raw_mail))?;
+            let (author, subject) = parse_mailinfo(&info)?;
+            let body = std::fs::read(&msg_path).map_err(|e| Error::Kit(e.to_string()))?;
+            let mut full_msg = Vec::new();
+            full_msg.extend_from_slice(&subject);
+            if !body.is_empty() {
+                full_msg.extend_from_slice(b"\n\n");
+                full_msg.extend_from_slice(&body);
+            }
+            if !full_msg.ends_with(b"\n") {
+                full_msg.push(b'\n');
+            }
+
+            git(Some(&wt), &["apply", "--index", "--binary", patch_arg])?;
+            let next_tree = git_text(Some(&wt), &["write-tree"])?;
+            let patch = tree_step_patch_id(&diff_ctx, &prev_tree, &next_tree)?;
+            feed_step(&mut hasher, patch, &full_msg, &author)?;
+            prev_tree = next_tree;
+        }
+
+        let digest = hasher.finalize();
+        let mut bytes = [0u8; 32];
+        bytes.copy_from_slice(&digest);
+        Ok((RevId::from_bytes(bytes), prev_tree))
+    })();
+
+    let _ = git(Some(repo), &["worktree", "remove", "--force", wt_arg]);
+    let (applied_rev, applied_tree) = result?;
     let bundled = revision(repo, base, tip)?;
-    let applied_tree = git_text(Some(&wt), &["rev-parse", "--verify", "HEAD^{tree}"])?;
     let tree_spec = format!("{tip}^{{tree}}");
     let bundled_tree = git_text(Some(repo), &["rev-parse", "--verify", &tree_spec])?;
-    let _ = git(Some(repo), &["worktree", "remove", "--force", wt_arg]);
-    if applied.rev != bundled.rev {
+    if applied_rev != bundled.rev {
         return Err(Error::Kit("git am rev does not match the bundle".into()));
     }
     if applied_tree != bundled_tree {
         return Err(Error::Kit("git am tree does not match the bundle".into()));
     }
     Ok(())
+}
+
+fn parse_mailinfo(info: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
+    let mut name: Option<&[u8]> = None;
+    let mut email: Option<&[u8]> = None;
+    let mut subject: Option<&[u8]> = None;
+    for line in info.split(|b| *b == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if let Some(v) = line.strip_prefix(b"Author: ") {
+            name = Some(v);
+        } else if let Some(v) = line.strip_prefix(b"Email: ") {
+            email = Some(v);
+        } else if let Some(v) = line.strip_prefix(b"Subject: ") {
+            subject = Some(v);
+        }
+    }
+    let name = name.ok_or_else(|| Error::Kit("mailinfo produced no Author".into()))?;
+    let email = email.ok_or_else(|| Error::Kit("mailinfo produced no Email".into()))?;
+    let subject = subject.unwrap_or_default().to_vec();
+    let mut author = Vec::with_capacity(name.len() + email.len() + 3);
+    author.extend_from_slice(name);
+    author.extend_from_slice(b" <");
+    author.extend_from_slice(email);
+    author.push(b'>');
+    Ok((author, subject))
 }
 
 fn write_sums(dir: &Path) -> Result<()> {
@@ -483,7 +624,6 @@ fn file_sha(path: &Path) -> Result<String> {
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     encode_hex(&hasher.finalize())
