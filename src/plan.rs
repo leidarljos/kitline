@@ -401,6 +401,11 @@ fn abs_path(base: &Path, p: &str) -> PathBuf {
     }
 }
 
+/// The short name Git and the forge use to publish a local head.
+fn branch_name(branch: &str) -> &str {
+    branch.strip_prefix("refs/heads/").unwrap_or(branch)
+}
+
 fn inspect(node: &crate::model::Node, ws: &Workspace, ws_dir: &Path) -> Result<Live, String> {
     let repo = node.repo.clone().unwrap_or_else(|| node.id.clone());
     let rel = node
@@ -427,9 +432,26 @@ fn inspect(node: &crate::model::Node, ws: &Workspace, ws_dir: &Path) -> Result<L
     if kind != "gate" && branch.is_empty() {
         return Err(format!("node {} has no branch", node.id));
     }
-    if !branch.is_empty() && gitutil::rev(&dir, &branch).is_none() {
-        return Err(format!("node {} missing ref {branch}", node.id));
-    }
+    let head_sha = if branch.is_empty() {
+        String::new()
+    } else if kind != "gate" && (node.land.unwrap_or(true) || node.open_pr.unwrap_or(false)) {
+        let short = branch_name(&branch);
+        let refname = format!("refs/heads/{short}");
+        let tip = if short.starts_with("refs/") || short.starts_with('-') {
+            None
+        } else {
+            gitutil::ok(&dir, &["show-ref", "--verify", "--hash", &refname])
+        };
+        tip.ok_or_else(|| {
+            format!(
+                "node {} needs an existing local branch for publication: {branch}",
+                node.id
+            )
+        })?
+    } else {
+        gitutil::rev(&dir, &branch)
+            .ok_or_else(|| format!("node {} missing ref {branch}", node.id))?
+    };
     if node.source.as_deref() == Some("bundle") && node.bundle.is_none() {
         return Err(format!(
             "node {} names a bundle and has no bundle path",
@@ -443,11 +465,6 @@ fn inspect(node: &crate::model::Node, ws: &Workspace, ws_dir: &Path) -> Result<L
         }
         gitutil::verify_bundle(&dir, &path)?;
     }
-    let head_sha = if branch.is_empty() {
-        String::new()
-    } else {
-        gitutil::rev(&dir, &branch).unwrap_or_default()
-    };
     let target_sha = if base_ref.is_empty() {
         String::new()
     } else {
@@ -2005,7 +2022,7 @@ fn block_lines(n: &Live, rewrites: &[Rewrite], ws: &Workspace) -> Vec<String> {
         }
     }
     if n.open_pr && n.pr.is_none() {
-        let head = sh_quote(&n.branch);
+        let head = sh_quote(branch_name(&n.branch));
         let base = sh_quote(&n.base_ref);
         lines.push(format!(
             "prs=$(gh pr list --head {head} --base {base} --state all --json number) || exit 1"
@@ -2017,7 +2034,7 @@ fn block_lines(n: &Live, rewrites: &[Rewrite], ws: &Workspace) -> Vec<String> {
         lines.push("fi".into());
     }
     if n.land && n.kind != "gate" && !n.branch.is_empty() && !n.head_sha.is_empty() {
-        let branch_ref = format!("refs/heads/{}", n.branch);
+        let branch_ref = format!("refs/heads/{}", branch_name(&n.branch));
         lines.insert(
             1,
             format!(

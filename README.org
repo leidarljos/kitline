@@ -64,6 +64,12 @@ kitline --workspace tests/fixtures/example/workspace.toml --report plan.org --sc
 * Workspace
 
 A node has an id, a repo path, a base, and a branch.
+For a node that pushes or requests a pull request, =branch= names a local
+head in that checkout, such as =fix/replay= or =refs/heads/fix/replay=.
+Both publish to =refs/heads/fix/replay= on =origin=. A remote-tracking
+ref can serve as the comparison =base=, such as =refs/remotes/origin/main=.
+Use =land = false= and =open_pr = false= to inspect a remote-tracking
+branch without generating a push or pull-request command for that node.
 A tag check sits ahead of a pin bump.
 A registry publish check sits ahead of a pin bump.
 Pins come from =build.zig.zon=, Cargo manifests, meson wrap files, and the Cargo metadata keys the workspace lists.
