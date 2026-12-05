@@ -10,8 +10,8 @@
 //! decision are grouped into stacks: a head whose tip contains another
 //! head is stacked on it. ORDER lists parents first, which is the land
 //! sequence. Heads with no ancestry parent on the same merge base whose
-//! leading commits are copies (patch-id, or subject when the content
-//! drifted) form one stack too: RUNS names the reference head whose copy
+//! leading commits are the same or copies (patch-id, or subject when the
+//! content drifted) form one stack too: RUNS names the reference head whose copy
 //! lands first, each copy's own tail, and each drifted position.
 //! Rows use full ref names. Git commands take the commit sha.
 //! Each graded row is appended to `<out>.partial` and removed when the
@@ -2464,21 +2464,16 @@ fn leading(repo: &Path, base: &str, tip: &str) -> Result<Vec<Leading>, String> {
 /// Length of the leading run two heads share, and where it drifted. A
 /// position belongs to the run when both commits have the same patch-id, or
 /// the same non-empty subject (drifted). The run stops at the first position
-/// that is neither. Heads whose first commit is the same commit share real
-/// history, which ancestry already handles, and a run with no patch-equal
-/// commit is a subject coincidence; neither is a run.
+/// that is neither. The same commit is patch-equal to itself, so two heads
+/// forked from a commit no head sits on share their common commits as a run;
+/// ancestry alone does not stack them because neither tip holds the other.
+/// A run with no patch-equal commit is a subject coincidence, not a run.
 fn shared_run(
     repo: &Path,
     reference: &[Leading],
     copy: &[Leading],
     patches: &mut PatchCache,
 ) -> Result<Option<(usize, Vec<Drift>)>, String> {
-    let (Some(first_ref), Some(first_copy)) = (reference.first(), copy.first()) else {
-        return Ok(None);
-    };
-    if first_ref.sha == first_copy.sha {
-        return Ok(None);
-    }
     let mut shares = 0usize;
     let mut equal = 0usize;
     let mut drifted = Vec::new();

@@ -1796,3 +1796,31 @@ fn ancestry_stacks_are_unchanged_by_runs() {
     assert!(runs[1].starts_with("  - copy refs/heads/second "), "{text}");
     assert_verifies(&again);
 }
+
+/// Two heads forked from a commit no head sits on share that history under
+/// the same shas. Neither tip holds the other, so ancestry leaves them apart;
+/// the shared run stacks them.
+#[test]
+fn siblings_forked_off_an_unnamed_commit_share_a_run() {
+    let root = tmp();
+    let repo = root.join("repo");
+    let base = run_fixture(&repo);
+    git(&repo, &["checkout", "-q", "-b", "sibling", "first~1"]);
+    commit_file(&repo, "sibling.txt", "sibling\n", &["own work on the sibling branch"]);
+    git(&repo, &["checkout", "-q", "main"]);
+
+    let plan = root.join("plan.org");
+    let text = triage_main(&repo, &plan);
+    assert!(text.contains("#+stacks: 1\n"), "{text}");
+    let runs = section_lines(&text, "RUNS");
+    let last = rev(&repo, "first~1");
+    assert_eq!(
+        runs,
+        vec![
+            format!("- run refs/heads/first base {base} shares 3 last {last} tail 1"),
+            format!("  - copy refs/heads/sibling shares 3 last {last} tail 1"),
+        ],
+        "{text}"
+    );
+    assert_verifies(&plan);
+}
