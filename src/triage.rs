@@ -9,11 +9,16 @@
 //! heads, and an unrelated head as UNSORTED. Heads that still need a
 //! decision are grouped into stacks: a head whose tip contains another
 //! head is stacked on it. ORDER lists parents first, which is the land
-//! sequence. Rows use full ref names. Git commands take the commit sha.
+//! sequence. Heads with no ancestry parent on the same merge base whose
+//! leading commits are copies (patch-id, or subject when the content
+//! drifted) form one stack too: RUNS names the reference head whose copy
+//! lands first, each copy's own tail, and each drifted position.
+//! Rows use full ref names. Git commands take the commit sha.
 //! Each graded row is appended to `<out>.partial` and removed when the
 //! final plan is written.
 //! `triage verify` re-reads each ref and re-runs each DROP check.
-//! It rejects an ORDER that lists a parent after its child.
+//! It rejects an ORDER that lists a parent after its child, and re-derives
+//! each run in RUNS.
 //! Each cited sha has to peel to a commit, the recorded tip has to
 //! match that ref, and ahead, behind, and the snapshot have to match
 //! the repo. The snapshot covers the heads selected by `#+include`
@@ -23,7 +28,7 @@ use crate::gitutil;
 use clap::Parser;
 use kitline_core::ChangeId;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::Write;
@@ -273,7 +278,7 @@ fn plan(cli: &TriageCli) -> Result<(), String> {
         rows.push(row);
     }
     drop_contained(&bare, &heads, &trunk_ref, cli.drop_held, &mut rows)?;
-    let land = land_plan(&bare, &rows)?;
+    let land = land_plan(&bare, &rows, &mut patches)?;
     let mut text = render(
         &repo,
         &cli.trunk,
@@ -299,6 +304,9 @@ fn plan(cli: &TriageCli) -> Result<(), String> {
     }
     println!("stacks {}", land.stacks);
     println!("order {}", land.order);
+    if land.runs > 0 {
+        println!("runs {}", land.runs);
+    }
     for line in &land.lines {
         println!("{line}");
     }
@@ -357,6 +365,7 @@ fn verify(path: &Path) -> Result<(), String> {
         }
     }
     order_holds(&bare, &text, &mut failed)?;
+    runs_hold(&bare, &trunk_sha, &text, &mut patches, &mut failed)?;
     repo_holds(&bare, &trunk_ref, &trunk_sha, &plan, &mut failed)?;
     if failed.is_empty() {
         Ok(())
@@ -1926,6 +1935,7 @@ struct Land {
     lines: Vec<String>,
     stacks: usize,
     order: usize,
+    runs: usize,
 }
 
 fn land_candidate(row: &Row) -> bool {
@@ -1944,7 +1954,11 @@ fn land_verb(row: &Row) -> &'static str {
 /// Parents first. Graphite's `gt log short` lists the tip first; this list
 /// is that sequence reversed, the same direction as the parent-before-child
 /// tree `git machete discover` prints.
-fn land_plan(repo: &Path, rows: &[Row]) -> Result<Land, String> {
+///
+/// Heads with no ancestry parent that start from the same merge base with
+/// copies of the same commits are one stack too: the head that lands first
+/// is the reference and every copy is stacked on it. RUNS names the run.
+fn land_plan(repo: &Path, rows: &[Row], patches: &mut PatchCache) -> Result<Land, String> {
     let cands: Vec<usize> = rows
         .iter()
         .enumerate()
@@ -1957,6 +1971,7 @@ fn land_plan(repo: &Path, rows: &[Row]) -> Result<Land, String> {
             lines: Vec::new(),
             stacks: 0,
             order: 0,
+            runs: 0,
         });
     }
     let mut shas: Vec<String> = cands.iter().map(|&i| rows[i].sha.clone()).collect();
@@ -1984,6 +1999,16 @@ fn land_plan(repo: &Path, rows: &[Row]) -> Result<Land, String> {
             (rank, rows[i].author_new_epoch, rows[i].branch.clone())
         })
         .collect();
+    let runs = find_runs(repo, rows, &cands, &imm, &keys, patches)?;
+    let mut notes = vec![String::new(); cands.len()];
+    for run in &runs {
+        let reference = escape_cell(&rows[cands[run.reference]].branch);
+        for copy in &run.copies {
+            // A copy had no ancestry parent, so the reference is its only one.
+            imm[copy.local].push(run.reference);
+            notes[copy.local] = format!(" shares {} with {reference}", copy.shares);
+        }
+    }
     for group in &mut imm {
         group.sort_by(|&a, &b| keys[a].cmp(&keys[b]).then(a.cmp(&b)));
         group.dedup();
@@ -1999,13 +2024,18 @@ fn land_plan(repo: &Path, rows: &[Row]) -> Result<Land, String> {
                 &imm[local],
                 rows,
                 &cands,
+                &notes[local],
             )
         })
         .collect::<Vec<_>>();
-    let (tree, stacks) = stack_tree(rows, &cands, &imm, &order, &number);
+    let (tree, stacks) = stack_tree(rows, &cands, &imm, &order, &number, &notes);
     let mut text = String::new();
     text.push_str(&format!("#+stacks: {stacks}\n"));
-    text.push_str(&format!("#+order: {}\n\n", lines.len()));
+    text.push_str(&format!("#+order: {}\n", lines.len()));
+    if !runs.is_empty() {
+        text.push_str(&format!("#+runs: {}\n", runs.len()));
+    }
+    text.push('\n');
     text.push_str("* STACKS\n\n");
     text.push_str(&tree);
     if !tree.ends_with('\n') {
@@ -2018,15 +2048,26 @@ fn land_plan(repo: &Path, rows: &[Row]) -> Result<Land, String> {
         text.push('\n');
     }
     text.push('\n');
+    if !runs.is_empty() {
+        text.push_str(&runs_text(rows, &cands, &runs));
+    }
     Ok(Land {
         text,
         order: lines.len(),
         stacks,
         lines,
+        runs: runs.len(),
     })
 }
 
-fn step_text(n: usize, row: &Row, parents: &[usize], rows: &[Row], cands: &[usize]) -> String {
+fn step_text(
+    n: usize,
+    row: &Row,
+    parents: &[usize],
+    rows: &[Row],
+    cands: &[usize],
+    note: &str,
+) -> String {
     let also = if parents.len() < 2 {
         String::new()
     } else {
@@ -2037,7 +2078,11 @@ fn step_text(n: usize, row: &Row, parents: &[usize], rows: &[Row], cands: &[usiz
             .join(" ");
         format!(" also {rest}")
     };
-    format!("{n}. {} {}{also}", land_verb(row), escape_cell(&row.branch))
+    format!(
+        "{n}. {} {}{also}{note}",
+        land_verb(row),
+        escape_cell(&row.branch)
+    )
 }
 
 fn parent_map(repo: &Path, shas: &[String]) -> Result<HashMap<String, Vec<String>>, String> {
@@ -2174,6 +2219,7 @@ fn stack_tree(
     imm: &[Vec<usize>],
     order: &[usize],
     number: &[usize],
+    notes: &[String],
 ) -> (String, usize) {
     let n = cands.len();
     let mut children = vec![Vec::new(); n];
@@ -2200,6 +2246,7 @@ fn stack_tree(
             imm,
             &children,
             number,
+            notes,
             &mut printed,
             &mut buf,
             &mut stacks,
@@ -2215,6 +2262,7 @@ fn stack_tree(
                 imm,
                 &children,
                 number,
+                notes,
                 &mut printed,
                 &mut buf,
                 &mut stacks,
@@ -2233,6 +2281,7 @@ fn emit_stack(
     imm: &[Vec<usize>],
     children: &[Vec<usize>],
     number: &[usize],
+    notes: &[String],
     printed: &mut HashSet<usize>,
     buf: &mut String,
     stacks: &mut usize,
@@ -2243,7 +2292,14 @@ fn emit_stack(
     if depth == 0 {
         *stacks += 1;
     }
-    let text = step_text(number[local], &rows[cands[local]], &imm[local], rows, cands);
+    let text = step_text(
+        number[local],
+        &rows[cands[local]],
+        &imm[local],
+        rows,
+        cands,
+        &notes[local],
+    );
     buf.push_str(&"  ".repeat(depth));
     buf.push_str("- ");
     buf.push_str(&text);
@@ -2257,11 +2313,399 @@ fn emit_stack(
             imm,
             children,
             number,
+            notes,
             printed,
             buf,
             stacks,
         );
     }
+}
+
+/// A first-parent commit ahead of a merge base.
+struct Leading {
+    sha: String,
+    subject: String,
+}
+
+/// One position of a shared run where the copies differ in content but keep
+/// the same subject. `pos` counts from 1 at the merge base.
+#[derive(Debug, PartialEq, Eq)]
+struct Drift {
+    pos: usize,
+    reference: String,
+    copy: String,
+    subject: String,
+}
+
+/// A head whose leading commits copy the reference's. `shares` counts the
+/// commits of the run this head carries, `last` is its copy of the last
+/// one, and `tail` counts its own commits after the run.
+struct RunCopy {
+    local: usize,
+    shares: usize,
+    last: String,
+    tail: usize,
+    drifted: Vec<Drift>,
+}
+
+/// Heads cut from rewritten copies of one run of commits on one merge base.
+/// The reference is the head that lands first; `shares` is the longest run
+/// any copy shares with it.
+struct Run {
+    reference: usize,
+    base: String,
+    shares: usize,
+    last: String,
+    tail: usize,
+    copies: Vec<RunCopy>,
+}
+
+/// Group heads with no ancestry parent whose leading commits are copies of
+/// each other. Only heads on the same merge base compare, in landing order,
+/// and each head joins at most one run: the first reference it matches.
+/// A head with an ancestry parent stays where ancestry put it.
+fn find_runs(
+    repo: &Path,
+    rows: &[Row],
+    cands: &[usize],
+    imm: &[Vec<usize>],
+    keys: &[(u8, i64, Vec<u8>)],
+    patches: &mut PatchCache,
+) -> Result<Vec<Run>, String> {
+    let mut by_base: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (local, parents) in imm.iter().enumerate() {
+        let row = &rows[cands[local]];
+        if parents.is_empty() && !row.base.is_empty() {
+            by_base.entry(row.base.as_str()).or_default().push(local);
+        }
+    }
+    let mut runs = Vec::new();
+    for (base, mut group) in by_base {
+        if group.len() < 2 {
+            continue;
+        }
+        group.sort_by(|&a, &b| keys[a].cmp(&keys[b]).then(a.cmp(&b)));
+        let mut lead = Vec::with_capacity(group.len());
+        for &local in &group {
+            lead.push(leading(repo, base, &rows[cands[local]].sha)?);
+        }
+        let mut taken = vec![false; group.len()];
+        for i in 0..group.len() {
+            if taken[i] {
+                continue;
+            }
+            let mut copies = Vec::new();
+            for j in (i + 1)..group.len() {
+                if taken[j] {
+                    continue;
+                }
+                let Some((shares, drifted)) = shared_run(repo, &lead[i], &lead[j], patches)? else {
+                    continue;
+                };
+                taken[j] = true;
+                copies.push(RunCopy {
+                    local: group[j],
+                    shares,
+                    last: lead[j][shares - 1].sha.clone(),
+                    tail: lead[j].len() - shares,
+                    drifted,
+                });
+            }
+            let Some(shares) = copies.iter().map(|c| c.shares).max() else {
+                continue;
+            };
+            taken[i] = true;
+            runs.push(Run {
+                reference: group[i],
+                base: base.to_string(),
+                shares,
+                last: lead[i][shares - 1].sha.clone(),
+                tail: lead[i].len() - shares,
+                copies,
+            });
+        }
+    }
+    Ok(runs)
+}
+
+/// First-parent commits of `base..tip`, oldest first.
+fn leading(repo: &Path, base: &str, tip: &str) -> Result<Vec<Leading>, String> {
+    let range = format!("{base}..{tip}");
+    let out = git_bytes(
+        repo,
+        &[
+            "log",
+            "--reverse",
+            "--first-parent",
+            "--format=%H %s",
+            "--end-of-options",
+            &range,
+        ],
+    )?;
+    if out.status != 0 {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("log {range}: {}", err.trim()));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut commits = Vec::new();
+    for line in text.lines().filter(|l| !l.is_empty()) {
+        let (sha, subject) = line.split_once(' ').unwrap_or((line, ""));
+        if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("log {range}: {line}"));
+        }
+        commits.push(Leading {
+            sha: sha.to_string(),
+            subject: subject.to_string(),
+        });
+    }
+    Ok(commits)
+}
+
+/// Length of the leading run two heads share, and where it drifted. A
+/// position belongs to the run when both commits have the same patch-id, or
+/// the same non-empty subject (drifted). The run stops at the first position
+/// that is neither. Heads whose first commit is the same commit share real
+/// history, which ancestry already handles, and a run with no patch-equal
+/// commit is a subject coincidence; neither is a run.
+fn shared_run(
+    repo: &Path,
+    reference: &[Leading],
+    copy: &[Leading],
+    patches: &mut PatchCache,
+) -> Result<Option<(usize, Vec<Drift>)>, String> {
+    let (Some(first_ref), Some(first_copy)) = (reference.first(), copy.first()) else {
+        return Ok(None);
+    };
+    if first_ref.sha == first_copy.sha {
+        return Ok(None);
+    }
+    let mut shares = 0usize;
+    let mut equal = 0usize;
+    let mut drifted = Vec::new();
+    for (a, b) in reference.iter().zip(copy) {
+        let pa = commit_patch(repo, &a.sha, patches)?;
+        let pb = commit_patch(repo, &b.sha, patches)?;
+        if pa.is_some() && pa == pb {
+            equal += 1;
+        } else if !a.subject.is_empty() && a.subject == b.subject {
+            drifted.push(Drift {
+                pos: shares + 1,
+                reference: a.sha.clone(),
+                copy: b.sha.clone(),
+                subject: a.subject.clone(),
+            });
+        } else {
+            break;
+        }
+        shares += 1;
+    }
+    if equal == 0 {
+        return Ok(None);
+    }
+    Ok(Some((shares, drifted)))
+}
+
+/// One run per top-level item: the reference with its copy of the run and
+/// its own tail, then each copy, then each drifted position under its copy.
+fn runs_text(rows: &[Row], cands: &[usize], runs: &[Run]) -> String {
+    let mut text = String::from("* RUNS\n\n");
+    for run in runs {
+        text.push_str(&format!(
+            "- run {} base {} shares {} last {} tail {}\n",
+            escape_cell(&rows[cands[run.reference]].branch),
+            run.base,
+            run.shares,
+            run.last,
+            run.tail
+        ));
+        for copy in &run.copies {
+            text.push_str(&format!(
+                "  - copy {} shares {} last {} tail {}\n",
+                escape_cell(&rows[cands[copy.local]].branch),
+                copy.shares,
+                copy.last,
+                copy.tail
+            ));
+            for drift in &copy.drifted {
+                text.push_str(&format!(
+                    "    - drifted {} {} {} {}\n",
+                    drift.pos,
+                    drift.reference,
+                    drift.copy,
+                    escape_cell(drift.subject.as_bytes())
+                ));
+            }
+        }
+    }
+    text.push('\n');
+    text
+}
+
+/// A RUNS item as the plan states it.
+struct RunClaim {
+    reference: Vec<u8>,
+    base: String,
+    shares: String,
+    last: String,
+    tail: String,
+    copies: Vec<CopyClaim>,
+}
+
+struct CopyClaim {
+    branch: Vec<u8>,
+    shares: String,
+    last: String,
+    tail: String,
+    drifted: Vec<(String, String, String)>,
+}
+
+/// `key value` pairs after the leading words of a RUNS line.
+fn run_fields(line: &str, lead: usize) -> HashMap<String, String> {
+    let words: Vec<&str> = line.split(' ').filter(|w| !w.is_empty()).collect();
+    let mut map = HashMap::new();
+    let mut i = lead;
+    while i + 1 < words.len() {
+        map.insert(words[i].to_string(), words[i + 1].to_string());
+        i += 2;
+    }
+    map
+}
+
+fn parse_runs(text: &str) -> Result<Vec<RunClaim>, String> {
+    let mut section = String::new();
+    let mut runs: Vec<RunClaim> = Vec::new();
+    for line in text.lines() {
+        if let Some(title) = line.strip_prefix("* ") {
+            section = title.trim().to_string();
+            continue;
+        }
+        if section != "RUNS" || line.is_empty() {
+            continue;
+        }
+        let field = |map: &HashMap<String, String>, key: &str| {
+            map.get(key).cloned().unwrap_or_default()
+        };
+        if let Some(rest) = line.strip_prefix("- run ") {
+            let branch = rest.split(' ').next().unwrap_or("");
+            let map = run_fields(rest, 1);
+            runs.push(RunClaim {
+                reference: unescape_cell(branch)?,
+                base: field(&map, "base"),
+                shares: field(&map, "shares"),
+                last: field(&map, "last"),
+                tail: field(&map, "tail"),
+                copies: Vec::new(),
+            });
+        } else if let Some(rest) = line.strip_prefix("  - copy ") {
+            let run = runs
+                .last_mut()
+                .ok_or_else(|| "RUNS copy has no run".to_string())?;
+            let branch = rest.split(' ').next().unwrap_or("");
+            let map = run_fields(rest, 1);
+            run.copies.push(CopyClaim {
+                branch: unescape_cell(branch)?,
+                shares: field(&map, "shares"),
+                last: field(&map, "last"),
+                tail: field(&map, "tail"),
+                drifted: Vec::new(),
+            });
+        } else if let Some(rest) = line.strip_prefix("    - drifted ") {
+            let copy = runs
+                .last_mut()
+                .and_then(|run| run.copies.last_mut())
+                .ok_or_else(|| "RUNS drifted line has no copy".to_string())?;
+            // The subject is last and is only for the reader.
+            let mut words = rest.splitn(4, ' ');
+            let pos = words.next().unwrap_or("").to_string();
+            let reference = words.next().unwrap_or("").to_string();
+            let theirs = words.next().unwrap_or("").to_string();
+            copy.drifted.push((pos, reference, theirs));
+        } else {
+            return Err(format!("RUNS line not understood: {line}"));
+        }
+    }
+    Ok(runs)
+}
+
+/// Re-derive every run the plan states against the live heads: each head
+/// still sits on the stated merge base, each copy still shares the stated
+/// number of commits with the reference and drifts at the stated positions,
+/// the last and tail cells match, and ORDER lists the reference first.
+fn runs_hold(
+    repo: &Path,
+    trunk_sha: &str,
+    text: &str,
+    patches: &mut PatchCache,
+    failed: &mut Vec<String>,
+) -> Result<(), String> {
+    let claims = parse_runs(text)?;
+    if claims.is_empty() {
+        return Ok(());
+    }
+    let order = parse_order(text)?;
+    let place = |branch: &[u8]| order.iter().position(|b| b.as_slice() == branch);
+    for claim in &claims {
+        let name = escape_cell(&claim.reference);
+        let Some(reference) = run_head(repo, trunk_sha, &claim.reference, &claim.base)? else {
+            failed.push(format!("run does not hold: {name}"));
+            continue;
+        };
+        let mut longest = 0usize;
+        for copy in &claim.copies {
+            let copy_name = escape_cell(&copy.branch);
+            let Some(theirs) = run_head(repo, trunk_sha, &copy.branch, &claim.base)? else {
+                failed.push(format!("run does not hold: {copy_name}"));
+                continue;
+            };
+            let Some((shares, drifted)) = shared_run(repo, &reference, &theirs, patches)? else {
+                failed.push(format!("run does not hold: {copy_name}"));
+                continue;
+            };
+            longest = longest.max(shares);
+            let got: Vec<(String, String, String)> = drifted
+                .into_iter()
+                .map(|d| (d.pos.to_string(), d.reference, d.copy))
+                .collect();
+            let holds = same_count(&copy.shares, shares as u64)
+                && copy.last == theirs[shares - 1].sha
+                && same_count(&copy.tail, (theirs.len() - shares) as u64)
+                && copy.drifted == got;
+            if !holds {
+                failed.push(format!("run does not hold: {copy_name}"));
+            }
+            if let (Some(at_ref), Some(at_copy)) = (place(&claim.reference), place(&copy.branch)) {
+                if at_copy < at_ref {
+                    failed.push(format!("order puts {name} after {copy_name}"));
+                }
+            }
+        }
+        let holds = longest > 0
+            && same_count(&claim.shares, longest as u64)
+            && claim.last == reference[longest - 1].sha
+            && same_count(&claim.tail, (reference.len() - longest) as u64);
+        if !holds {
+            failed.push(format!("run does not hold: {name}"));
+        }
+    }
+    Ok(())
+}
+
+/// The leading commits of a head that still sits on `base`, or `None`.
+fn run_head(
+    repo: &Path,
+    trunk_sha: &str,
+    branch: &[u8],
+    base: &str,
+) -> Result<Option<Vec<Leading>>, String> {
+    let full = head_ref(branch);
+    if !branch_exists(repo, &full)? {
+        return Ok(None);
+    }
+    let tip = live_sha(repo, &full)?;
+    if merge_base(repo, trunk_sha, &tip)?.as_deref() != Some(base) {
+        return Ok(None);
+    }
+    Ok(Some(leading(repo, base, &tip)?))
 }
 
 /// A subject shorter than this is too generic to treat as the same change.
