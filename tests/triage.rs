@@ -1545,3 +1545,254 @@ fn without_drop_held_a_stack_keeps_its_parent_but_twins_still_merge() {
     assert_ne!(section("child"), "DROP", "{text}");
     assert_eq!(section("child-copy"), "DROP", "{text}");
 }
+
+fn section_lines(text: &str, title: &str) -> Vec<String> {
+    let mut on = false;
+    let mut out = Vec::new();
+    for line in text.lines() {
+        if let Some(name) = line.strip_prefix("* ") {
+            on = name == title;
+            continue;
+        }
+        if on && !line.is_empty() {
+            out.push(line.to_string());
+        }
+    }
+    out
+}
+
+fn triage_main(repo: &Path, plan: &Path) -> String {
+    let ran = Command::new(env!("CARGO_BIN_EXE_kitline"))
+        .args(["triage", repo.to_str().unwrap(), "--trunk", "main", "--out", plan.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(
+        ran.status.code(),
+        Some(0),
+        "stdout {}\nstderr {}",
+        String::from_utf8_lossy(&ran.stdout),
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    fs::read_to_string(plan).unwrap()
+}
+
+fn assert_verifies(plan: &Path) {
+    let verified = verify_bin(plan);
+    assert_eq!(
+        verified.status.code(),
+        Some(0),
+        "stderr {}",
+        String::from_utf8_lossy(&verified.stderr)
+    );
+}
+
+const RUN: [(&str, &str, &str); 3] = [
+    ("run1.txt", "one\n", "open the audit with the census of pools"),
+    ("run2.txt", "two\n", "record the blocking pool liveness checks"),
+    ("run3.txt", "three\n", "close the audit with the snapshot of citations"),
+];
+
+/// Main moves on from `base`; `first` carries the run and one commit of its
+/// own. Returns the base sha.
+fn run_fixture(repo: &Path) -> String {
+    init_empty(repo);
+    commit_file(repo, "root.txt", "root\n", &["root"]);
+    let base = git(repo, &["rev-parse", "HEAD"]);
+    commit_file(repo, "trunk.txt", "trunk\n", &["move the trunk on"]);
+    git(repo, &["checkout", "-q", "-b", "first", &base]);
+    for (file, body, subject) in RUN {
+        commit_file(repo, file, body, &[subject]);
+    }
+    commit_file(repo, "first.txt", "first\n", &["own work on the first branch"]);
+    git(repo, &["checkout", "-q", "main"]);
+    base
+}
+
+/// A copy of the run under other shas: the extra paragraph changes the
+/// commit and leaves the patch-id alone. `drift` swaps the body of one file.
+fn copy_run(repo: &Path, base: &str, name: &str, drift: Option<&str>) {
+    git(repo, &["checkout", "-q", "-b", name, base]);
+    for (file, body, subject) in RUN {
+        let body = if drift == Some(file) { "drifted\n" } else { body };
+        commit_file(repo, file, body, &[subject, "cut from a rebased copy"]);
+    }
+    git(repo, &["checkout", "-q", "main"]);
+}
+
+fn rev(repo: &Path, spec: &str) -> String {
+    git(repo, &["rev-parse", spec])
+}
+
+/// Two heads on one merge base carry the same run under different shas.
+/// Ancestry sees two stacks; the run makes them one, with `first` as the
+/// reference and each tail counted.
+#[test]
+fn rebased_run_under_two_heads_is_one_stack() {
+    let root = tmp();
+    let repo = root.join("repo");
+    let base = run_fixture(&repo);
+    copy_run(&repo, &base, "second", None);
+    git(&repo, &["checkout", "-q", "second"]);
+    commit_file(&repo, "second-a.txt", "a\n", &["own work on the second branch"]);
+    commit_file(&repo, "second-b.txt", "b\n", &["more work on the second branch"]);
+    git(&repo, &["checkout", "-q", "main"]);
+    assert_ne!(rev(&repo, "first~3"), rev(&repo, "second~4"));
+
+    let plan = root.join("plan.org");
+    let text = triage_main(&repo, &plan);
+    assert!(text.contains("#+stacks: 1\n"), "{text}");
+    assert!(text.contains("#+runs: 1\n"), "{text}");
+    let stacks = section_lines(&text, "STACKS");
+    assert_eq!(
+        stacks,
+        vec![
+            "- 1. land refs/heads/first".to_string(),
+            "  - 2. land refs/heads/second shares 3 with refs/heads/first".to_string(),
+        ],
+        "{text}"
+    );
+    let order = section_lines(&text, "ORDER");
+    assert_eq!(
+        order,
+        vec![
+            "1. land refs/heads/first".to_string(),
+            "2. land refs/heads/second shares 3 with refs/heads/first".to_string(),
+        ],
+        "{text}"
+    );
+    let runs = section_lines(&text, "RUNS");
+    assert_eq!(
+        runs,
+        vec![
+            format!(
+                "- run refs/heads/first base {base} shares 3 last {} tail 1",
+                rev(&repo, "first~1")
+            ),
+            format!(
+                "  - copy refs/heads/second shares 3 last {} tail 2",
+                rev(&repo, "second~2")
+            ),
+        ],
+        "{text}"
+    );
+    assert_verifies(&plan);
+
+    // verify re-derives the run, not only the refs.
+    let wrong = root.join("wrong.org");
+    fs::write(
+        &wrong,
+        text.replace("copy refs/heads/second shares 3", "copy refs/heads/second shares 2"),
+    )
+    .unwrap();
+    verify_names(&wrong, "run does not hold: refs/heads/second");
+    let swapped = root.join("swapped.org");
+    let order_text = "1. land refs/heads/first\n2. land refs/heads/second shares 3 with refs/heads/first\n";
+    assert!(text.contains(order_text));
+    fs::write(
+        &swapped,
+        text.replace(
+            order_text,
+            "1. land refs/heads/second shares 3 with refs/heads/first\n2. land refs/heads/first\n",
+        ),
+    )
+    .unwrap();
+    verify_names(&swapped, "order puts refs/heads/first after refs/heads/second");
+}
+
+/// A copy whose second commit changed content but kept its subject still
+/// shares the run, and RUNS names the drifted position. A head whose only
+/// match is a subject is not a copy.
+#[test]
+fn drifted_copy_is_reported_and_a_subject_alone_is_not_a_run() {
+    let root = tmp();
+    let repo = root.join("repo");
+    let base = run_fixture(&repo);
+    copy_run(&repo, &base, "second", Some("run2.txt"));
+    git(&repo, &["checkout", "-q", "-b", "lookalike", &base]);
+    commit_file(&repo, "look.txt", "look\n", &[RUN[0].2]);
+    git(&repo, &["checkout", "-q", "main"]);
+
+    let plan = root.join("plan.org");
+    let text = triage_main(&repo, &plan);
+    assert!(text.contains("#+runs: 1\n"), "{text}");
+    let runs = section_lines(&text, "RUNS");
+    assert_eq!(
+        runs,
+        vec![
+            format!(
+                "- run refs/heads/first base {base} shares 3 last {} tail 1",
+                rev(&repo, "first~1")
+            ),
+            format!(
+                "  - copy refs/heads/second shares 3 last {} tail 0",
+                rev(&repo, "second")
+            ),
+            format!(
+                "    - drifted 2 {} {} {}",
+                rev(&repo, "first~2"),
+                rev(&repo, "second~1"),
+                RUN[1].2
+            ),
+        ],
+        "{text}"
+    );
+    let stacks = section_lines(&text, "STACKS");
+    let look = stacks
+        .iter()
+        .find(|l| l.contains("refs/heads/lookalike"))
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(look.starts_with("- "), "{text}");
+    assert!(!look.contains("shares"), "{text}");
+    let second = stacks
+        .iter()
+        .find(|l| l.contains("refs/heads/second"))
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(second.starts_with("  - "), "{text}");
+    assert_verifies(&plan);
+
+    let wrong = root.join("wrong.org");
+    fs::write(&wrong, text.replace("    - drifted 2 ", "    - drifted 3 ")).unwrap();
+    verify_names(&wrong, "run does not hold: refs/heads/second");
+}
+
+/// Heads related by ancestry keep the stack they had, with no RUNS section,
+/// and a copy of the parent's run does not move the ancestry child.
+#[test]
+fn ancestry_stacks_are_unchanged_by_runs() {
+    let root = tmp();
+    let repo = root.join("repo");
+    let base = run_fixture(&repo);
+    git(&repo, &["checkout", "-q", "-b", "child", "first"]);
+    commit_file(&repo, "child.txt", "child\n", &["stack a child on the first branch"]);
+    git(&repo, &["checkout", "-q", "main"]);
+    branch_from(&repo, &base, "alone", "alone.txt", "alone\n", &["work nothing else holds"]);
+
+    let plan = root.join("plan.org");
+    let text = triage_main(&repo, &plan);
+    assert!(!text.contains("* RUNS"), "{text}");
+    assert!(!text.contains("#+runs"), "{text}");
+    assert!(!text.contains("shares"), "{text}");
+    assert!(text.contains("#+stacks: 2\n"), "{text}");
+    let stacks = section_lines(&text, "STACKS");
+    let first = stacks.iter().find(|l| l.contains("refs/heads/first")).unwrap();
+    let child = stacks.iter().find(|l| l.contains("refs/heads/child")).unwrap();
+    let alone = stacks.iter().find(|l| l.contains("refs/heads/alone")).unwrap();
+    assert!(first.starts_with("- "), "{text}");
+    assert!(child.starts_with("  - "), "{text}");
+    assert!(alone.starts_with("- "), "{text}");
+    assert_verifies(&plan);
+
+    copy_run(&repo, &base, "second", None);
+    let again = root.join("again.org");
+    let text = triage_main(&repo, &again);
+    let stacks = section_lines(&text, "STACKS");
+    let child = stacks.iter().find(|l| l.contains("refs/heads/child")).unwrap();
+    let second = stacks.iter().find(|l| l.contains("refs/heads/second")).unwrap();
+    assert!(child.starts_with("  - ") && !child.contains("shares"), "{text}");
+    assert!(second.starts_with("  - ") && second.contains("shares 3 with refs/heads/first"), "{text}");
+    let runs = section_lines(&text, "RUNS");
+    assert_eq!(runs.len(), 2, "{text}");
+    assert!(runs[0].starts_with("- run refs/heads/first "), "{text}");
+    assert!(runs[1].starts_with("  - copy refs/heads/second "), "{text}");
+    assert_verifies(&again);
+}
