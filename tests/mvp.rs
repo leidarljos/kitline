@@ -3765,3 +3765,74 @@ branch = "land"
     assert_eq!(git(&bare, &["rev-parse", "land"]), land);
     assert_ne!(git(&bare, &["rev-parse", "land"]), other);
 }
+
+#[test]
+fn workspace_push_uses_the_exact_local_branch() {
+    let root = tmp();
+    let repo = init(&root, "app");
+    let base = rev(&repo, "HEAD");
+    git(&repo, &["update-ref", "refs/remotes/origin/develop", &base]);
+    branch_new(&repo, "fix/replay");
+    ahead(&repo);
+    let tip = rev(&repo, "HEAD");
+    git(&repo, &["tag", "fix/replay", &base]);
+    git(
+        &repo,
+        &["update-ref", "refs/remotes/origin/fix/replay", &tip],
+    );
+    let plan_for = |branch: &str| {
+        plan(
+            &root,
+            &format!(
+                r#"
+[[node]]
+id = "app"
+path = "app"
+base = "refs/remotes/origin/develop"
+branch = "{branch}"
+lease = "{tip}"
+"#
+            ),
+            &[],
+        )
+    };
+    for branch in ["fix/replay", "refs/heads/fix/replay"] {
+        let out = plan_for(branch);
+        assert_eq!(out.code, 0, "{}", out.report);
+        has(
+            &out.script,
+            &format!("git push origin '{tip}:refs/heads/fix/replay'"),
+        );
+        has(
+            &out.script,
+            "git rev-parse --verify 'refs/heads/fix/replay'",
+        );
+    }
+    for branch in [
+        "refs/remotes/origin/fix/replay",
+        "origin/fix/replay",
+        "refs/tags/fix/replay",
+        "HEAD~0",
+    ] {
+        let out = plan_for(branch);
+        assert_eq!(out.code, 1, "{}", out.report);
+        has(&out.report, "local branch");
+        assert!(!out.script_path.exists());
+    }
+    let observe = plan(
+        &root,
+        r#"
+[[node]]
+id = "app"
+path = "app"
+base = "refs/remotes/origin/develop"
+branch = "refs/remotes/origin/fix/replay"
+land = false
+open_pr = false
+"#,
+        &[],
+    );
+    assert_eq!(observe.code, 0, "{}", observe.report);
+    has(&observe.report, &format!("head sha: {tip}"));
+    not_has(&observe.script, "git push");
+}
