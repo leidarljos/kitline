@@ -178,21 +178,43 @@ pub fn diff_names(dir: &Path, base: &str, head: &str) -> Vec<String> {
 }
 
 pub fn merge_tree(dir: &Path, left: &str, right: &str) -> (bool, String, Vec<String>) {
+    merge_tree_in(dir, None, left, right)
+}
+
+pub fn merge_tree_in(
+    dir: &Path,
+    scratch_objects: Option<&Path>,
+    left: &str,
+    right: &str,
+) -> (bool, String, Vec<String>) {
     if left.is_empty() || right.is_empty() {
         return (true, String::new(), Vec::new());
     }
-    let out = git(
-        dir,
-        &[
-            "merge-tree",
-            "--write-tree",
-            "--name-only",
-            "-z",
-            "--end-of-options",
-            left,
-            right,
-        ],
-    );
+    let mut cmd = git_cmd(dir);
+    if let Some(objects) = scratch_objects {
+        cmd.env("GIT_OBJECT_DIRECTORY", objects);
+    }
+    cmd.args([
+        "merge-tree",
+        "--write-tree",
+        "--name-only",
+        "-z",
+        "--end-of-options",
+        left,
+        right,
+    ]);
+    let out = match cmd.output() {
+        Ok(out) => GitOut {
+            status: out.status.code().unwrap_or(1),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        },
+        Err(err) => GitOut {
+            status: 1,
+            stdout: String::new(),
+            stderr: err.to_string(),
+        },
+    };
     let mut parts = out.stdout.split('\0');
     let tree = parts.next().unwrap_or("").trim().to_string();
     if out.status == 0 {

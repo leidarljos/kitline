@@ -10,13 +10,13 @@ mod triage;
 const HELP: &str = "\
 kitline grades a pile of branches, stamps a change, and packs or verifies a kit.
 
-  kitline triage <repo> [--trunk main] [--out plan.org] [--keep GLOB]
+  kitline triage <repo> [--trunk main] [--out plan.org] [--keep GLOB] [--capnp | --capnp-out FILE]
   kitline triage verify <plan.org>
-  kitline kit make <base..tip> --out <dir> [--repo PATH] [--store PATH | --no-deed]
-  kitline kit verify <kit-dir> [--repo PATH] [--store PATH | --no-deed] [--freeze]
-  kitline stamp [-m TEXT | -F FILE]
-  kitline track [REV] [--repo PATH]
-  kitline --workspace FILE --report FILE --script FILE
+  kitline kit make <base..tip> --out <dir> [--repo PATH] [--store PATH | --no-deed] [--capnp]
+  kitline kit verify <kit-dir> [--repo PATH] [--store PATH | --no-deed] [--freeze] [--capnp]
+  kitline stamp [-m TEXT | -F FILE] [--change-id ID | --from REV [--repo PATH]] [--capnp]
+  kitline track [REV] [--repo PATH] [--strict] [--capnp]
+  kitline --workspace FILE --report FILE --script FILE [--tickets] [--capnp-out FILE]
   kitline --version
 
 triage writes plan.org. DROP is already upstream. STACKS groups the
@@ -26,7 +26,7 @@ ahead and behind, and the snapshot. `#+include` and `#+exclude`
 select the heads in that snapshot.
 kit make writes kit.bundle, series.mbox, manifest.toml, MSG.txt, and SHA256SUMS.
 kit verify checks sums, bundle, mbox, git am, and revision (and freezes with --freeze).
-stamp prints a message carrying Kitline-Change. track prints that id.
+stamp prints a message carrying Kitline-Change. track prints that id (or patch-id fallback unless --strict).
 ";
 
 pub fn run() -> i32 {

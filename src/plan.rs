@@ -25,9 +25,12 @@ struct Cli {
     public: bool,
     #[arg(long)]
     strict: bool,
-    /// Hidden. The ticket scan adds an edge both ways and matches id text.
-    #[arg(long, hide = true)]
+    /// Read :DEPENDS:/:BLOCKS: edges from the workspace tickets file.
+    #[arg(long)]
     tickets: bool,
+    /// Write the plan report as a Cap'n Proto PlanReport message.
+    #[arg(long)]
+    capnp_out: Option<PathBuf>,
     /// Hidden. ls-remote matches ref names, so a sha is reported missing.
     #[arg(long, hide = true)]
     online: bool,
@@ -128,8 +131,103 @@ fn execute(cli: Cli) -> i32 {
             } else {
                 let _ = fs::remove_file(&cli.script);
             }
+            if let Some(capnp_path) = &cli.capnp_out {
+                let wire = wire_plan_report(&rep);
+                let bytes = kitline_core::wire::encode_plan_report(&wire);
+                if write_bytes_file(capnp_path, &bytes).is_err() {
+                    return 1;
+                }
+            }
             rep.exit
         }
+    }
+}
+
+fn write_bytes_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+    }
+    fs::write(path, bytes).map_err(|e| e.to_string())
+}
+
+fn wire_plan_report(rep: &Report) -> kitline_core::wire::WirePlanReport {
+    use kitline_core::wire::{
+        WirePlanBlock, WirePlanEdge, WirePlanNode, WirePlanPin, WirePlanReport,
+    };
+    WirePlanReport {
+        exit_code: rep.exit,
+        reasons: rep.reasons.clone(),
+        nodes: rep
+            .nodes
+            .iter()
+            .map(|n| WirePlanNode {
+                id: n.id.clone(),
+                kind: n.kind.clone(),
+                repo: n.repo.clone(),
+                branch: n.branch.clone(),
+                base_ref: n.base_ref.clone(),
+                base_sha: n.base_sha.clone(),
+                head_sha: n.head_sha.clone(),
+                lease: n.lease.clone(),
+                lease_match: n.lease_match.clone(),
+                tree: n.tree.clone(),
+                claimed_tree: n.claimed_tree.clone(),
+                ahead: n.ahead.clone(),
+                behind: n.behind.clone(),
+                merge_tree: n.merge_tree.clone(),
+                merge_files: n.merge_files.clone(),
+                pr: n.pr.clone(),
+                pr_state: n.pr_state.clone(),
+                base_pr: n.base_pr.clone(),
+                base_pr_state: n.base_pr_state.clone(),
+                superseded_by: n.superseded_by.clone(),
+                supersedes: n.supersedes.clone(),
+                landed: n.landed.clone(),
+                refused: n.refused.clone(),
+                notes: n.notes.clone(),
+                merge: n.merge.clone(),
+                private: n.private,
+                keep_head: n.keep_head.clone(),
+            })
+            .collect(),
+        edges: rep
+            .edges
+            .iter()
+            .map(|e| WirePlanEdge {
+                from: e.from.clone(),
+                to: e.to.clone(),
+                kind: e.kind.clone(),
+            })
+            .collect(),
+        pins: rep
+            .pins
+            .iter()
+            .map(|p| WirePlanPin {
+                consumer: p.consumer.clone(),
+                file: p.file.clone(),
+                line: p.line as u64,
+                spec: p.spec.clone(),
+                dep: p.dep.clone(),
+                note: p.note.clone(),
+                private: p.private,
+            })
+            .collect(),
+        notes: rep.notes.clone(),
+        batches: rep.batches.clone(),
+        blocks: rep
+            .blocks
+            .iter()
+            .map(|b| WirePlanBlock {
+                id: b.id.clone(),
+                lines: b.lines.clone(),
+            })
+            .collect(),
+        ci: rep.ci.clone(),
+        manuals: rep.manuals.clone(),
+        script: rep.script.clone(),
+        write_script: rep.write_script,
     }
 }
 
@@ -778,24 +876,102 @@ fn add_edge(edges: &mut Vec<(String, String, String)>, from: &str, to: &str, kin
     edges.push((from.to_string(), to.to_string(), kind.to_string()));
 }
 
+fn ticket_tokens(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| {
+        c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '[' | ']' | ':' | '|' | '"' | '\'')
+    })
+    .filter(|t| !t.is_empty())
+}
+
+fn match_ticket_ids<'a>(text: &'a str, ids: &BTreeSet<&str>) -> Vec<&'a str> {
+    ticket_tokens(text)
+        .filter(|tok| ids.contains(tok))
+        .collect()
+}
+
 fn scan_tickets(path: &Path, lives: &[Live], edges: &mut Vec<(String, String, String)>) {
     let Ok(text) = fs::read_to_string(path) else {
         return;
     };
+    scan_tickets_text(&text, lives, edges);
+}
+
+fn scan_tickets_text(text: &str, lives: &[Live], edges: &mut Vec<(String, String, String)>) {
+    let ids: BTreeSet<&str> = lives.iter().map(|n| n.id.as_str()).collect();
+    if ids.is_empty() {
+        return;
+    }
+
+    let mut current: Option<String> = None;
+    let mut pending_depends: Vec<String> = Vec::new();
+    let mut pending_blocks: Vec<String> = Vec::new();
+
+    let flush = |current: &mut Option<String>,
+                 pending_depends: &mut Vec<String>,
+                 pending_blocks: &mut Vec<String>,
+                 edges: &mut Vec<(String, String, String)>| {
+        if let Some(node) = current.as_deref() {
+            for dep in pending_depends.iter() {
+                add_edge(edges, dep, node, "needs");
+            }
+            for target in pending_blocks.iter() {
+                add_edge(edges, node, target, "needs");
+            }
+        }
+        *current = None;
+        pending_depends.clear();
+        pending_blocks.clear();
+    };
+
     for line in text.lines() {
-        let Some((_, rest)) = line.split_once(":DEPENDS:") else {
+        let trimmed = line.trim();
+        if trimmed.starts_with('*') && trimmed.trim_start_matches('*').starts_with(' ') {
+            flush(&mut current, &mut pending_depends, &mut pending_blocks, edges);
+            let heading = trimmed.trim_start_matches('*').trim();
+            if let Some(found) = match_ticket_ids(heading, &ids).into_iter().next() {
+                current = Some(found.to_string());
+            }
             continue;
-        };
-        for n in lives {
-            if rest.contains(&n.id) {
-                for m in lives {
-                    if m.id != n.id && rest.contains(&m.id) {
-                        add_edge(edges, &n.id, &m.id, "needs");
-                    }
+        }
+        for key in [":ID:", ":CUSTOM_ID:", ":KITLINE_ID:", ":NODE:"] {
+            if let Some((_, rest)) = trimmed.split_once(key) {
+                if let Some(found) = match_ticket_ids(rest, &ids).into_iter().next() {
+                    current = Some(found.to_string());
                 }
             }
         }
+        for key in [":DEPENDS:", ":BLOCKED_BY:"] {
+            if let Some((before, rest)) = trimmed.split_once(key) {
+                let deps = match_ticket_ids(rest, &ids);
+                if current.is_none() {
+                    if let Some(lhs) = match_ticket_ids(before, &ids).into_iter().next() {
+                        for dep in deps {
+                            add_edge(edges, dep, lhs, "needs");
+                        }
+                        continue;
+                    }
+                }
+                for dep in deps {
+                    pending_depends.push(dep.to_string());
+                }
+            }
+        }
+        if let Some((before, rest)) = trimmed.split_once(":BLOCKS:") {
+            let targets = match_ticket_ids(rest, &ids);
+            if current.is_none() {
+                if let Some(lhs) = match_ticket_ids(before, &ids).into_iter().next() {
+                    for target in targets {
+                        add_edge(edges, lhs, target, "needs");
+                    }
+                    continue;
+                }
+            }
+            for target in targets {
+                pending_blocks.push(target.to_string());
+            }
+        }
     }
+    flush(&mut current, &mut pending_depends, &mut pending_blocks, edges);
 }
 
 fn scan_depends(lives: &[Live], edges: &mut Vec<(String, String, String)>) {
@@ -2185,5 +2361,40 @@ mod tests {
         let got = fs::read_to_string(dir.join("Cargo.toml")).unwrap();
         assert_eq!(got, format!("rev = \"{new_sha}\"\n"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_tickets_adds_directed_exact_token_edges() {
+        let mut a = live_at(Path::new("."), "1");
+        a.id = "a".into();
+        let mut ab = live_at(Path::new("."), "2");
+        ab.id = "ab".into();
+        let mut b = live_at(Path::new("."), "3");
+        b.id = "b".into();
+        let mut c = live_at(Path::new("."), "4");
+        c.id = "c".into();
+        let lives = vec![a, ab, b, c];
+        let org = "\
+* TODO Land b after ab
+:PROPERTIES:
+:DEPENDS: ab
+:ID: b
+:END:
+
+* TODO a blocks c
+:PROPERTIES:
+:ID: a
+:BLOCKS: c
+:END:
+";
+        let mut edges = Vec::new();
+        scan_tickets_text(org, &lives, &mut edges);
+        assert_eq!(
+            edges,
+            vec![
+                ("ab".to_string(), "b".to_string(), "needs".to_string()),
+                ("a".to_string(), "c".to_string(), "needs".to_string()),
+            ]
+        );
     }
 }

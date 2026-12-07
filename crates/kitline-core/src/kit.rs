@@ -19,6 +19,13 @@ const FILES: [&str; 5] = [
     "series.mbox",
 ];
 
+/// Default deedar store directory (`$XDG_DATA_HOME/deedar/store` or
+/// `$HOME/.local/share/deedar/store`), matching `deedar::default_store()`.
+#[must_use]
+pub fn default_deedar_store() -> Option<PathBuf> {
+    deedar::default_store()
+}
+
 /// A kit directory and the set deed that records its members.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Made {

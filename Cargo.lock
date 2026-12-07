@@ -542,6 +542,7 @@ checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
 name = "kitline"
 version = "0.1.3"
 dependencies = [
+ "capnp",
  "clap",
  "kitline-core",
  "serde",
@@ -553,6 +554,7 @@ dependencies = [
 name = "kitline-core"
 version = "0.1.3"
 dependencies = [
+ "capnp",
  "claimdag",
  "deedar",
  "serde",

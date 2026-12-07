@@ -84,7 +84,13 @@ struct TriageCli {
     /// copies. Two heads at one tip always lose the later name.
     #[arg(long = "drop-held")]
     drop_held: bool,
-    /// Local path or URL. A local repo is cloned into a private bare store.
+    /// Emit the TriagePlan as a Cap'n Proto message on stdout (still writes --out).
+    #[arg(long)]
+    capnp: bool,
+    /// Write the TriagePlan as a Cap'n Proto message to this path.
+    #[arg(long)]
+    capnp_out: Option<PathBuf>,
+    /// Local path or URL. Local repos are read in place without mutating objects or refs; remote URLs are cloned bare.
     repo: PathBuf,
 }
 
@@ -111,6 +117,7 @@ struct Head {
 
 struct Ctx<'a> {
     repo: &'a Path,
+    scratch_objects: Option<&'a Path>,
     trunk_ref: &'a [u8],
     trunk_sha: &'a str,
     trunk_tree: &'a str,
@@ -239,14 +246,21 @@ fn finish(result: Result<(), String>) -> i32 {
 
 fn plan(cli: &TriageCli) -> Result<(), String> {
     let repo = locate(&cli.repo)?;
-    require_full_history(&repo)?;
     let scratch = scratch_dir()?;
-    let bare = scratch.path.join("bare.git");
-    clone_bare(&repo, &bare)?;
-    let trunk_ref = trunk_ref(&bare, &cli.trunk, &cli.remote)?;
-    let trunk_sha = trunk_tip(&bare, &cli.trunk, &cli.remote)?;
+    let (work_repo, scratch_objects) = if repo.exists() {
+        require_full_history(&repo)?;
+        let objs = prepare_scratch_objects(&repo, &scratch.path)?;
+        (repo.clone(), Some(objs))
+    } else {
+        let bare = scratch.path.join("bare.git");
+        clone_bare(&repo, &bare)?;
+        require_full_history(&bare)?;
+        (bare, None)
+    };
+    let trunk_ref = trunk_ref(&work_repo, &cli.trunk, &cli.remote)?;
+    let trunk_sha = trunk_tip(&work_repo, &cli.trunk, &cli.remote)?;
     let trunk_tree = git_ok(
-        &bare,
+        &work_repo,
         &[
             "rev-parse",
             "--verify",
@@ -254,14 +268,15 @@ fn plan(cli: &TriageCli) -> Result<(), String> {
             &format!("{trunk_sha}^{{tree}}"),
         ],
     )?;
-    let heads = selected_heads(&bare, &trunk_ref, &cli.include, &cli.exclude)?;
+    let heads = selected_heads(&work_repo, &trunk_ref, &cli.include, &cli.exclude)?;
     if !heads.iter().any(|h| h.name == trunk_ref) {
         return Err(format!("trunk {} is not a head", cli.trunk));
     }
     let snap = snapshot(&heads);
-    let marks = trunk_marks(&bare, &trunk_sha)?;
+    let marks = trunk_marks(&work_repo, &trunk_sha)?;
     let ctx = Ctx {
-        repo: &bare,
+        repo: &work_repo,
+        scratch_objects: scratch_objects.as_deref(),
         trunk_ref: &trunk_ref,
         trunk_sha: &trunk_sha,
         trunk_tree: &trunk_tree,
@@ -277,8 +292,8 @@ fn plan(cli: &TriageCli) -> Result<(), String> {
         partial.push(&row)?;
         rows.push(row);
     }
-    drop_contained(&bare, &heads, &trunk_ref, cli.drop_held, &mut rows)?;
-    let land = land_plan(&bare, &rows, &mut patches)?;
+    drop_contained(&work_repo, &heads, &trunk_ref, cli.drop_held, &mut rows)?;
+    let land = land_plan(&work_repo, &rows, &mut patches)?;
     let mut text = render(
         &repo,
         &cli.trunk,
@@ -292,6 +307,35 @@ fn plan(cli: &TriageCli) -> Result<(), String> {
     text.push_str(&land.text);
     write_text(&cli.out, &text)?;
     partial.finish()?;
+    if cli.capnp || cli.capnp_out.is_some() {
+        let wire = wire_triage_plan(
+            &repo,
+            &cli.trunk,
+            &cli.remote,
+            &trunk_sha,
+            &cli.include,
+            &cli.exclude,
+            &snap,
+            &rows,
+            &land,
+        )?;
+        let bytes = kitline_core::wire::encode_triage_plan(&wire);
+        if let Some(out_path) = &cli.capnp_out {
+            if let Some(parent) = out_path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+            }
+            fs::write(out_path, &bytes).map_err(|e| e.to_string())?;
+        }
+        if cli.capnp {
+            std::io::stdout()
+                .lock()
+                .write_all(&bytes)
+                .map_err(|e| format!("stdout: {e}"))?;
+            return Ok(());
+        }
+    }
     for bucket in [
         Bucket::Keep,
         Bucket::Drop,
@@ -314,17 +358,83 @@ fn plan(cli: &TriageCli) -> Result<(), String> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn wire_triage_plan(
+    repo: &Path,
+    trunk: &str,
+    remote: &str,
+    trunk_sha: &str,
+    include: &[String],
+    exclude: &[String],
+    snap: &str,
+    rows: &[Row],
+    land: &Land,
+) -> Result<kitline_core::wire::WireTriagePlan, String> {
+    use kitline_core::wire::{WireTriageBucket, WireTriagePlan, WireTriageRow};
+    let repo_str = repo
+        .to_str()
+        .ok_or_else(|| "repo path is not utf-8".to_string())?;
+    Ok(WireTriagePlan {
+        repo: repo_str.to_string(),
+        trunk: trunk.to_string(),
+        remote: remote.to_string(),
+        trunk_sha: trunk_sha.to_string(),
+        include: include.to_vec(),
+        exclude: exclude.to_vec(),
+        snapshot: snap.to_string(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        rows: rows
+            .iter()
+            .map(|r| WireTriageRow {
+                branch: r.branch.clone(),
+                sha: r.sha.clone(),
+                base: r.base.clone(),
+                ahead: r.ahead,
+                behind: r.behind,
+                author_old: r.author_old.clone(),
+                author_new: r.author_new.clone(),
+                author_new_epoch: r.author_new_epoch,
+                grade: r.grade.clone(),
+                bucket: match r.bucket {
+                    Bucket::Keep => WireTriageBucket::Keep,
+                    Bucket::Drop => WireTriageBucket::Drop,
+                    Bucket::Rebase => WireTriageBucket::Rebase,
+                    Bucket::Rest => WireTriageBucket::Rest,
+                    Bucket::Unsorted => WireTriageBucket::Unsorted,
+                },
+                check: r.check.clone(),
+                evidence: r.evidence.clone(),
+                applies: r.applies.clone(),
+                conflicts: r.conflicts.clone(),
+                dropped: r.dropped.clone(),
+                reason: r.reason.clone(),
+            })
+            .collect(),
+        stacks: land.stacks as u64,
+        order_count: land.order as u64,
+        runs_count: land.runs as u64,
+        order_lines: land.lines.clone(),
+    })
+}
+
 fn verify(path: &Path) -> Result<(), String> {
     let text = fs::read_to_string(path).map_err(|e| format!("bad plan: {e}"))?;
     let plan = parse_plan(&text)?;
-    require_full_history(&plan.repo)?;
     let scratch = scratch_dir()?;
-    let bare = scratch.path.join("bare.git");
-    clone_bare(&plan.repo, &bare)?;
-    let trunk_ref = trunk_ref(&bare, &plan.trunk, &plan.remote)?;
-    let trunk_sha = trunk_tip(&bare, &plan.trunk, &plan.remote)?;
+    let (work_repo, scratch_objects) = if plan.repo.exists() {
+        require_full_history(&plan.repo)?;
+        let objs = prepare_scratch_objects(&plan.repo, &scratch.path)?;
+        (plan.repo.clone(), Some(objs))
+    } else {
+        let bare = scratch.path.join("bare.git");
+        clone_bare(&plan.repo, &bare)?;
+        require_full_history(&bare)?;
+        (bare, None)
+    };
+    let trunk_ref = trunk_ref(&work_repo, &plan.trunk, &plan.remote)?;
+    let trunk_sha = trunk_tip(&work_repo, &plan.trunk, &plan.remote)?;
     let trunk_tree = git_ok(
-        &bare,
+        &work_repo,
         &[
             "rev-parse",
             "--verify",
@@ -332,9 +442,10 @@ fn verify(path: &Path) -> Result<(), String> {
             &format!("{trunk_sha}^{{tree}}"),
         ],
     )?;
-    let marks = trunk_marks(&bare, &trunk_sha)?;
+    let marks = trunk_marks(&work_repo, &trunk_sha)?;
     let ctx = Ctx {
-        repo: &bare,
+        repo: &work_repo,
+        scratch_objects: scratch_objects.as_deref(),
         trunk_ref: &trunk_ref,
         trunk_sha: &trunk_sha,
         trunk_tree: &trunk_tree,
@@ -342,21 +453,21 @@ fn verify(path: &Path) -> Result<(), String> {
     };
     let mut failed = Vec::new();
     let mut patches = PatchCache::new();
-    let heads = selected_heads(&bare, &trunk_ref, &plan.include, &plan.exclude)?;
+    let heads = selected_heads(&work_repo, &trunk_ref, &plan.include, &plan.exclude)?;
     for row in &plan.drops {
         if row.grade != row.check || row.check.is_empty() {
             failed.push(format!("drop does not hold: {}", escape_cell(&row.branch)));
             continue;
         }
         let full = head_ref(&row.branch);
-        if !branch_exists(&bare, &full)? {
+        if !branch_exists(&work_repo, &full)? {
             failed.push(format!("drop does not hold: {}", escape_cell(&row.branch)));
             continue;
         }
         // Grade uses the live tip. The sha cell has to name that tip too.
-        let live = live_sha(&bare, &full)?;
+        let live = live_sha(&work_repo, &full)?;
         let holds = if row.check == "contained" {
-            contained_by(&bare, &heads, &trunk_ref, &full, &live)?.is_some()
+            contained_by(&work_repo, &heads, &trunk_ref, &full, &live)?.is_some()
         } else {
             check_holds(&ctx, &live, &row.check, &mut patches)?
         };
@@ -364,9 +475,9 @@ fn verify(path: &Path) -> Result<(), String> {
             failed.push(format!("drop does not hold: {}", escape_cell(&row.branch)));
         }
     }
-    order_holds(&bare, &text, &mut failed)?;
-    runs_hold(&bare, &trunk_sha, &text, &mut patches, &mut failed)?;
-    repo_holds(&bare, &trunk_ref, &trunk_sha, &plan, &mut failed)?;
+    order_holds(&work_repo, &text, &mut failed)?;
+    runs_hold(&work_repo, &trunk_sha, &text, &mut patches, &mut failed)?;
+    repo_holds(&work_repo, &trunk_ref, &trunk_sha, &plan, &mut failed)?;
     if failed.is_empty() {
         Ok(())
     } else {
@@ -459,7 +570,7 @@ fn check_holds(
     check: &str,
     patches: &mut PatchCache,
 ) -> Result<bool, String> {
-    let merge = merge_outcome(ctx.repo, ctx.trunk_sha, sha)?;
+    let merge = merge_outcome(ctx.repo, ctx.scratch_objects, ctx.trunk_sha, sha)?;
     let noop = merge.clean && merge.tree == ctx.trunk_tree;
     match check {
         "ancestor" => Ok(gitutil::is_ancestor(ctx.repo, sha, ctx.trunk_sha)),
@@ -518,7 +629,7 @@ fn classify(
             reason: "unrelated".to_string(),
         });
     };
-    let merge = merge_outcome(ctx.repo, ctx.trunk_sha, &head.sha)?;
+    let merge = merge_outcome(ctx.repo, ctx.scratch_objects, ctx.trunk_sha, &head.sha)?;
     let applies = if merge.clean { "yes" } else { "no" };
     let conflicts = join_list(&merge.conflicts);
     let noop = merge.clean && merge.tree == ctx.trunk_tree;
@@ -1638,8 +1749,13 @@ fn patch_id(repo: &Path, from: &str, to: &str) -> Result<Option<String>, String>
     Ok(Some(hex.to_string()))
 }
 
-fn merge_outcome(repo: &Path, trunk: &str, branch: &str) -> Result<Merge, String> {
-    let (clean, tree, conflicts) = gitutil::merge_tree(repo, trunk, branch);
+fn merge_outcome(
+    repo: &Path,
+    scratch_objects: Option<&Path>,
+    trunk: &str,
+    branch: &str,
+) -> Result<Merge, String> {
+    let (clean, tree, conflicts) = gitutil::merge_tree_in(repo, scratch_objects, trunk, branch);
     if clean && tree.len() != 40 {
         return Err(format!("merge-tree {branch}"));
     }
@@ -1648,6 +1764,23 @@ fn merge_outcome(repo: &Path, trunk: &str, branch: &str) -> Result<Merge, String
         tree,
         conflicts,
     })
+}
+
+/// Create a private scratch object directory backed by `repo`'s objects via
+/// `info/alternates` so `git merge-tree --write-tree` never mutates `repo`.
+fn prepare_scratch_objects(repo: &Path, scratch_root: &Path) -> Result<PathBuf, String> {
+    let src_objects = objects_path(repo)?;
+    let bytes = src_objects.as_os_str().as_bytes();
+    if bytes.contains(&b'\n') || bytes.contains(&b'\r') {
+        return Err("objects path contains a newline".into());
+    }
+    let dir = scratch_root.join("objects");
+    let info = dir.join("info");
+    fs::create_dir_all(&info).map_err(|e| format!("scratch objects: {e}"))?;
+    let mut alt = bytes.to_vec();
+    alt.push(b'\n');
+    fs::write(info.join("alternates"), alt).map_err(|e| format!("scratch alternates: {e}"))?;
+    Ok(dir)
 }
 
 fn branch_exists(repo: &Path, branch: &[u8]) -> Result<bool, String> {
