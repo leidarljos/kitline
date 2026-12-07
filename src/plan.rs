@@ -878,7 +878,11 @@ fn add_edge(edges: &mut Vec<(String, String, String)>, from: &str, to: &str, kin
 
 fn ticket_tokens(text: &str) -> impl Iterator<Item = &str> {
     text.split(|c: char| {
-        c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '[' | ']' | ':' | '|' | '"' | '\'')
+        c.is_whitespace()
+            || matches!(
+                c,
+                ',' | ';' | '(' | ')' | '[' | ']' | ':' | '|' | '"' | '\''
+            )
     })
     .filter(|t| !t.is_empty())
 }
@@ -926,7 +930,12 @@ fn scan_tickets_text(text: &str, lives: &[Live], edges: &mut Vec<(String, String
     for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with('*') && trimmed.trim_start_matches('*').starts_with(' ') {
-            flush(&mut current, &mut pending_depends, &mut pending_blocks, edges);
+            flush(
+                &mut current,
+                &mut pending_depends,
+                &mut pending_blocks,
+                edges,
+            );
             let heading = trimmed.trim_start_matches('*').trim();
             if let Some(found) = match_ticket_ids(heading, &ids).into_iter().next() {
                 current = Some(found.to_string());
@@ -971,7 +980,12 @@ fn scan_tickets_text(text: &str, lives: &[Live], edges: &mut Vec<(String, String
             }
         }
     }
-    flush(&mut current, &mut pending_depends, &mut pending_blocks, edges);
+    flush(
+        &mut current,
+        &mut pending_depends,
+        &mut pending_blocks,
+        edges,
+    );
 }
 
 fn scan_depends(lives: &[Live], edges: &mut Vec<(String, String, String)>) {

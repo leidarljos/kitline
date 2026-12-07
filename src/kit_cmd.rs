@@ -90,9 +90,7 @@ fn env_store_path(var: &str) -> Result<Option<PathBuf>, String> {
     let Some(raw) = std::env::var_os(var).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
-    let s = raw
-        .to_str()
-        .ok_or_else(|| format!("{var} is not utf-8"))?;
+    let s = raw.to_str().ok_or_else(|| format!("{var} is not utf-8"))?;
     let trimmed = s.trim();
     if trimmed.is_empty() {
         return Ok(None);

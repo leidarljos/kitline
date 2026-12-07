@@ -309,11 +309,21 @@ fn stamp_then_track_round_trips_the_change_id() {
         String::from_utf8_lossy(&carried.stderr)
     );
     let carried_text = String::from_utf8(carried.stdout).unwrap();
-    assert!(carried_text.contains(&format!("Kitline-Change: {id}")), "{carried_text}");
+    assert!(
+        carried_text.contains(&format!("Kitline-Change: {id}")),
+        "{carried_text}"
+    );
 
     // Stamp with explicit --change-id reuses it and refuses disagreement.
     let explicit = Command::new(bin)
-        .args(["stamp", "--change-id", &id, "-m", "explicit subject", "--capnp"])
+        .args([
+            "stamp",
+            "--change-id",
+            &id,
+            "-m",
+            "explicit subject",
+            "--capnp",
+        ])
         .output()
         .unwrap();
     assert_eq!(
@@ -328,13 +338,25 @@ fn stamp_then_track_round_trips_the_change_id() {
 
     let other_id = "k".repeat(32);
     let disagree = Command::new(bin)
-        .args(["stamp", "--change-id", &other_id, "-F", msg_path.to_str().unwrap()])
+        .args([
+            "stamp",
+            "--change-id",
+            &other_id,
+            "-F",
+            msg_path.to_str().unwrap(),
+        ])
         .output()
         .unwrap();
     assert_ne!(disagree.status.code(), Some(0));
 
     // Plain non-empty commit falls back to patch-id:<hex> with exit 0; --strict exits 1.
-    commit_file(&repo, "plain.txt", "hello\n", "plain change", "2020-01-02T00:00:00Z");
+    commit_file(
+        &repo,
+        "plain.txt",
+        "hello\n",
+        "plain change",
+        "2020-01-02T00:00:00Z",
+    );
     let fallback = Command::new(bin)
         .args(["track", "HEAD", "--repo", repo.to_str().unwrap()])
         .output()
@@ -356,12 +378,21 @@ fn stamp_then_track_round_trips_the_change_id() {
         .unwrap();
     assert_eq!(fallback_capnp.status.code(), Some(0));
     let decoded_track = kitline_core::wire::decode_track_result(&fallback_capnp.stdout).unwrap();
-    assert_eq!(decoded_track.source, kitline_core::wire::WireTrackSource::PatchId);
+    assert_eq!(
+        decoded_track.source,
+        kitline_core::wire::WireTrackSource::PatchId
+    );
     assert_eq!(decoded_track.id, fb_id);
     assert!(decoded_track.found);
 
     let strict_plain = Command::new(bin)
-        .args(["track", "HEAD", "--repo", repo.to_str().unwrap(), "--strict"])
+        .args([
+            "track",
+            "HEAD",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--strict",
+        ])
         .output()
         .unwrap();
     assert_ne!(strict_plain.status.code(), Some(0));
@@ -376,7 +407,13 @@ fn stamp_then_track_round_trips_the_change_id() {
     assert_eq!(empty_warn.status.code(), Some(0));
     assert!(String::from_utf8_lossy(&empty_warn.stderr).contains("warning:"));
     let strict_empty = Command::new(bin)
-        .args(["track", "HEAD", "--repo", repo.to_str().unwrap(), "--strict"])
+        .args([
+            "track",
+            "HEAD",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--strict",
+        ])
         .output()
         .unwrap();
     assert_ne!(strict_empty.status.code(), Some(0));

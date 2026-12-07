@@ -10,6 +10,7 @@ mod forge;
 mod gitcmd;
 pub mod gitenv;
 mod kit;
+#[rustfmt::skip]
 #[allow(dead_code, unused_imports, clippy::all)]
 pub mod kitline_capnp;
 mod rev;

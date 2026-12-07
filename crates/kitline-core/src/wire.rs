@@ -257,8 +257,8 @@ pub fn encode_stamp_result(value: &WireStampResult) -> Vec<u8> {
 
 pub fn decode_stamp_result(bytes: &[u8]) -> Result<WireStampResult> {
     let mut slice = bytes;
-    let reader =
-        serialize::read_message_from_flat_slice(&mut slice, ReaderOptions::new()).map_err(capnp_err)?;
+    let reader = serialize::read_message_from_flat_slice(&mut slice, ReaderOptions::new())
+        .map_err(capnp_err)?;
     let root = reader
         .get_root::<kitline_capnp::stamp_result::Reader<'_>>()
         .map_err(capnp_err)?;
@@ -284,8 +284,8 @@ pub fn encode_track_result(value: &WireTrackResult) -> Vec<u8> {
 
 pub fn decode_track_result(bytes: &[u8]) -> Result<WireTrackResult> {
     let mut slice = bytes;
-    let reader =
-        serialize::read_message_from_flat_slice(&mut slice, ReaderOptions::new()).map_err(capnp_err)?;
+    let reader = serialize::read_message_from_flat_slice(&mut slice, ReaderOptions::new())
+        .map_err(capnp_err)?;
     let root = reader
         .get_root::<kitline_capnp::track_result::Reader<'_>>()
         .map_err(capnp_err)?;
@@ -314,8 +314,8 @@ pub fn encode_kit_summary(value: &WireKitSummary) -> Vec<u8> {
 
 pub fn decode_kit_summary(bytes: &[u8]) -> Result<WireKitSummary> {
     let mut slice = bytes;
-    let reader =
-        serialize::read_message_from_flat_slice(&mut slice, ReaderOptions::new()).map_err(capnp_err)?;
+    let reader = serialize::read_message_from_flat_slice(&mut slice, ReaderOptions::new())
+        .map_err(capnp_err)?;
     let root = reader
         .get_root::<kitline_capnp::kit_summary::Reader<'_>>()
         .map_err(capnp_err)?;
@@ -337,8 +337,14 @@ pub fn encode_triage_plan(value: &WireTriagePlan) -> Vec<u8> {
         root.set_trunk(&value.trunk);
         root.set_remote(&value.remote);
         root.set_trunk_sha(&value.trunk_sha);
-        write_text_list(root.reborrow().init_include(value.include.len() as u32), &value.include);
-        write_text_list(root.reborrow().init_exclude(value.exclude.len() as u32), &value.exclude);
+        write_text_list(
+            root.reborrow().init_include(value.include.len() as u32),
+            &value.include,
+        );
+        write_text_list(
+            root.reborrow().init_exclude(value.exclude.len() as u32),
+            &value.exclude,
+        );
         root.set_snapshot(&value.snapshot);
         root.set_version(&value.version);
         {
@@ -367,7 +373,8 @@ pub fn encode_triage_plan(value: &WireTriagePlan) -> Vec<u8> {
         root.set_order_count(value.order_count);
         root.set_runs_count(value.runs_count);
         write_text_list(
-            root.reborrow().init_order_lines(value.order_lines.len() as u32),
+            root.reborrow()
+                .init_order_lines(value.order_lines.len() as u32),
             &value.order_lines,
         );
     }
@@ -376,8 +383,8 @@ pub fn encode_triage_plan(value: &WireTriagePlan) -> Vec<u8> {
 
 pub fn decode_triage_plan(bytes: &[u8]) -> Result<WireTriagePlan> {
     let mut slice = bytes;
-    let reader =
-        serialize::read_message_from_flat_slice(&mut slice, ReaderOptions::new()).map_err(capnp_err)?;
+    let reader = serialize::read_message_from_flat_slice(&mut slice, ReaderOptions::new())
+        .map_err(capnp_err)?;
     let root = reader
         .get_root::<kitline_capnp::triage_plan::Reader<'_>>()
         .map_err(capnp_err)?;
@@ -426,7 +433,10 @@ pub fn encode_plan_report(value: &WirePlanReport) -> Vec<u8> {
     {
         let mut root = msg.init_root::<kitline_capnp::plan_report::Builder<'_>>();
         root.set_exit_code(value.exit_code);
-        write_text_list(root.reborrow().init_reasons(value.reasons.len() as u32), &value.reasons);
+        write_text_list(
+            root.reborrow().init_reasons(value.reasons.len() as u32),
+            &value.reasons,
+        );
         {
             let mut nodes = root.reborrow().init_nodes(value.nodes.len() as u32);
             for (idx, n) in value.nodes.iter().enumerate() {
@@ -453,7 +463,10 @@ pub fn encode_plan_report(value: &WirePlanReport) -> Vec<u8> {
                 dst.set_superseded_by(&n.superseded_by);
                 dst.set_supersedes(&n.supersedes);
                 dst.set_landed(&n.landed);
-                write_text_list(dst.reborrow().init_refused(n.refused.len() as u32), &n.refused);
+                write_text_list(
+                    dst.reborrow().init_refused(n.refused.len() as u32),
+                    &n.refused,
+                );
                 write_text_list(dst.reborrow().init_notes(n.notes.len() as u32), &n.notes);
                 dst.set_merge(&n.merge);
                 dst.set_private(n.private);
@@ -485,8 +498,14 @@ pub fn encode_plan_report(value: &WirePlanReport) -> Vec<u8> {
                 dst.set_private(p.private);
             }
         }
-        write_text_list(root.reborrow().init_notes(value.notes.len() as u32), &value.notes);
-        write_text_list(root.reborrow().init_batches(value.batches.len() as u32), &value.batches);
+        write_text_list(
+            root.reborrow().init_notes(value.notes.len() as u32),
+            &value.notes,
+        );
+        write_text_list(
+            root.reborrow().init_batches(value.batches.len() as u32),
+            &value.batches,
+        );
         {
             let mut blocks = root.reborrow().init_blocks(value.blocks.len() as u32);
             for (idx, b) in value.blocks.iter().enumerate() {
@@ -496,7 +515,10 @@ pub fn encode_plan_report(value: &WirePlanReport) -> Vec<u8> {
             }
         }
         root.set_ci(&value.ci);
-        write_text_list(root.reborrow().init_manuals(value.manuals.len() as u32), &value.manuals);
+        write_text_list(
+            root.reborrow().init_manuals(value.manuals.len() as u32),
+            &value.manuals,
+        );
         root.set_script(&value.script);
         root.set_write_script(value.write_script);
     }
@@ -505,8 +527,8 @@ pub fn encode_plan_report(value: &WirePlanReport) -> Vec<u8> {
 
 pub fn decode_plan_report(bytes: &[u8]) -> Result<WirePlanReport> {
     let mut slice = bytes;
-    let reader =
-        serialize::read_message_from_flat_slice(&mut slice, ReaderOptions::new()).map_err(capnp_err)?;
+    let reader = serialize::read_message_from_flat_slice(&mut slice, ReaderOptions::new())
+        .map_err(capnp_err)?;
     let root = reader
         .get_root::<kitline_capnp::plan_report::Reader<'_>>()
         .map_err(capnp_err)?;
@@ -609,7 +631,10 @@ mod tests {
             message: "feat: hi\n\nKitline-Change: zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\n".into(),
             added: true,
         };
-        assert_eq!(decode_stamp_result(&encode_stamp_result(&stamp)).unwrap(), stamp);
+        assert_eq!(
+            decode_stamp_result(&encode_stamp_result(&stamp)).unwrap(),
+            stamp
+        );
 
         let track = WireTrackResult {
             rev: "HEAD".into(),
@@ -618,7 +643,10 @@ mod tests {
             source: WireTrackSource::PatchId,
             found: true,
         };
-        assert_eq!(decode_track_result(&encode_track_result(&track)).unwrap(), track);
+        assert_eq!(
+            decode_track_result(&encode_track_result(&track)).unwrap(),
+            track
+        );
 
         let summary = WireKitSummary {
             deed: "deed-set-kit-abc".into(),
@@ -628,7 +656,10 @@ mod tests {
             stored: true,
             dir: "/tmp/kit".into(),
         };
-        assert_eq!(decode_kit_summary(&encode_kit_summary(&summary)).unwrap(), summary);
+        assert_eq!(
+            decode_kit_summary(&encode_kit_summary(&summary)).unwrap(),
+            summary
+        );
     }
 
     #[test]
@@ -665,7 +696,10 @@ mod tests {
             runs_count: 0,
             order_lines: vec!["1. land refs/heads/feat/one".into()],
         };
-        assert_eq!(decode_triage_plan(&encode_triage_plan(&triage)).unwrap(), triage);
+        assert_eq!(
+            decode_triage_plan(&encode_triage_plan(&triage)).unwrap(),
+            triage
+        );
 
         let report = WirePlanReport {
             exit_code: 0,
@@ -724,6 +758,9 @@ mod tests {
             script: "#!/bin/sh\n".into(),
             write_script: true,
         };
-        assert_eq!(decode_plan_report(&encode_plan_report(&report)).unwrap(), report);
+        assert_eq!(
+            decode_plan_report(&encode_plan_report(&report)).unwrap(),
+            report
+        );
     }
 }

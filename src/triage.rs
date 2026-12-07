@@ -521,7 +521,11 @@ fn drop_contained(
         row.grade = "contained".to_string();
         row.bucket = Bucket::Drop;
         row.check = "contained".to_string();
-        row.evidence = format!("{kind} {} {}", escape_cell(short_of(&other.name)), other.sha);
+        row.evidence = format!(
+            "{kind} {} {}",
+            escape_cell(short_of(&other.name)),
+            other.sha
+        );
         row.reason = "held by another head".to_string();
     }
     Ok(())
@@ -551,7 +555,8 @@ fn contained_by<'h>(
     let holders: HashSet<&[u8]> = listed.lines().map(str::as_bytes).collect();
     let mut same: Option<&Head> = None;
     for other in heads {
-        if other.name == name || other.name == trunk_ref || !holders.contains(other.name.as_slice()) {
+        if other.name == name || other.name == trunk_ref || !holders.contains(other.name.as_slice())
+        {
             continue;
         }
         if other.sha != sha {
@@ -2721,9 +2726,8 @@ fn parse_runs(text: &str) -> Result<Vec<RunClaim>, String> {
         if section != "RUNS" || line.is_empty() {
             continue;
         }
-        let field = |map: &HashMap<String, String>, key: &str| {
-            map.get(key).cloned().unwrap_or_default()
-        };
+        let field =
+            |map: &HashMap<String, String>, key: &str| map.get(key).cloned().unwrap_or_default();
         if let Some(rest) = line.strip_prefix("- run ") {
             let branch = rest.split(' ').next().unwrap_or("");
             let map = run_fields(rest, 1);
@@ -3622,4 +3626,3 @@ mod trunk_tests {
 #[cfg(test)]
 #[path = "triage_hash_tests.rs"]
 mod hash_mode_tests;
-

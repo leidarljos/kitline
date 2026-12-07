@@ -101,8 +101,7 @@ pub fn run_track() -> i32 {
     let commit_sha = match crate::gitutil::rev(&repo, &format!("{rev}^{{commit}}")) {
         Some(sha) => sha,
         None => {
-            let out =
-                crate::gitutil::git(&repo, &["cat-file", "commit", "--end-of-options", &rev]);
+            let out = crate::gitutil::git(&repo, &["cat-file", "commit", "--end-of-options", &rev]);
             eprintln!("track: {}", out.stderr.trim());
             return 1;
         }
@@ -267,10 +266,7 @@ fn stamped(cli: &StampCli) -> Result<WireStampResult, String> {
 
     if let Some(from_rev) = &cli.from {
         let repo = cli.repo.clone().unwrap_or_else(|| PathBuf::from("."));
-        let out = crate::gitutil::git(
-            &repo,
-            &["cat-file", "commit", "--end-of-options", from_rev],
-        );
+        let out = crate::gitutil::git(&repo, &["cat-file", "commit", "--end-of-options", from_rev]);
         if out.status != 0 {
             return Err(out.stderr.trim().to_string());
         }

@@ -74,10 +74,7 @@ fn cli_make_no_deed_then_verify_and_freeze_round_trip() {
 
     fs::write(repo.join("lib.txt"), "one\ntwo\n").unwrap();
     git(&repo, &["add", "lib.txt"]);
-    git(
-        &repo,
-        &["commit", "-q", "-F", msg_file.to_str().unwrap()],
-    );
+    git(&repo, &["commit", "-q", "-F", msg_file.to_str().unwrap()]);
     let tip = git(&repo, &["rev-parse", "HEAD"]);
 
     // Base-only recipient clone (simulates coordinator verifying a returned cloud kit).
@@ -207,10 +204,7 @@ fn cli_default_store_uses_xdg_deedar_store_and_emits_capnp() {
 
     fs::write(repo.join("lib.txt"), "one\ntwo\n").unwrap();
     git(&repo, &["add", "lib.txt"]);
-    git(
-        &repo,
-        &["commit", "-q", "-F", msg_file.to_str().unwrap()],
-    );
+    git(&repo, &["commit", "-q", "-F", msg_file.to_str().unwrap()]);
     let tip = git(&repo, &["rev-parse", "HEAD"]);
 
     let xdg = scratch.path().join("xdg");
