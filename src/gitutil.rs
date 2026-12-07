@@ -114,6 +114,84 @@ pub fn show_text(dir: &Path, rev: &str, path: &str) -> Option<String> {
     ok(dir, &["show", &spec])
 }
 
+/// Fetch multiple blob texts from `rev` in one `git cat-file --batch` call.
+pub fn show_texts(dir: &Path, rev: &str, paths: &[String]) -> Vec<Option<String>> {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    if rev.is_empty() || paths.is_empty() {
+        return vec![None; paths.len()];
+    }
+    if paths.len() == 1 || paths.iter().any(|p| p.contains('\n') || p.contains('\r')) {
+        return paths.iter().map(|p| show_text(dir, rev, p)).collect();
+    }
+    let mut input = Vec::with_capacity(paths.iter().map(|p| rev.len() + p.len() + 2).sum());
+    for p in paths {
+        input.extend_from_slice(rev.as_bytes());
+        input.push(b':');
+        input.extend_from_slice(p.as_bytes());
+        input.push(b'\n');
+    }
+    let mut child = match git_cmd(dir)
+        .args(["cat-file", "--batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(_) => return paths.iter().map(|p| show_text(dir, rev, p)).collect(),
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        if stdin.write_all(&input).is_err() {
+            let _ = child.wait();
+            return paths.iter().map(|p| show_text(dir, rev, p)).collect();
+        }
+    }
+    let Ok(out) = child.wait_with_output() else {
+        return paths.iter().map(|p| show_text(dir, rev, p)).collect();
+    };
+    if !out.status.success() {
+        return paths.iter().map(|p| show_text(dir, rev, p)).collect();
+    }
+    let raw = &out.stdout;
+    let mut results = Vec::with_capacity(paths.len());
+    let mut pos = 0usize;
+    for _ in paths {
+        let Some(rel_nl) = raw[pos..].iter().position(|&b| b == b'\n') else {
+            return paths.iter().map(|p| show_text(dir, rev, p)).collect();
+        };
+        let Ok(header) = std::str::from_utf8(&raw[pos..pos + rel_nl]) else {
+            return paths.iter().map(|p| show_text(dir, rev, p)).collect();
+        };
+        pos += rel_nl + 1;
+        let parts: Vec<&str> = header.split(' ').collect();
+        if parts.len() == 2 && parts[1] == "missing" {
+            results.push(None);
+            continue;
+        }
+        if parts.len() != 3 {
+            return paths.iter().map(|p| show_text(dir, rev, p)).collect();
+        }
+        let Ok(size) = parts[2].parse::<usize>() else {
+            return paths.iter().map(|p| show_text(dir, rev, p)).collect();
+        };
+        if pos + size + 1 > raw.len() {
+            return paths.iter().map(|p| show_text(dir, rev, p)).collect();
+        }
+        if parts[1] == "blob" {
+            let text = String::from_utf8_lossy(&raw[pos..pos + size])
+                .trim()
+                .to_string();
+            results.push(Some(text));
+        } else {
+            results.push(None);
+        }
+        pos += size + 1;
+    }
+    results
+}
+
 pub fn list_files(dir: &Path, rev: &str) -> Vec<String> {
     if rev.is_empty() {
         return Vec::new();

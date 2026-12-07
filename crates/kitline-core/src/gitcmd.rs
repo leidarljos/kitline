@@ -48,6 +48,58 @@ pub fn git_text(repo: Option<&Path>, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out).trim().to_string())
 }
 
+/// Object type name and raw payload returned by `git cat-file --batch`.
+pub type BatchObject = (String, Vec<u8>);
+
+/// Read many git objects in one `git cat-file --batch` subprocess.
+/// Returns `Some((object_type, bytes))` for each existing object and `None`
+/// for missing specs, in input order.
+pub fn cat_file_batch(repo: &Path, specs: &[String]) -> Result<Vec<Option<BatchObject>>> {
+    if specs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut input = Vec::with_capacity(specs.iter().map(|s| s.len() + 1).sum());
+    for spec in specs {
+        if spec.contains('\n') || spec.contains('\r') {
+            return Err(Error::Git("cat-file spec contains newline".into()));
+        }
+        input.extend_from_slice(spec.as_bytes());
+        input.push(b'\n');
+    }
+    let raw = git_stdin(Some(repo), &["cat-file", "--batch"], Some(&input))?;
+    let mut out = Vec::with_capacity(specs.len());
+    let mut pos = 0usize;
+    for _ in specs {
+        let Some(rel_nl) = raw[pos..].iter().position(|&b| b == b'\n') else {
+            return Err(Error::Git("truncated cat-file --batch header".into()));
+        };
+        let header = std::str::from_utf8(&raw[pos..pos + rel_nl])
+            .map_err(|_| Error::Git("non-utf8 cat-file --batch header".into()))?;
+        pos += rel_nl + 1;
+        let parts: Vec<&str> = header.split(' ').collect();
+        if parts.len() == 2 && parts[1] == "missing" {
+            out.push(None);
+            continue;
+        }
+        if parts.len() != 3 {
+            return Err(Error::Git(format!(
+                "unexpected cat-file --batch header: {header}"
+            )));
+        }
+        let kind = parts[1].to_string();
+        let size: usize = parts[2]
+            .parse()
+            .map_err(|_| Error::Git(format!("bad cat-file --batch size: {header}")))?;
+        if pos + size + 1 > raw.len() {
+            return Err(Error::Git("truncated cat-file --batch body".into()));
+        }
+        let body = raw[pos..pos + size].to_vec();
+        pos += size + 1;
+        out.push(Some((kind, body)));
+    }
+    Ok(out)
+}
+
 pub struct TempDir {
     inner: tempfile::TempDir,
 }
@@ -202,6 +254,62 @@ impl DiffRepo {
         full.extend_from_slice(args);
         git(Some(self.path()), &full)
     }
+
+    /// Pipe `args` (typically `diff-tree`) straight into `git patch-id --verbatim`
+    /// without buffering the full patch bytes in memory.
+    pub fn pipe_patch_id(&self, args: &[&str]) -> Result<Vec<u8>> {
+        let mut diff_cmd = Command::new("git");
+        crate::gitenv::configure(&mut diff_cmd);
+        diff_cmd
+            .arg("--no-pager")
+            .arg("-C")
+            .arg(self.path())
+            .args(["-c", "core.attributesFile=/dev/null"])
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut diff_child = diff_cmd.spawn().map_err(|e| Error::Git(e.to_string()))?;
+        let diff_stdout = diff_child
+            .stdout
+            .take()
+            .ok_or_else(|| Error::Git("diff stdout was not piped".into()))?;
+
+        let mut pid_cmd = Command::new("git");
+        crate::gitenv::configure(&mut pid_cmd);
+        pid_cmd
+            .arg("--no-pager")
+            .current_dir("/")
+            .env("GIT_CEILING_DIRECTORIES", "/")
+            .args(["patch-id", "--verbatim"])
+            .stdin(Stdio::from(diff_stdout))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let pid_child = match pid_cmd.spawn() {
+            Ok(child) => child,
+            Err(e) => {
+                let _ = diff_child.kill();
+                let _ = diff_child.wait();
+                return Err(Error::Git(e.to_string()));
+            }
+        };
+
+        let pid_out = pid_child
+            .wait_with_output()
+            .map_err(|e| Error::Git(e.to_string()))?;
+        let diff_out = diff_child
+            .wait_with_output()
+            .map_err(|e| Error::Git(e.to_string()))?;
+        if !diff_out.status.success() {
+            let err = String::from_utf8_lossy(&diff_out.stderr);
+            return Err(Error::Git(format!("{}: {}", args.join(" "), err.trim())));
+        }
+        if !pid_out.status.success() {
+            let err = String::from_utf8_lossy(&pid_out.stderr);
+            return Err(Error::Git(format!("patch-id --verbatim: {}", err.trim())));
+        }
+        Ok(pid_out.stdout)
+    }
 }
 
 /// Check out the tip's attribute files and nothing else.
@@ -222,6 +330,9 @@ fn checkout_tip_attributes(repo: &Path, tip: &str) -> Result<()> {
             ":(glob)**/.gitattributes",
         ],
     )?;
+    if listed.is_empty() {
+        return Ok(());
+    }
     let info = write_checkout_guard(repo)?;
     let checked = git_stdin(
         Some(repo),

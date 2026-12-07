@@ -21,11 +21,25 @@ pub struct Pin {
 
 pub fn scan_rev(dir: &Path, rev: &str, metadata_rev: &[String]) -> Vec<Pin> {
     let mut out = Vec::new();
-    for file in gitutil::list_files(dir, rev) {
-        if file == ".cargo/config.toml" || file.ends_with("/.cargo/config.toml") {
-            continue;
-        }
-        let Some(text) = gitutil::show_text(dir, rev, &file) else {
+    let targets: Vec<String> = gitutil::list_files(dir, rev)
+        .into_iter()
+        .filter(|file| {
+            if file == ".cargo/config.toml" || file.ends_with("/.cargo/config.toml") {
+                return false;
+            }
+            file == "build.zig.zon"
+                || file.ends_with("/build.zig.zon")
+                || file == "Cargo.toml"
+                || file.ends_with("/Cargo.toml")
+                || file.ends_with(".wrap")
+        })
+        .collect();
+    if targets.is_empty() {
+        return out;
+    }
+    let texts = gitutil::show_texts(dir, rev, &targets);
+    for (file, text) in targets.into_iter().zip(texts) {
+        let Some(text) = text else {
             continue;
         };
         if file == "build.zig.zon" || file.ends_with("/build.zig.zon") {

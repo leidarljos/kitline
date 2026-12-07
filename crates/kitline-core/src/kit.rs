@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 
 use crate::change::{encode_hex, ObjectId, RevId};
 use crate::error::{Error, Result};
-use crate::gitcmd::{git, git_stdin, git_text, shared_repo, DiffRepo, TempDir};
+use crate::gitcmd::{cat_file_batch, git, git_stdin, git_text, shared_repo, DiffRepo, TempDir};
 use crate::rev::{feed_step, resolve, revision, tree_step_patch_id, Revision};
 use crate::trailer::read_commit;
 
@@ -220,13 +220,12 @@ fn verify_git_kit(repo: &Path, kit_dir: &Path, manifest: &Manifest) -> Result<Re
             "series.mbox does not regenerate from the bundle".into(),
         ));
     }
-    applied_matches(
+    let checked = applied_matches(
         &clone,
         &kit_dir.join("series.mbox"),
         &manifest.base,
         "refs/kitline/tip",
     )?;
-    let checked = revision(&clone, &manifest.base, "refs/kitline/tip")?;
     if checked.rev.to_string() != manifest.rev {
         return Err(Error::Kit(format!(
             "bundle rev {} does not match manifest {}",
@@ -264,22 +263,21 @@ pub fn kit_freeze(
 ) -> Result<Made> {
     let made = kit_check(repo, kit_dir)?;
     store_set_deed(kit_dir, store, &made.deed_id, &made.revision, supersedes)?;
-    let _ = kit_verify(repo, kit_dir, store)?;
+    let kit_dir = abs(kit_dir)?;
+    let store = abs(store)?;
+    let (_, deed_id) = read_manifest(&kit_dir)?;
+    if deed_id != made.deed_id {
+        return Err(Error::Kit("kit manifest changed during freeze".into()));
+    }
+    verify_deed_members(&kit_dir, &store, &deed_id)?;
     Ok(made)
 }
 
-/// Check member addresses, the bundle, the mbox, and the rev.
-/// `git am` of `series.mbox` onto the prerequisite must reproduce the
-/// bundle tip's tree and rev.
-pub fn kit_verify(repo: &Path, kit_dir: &Path, store: &Path) -> Result<Revision> {
-    let repo = abs(repo)?;
-    let kit_dir = abs(kit_dir)?;
-    let store = abs(store)?;
-    let (manifest, deed_id) = read_manifest(&kit_dir)?;
+fn verify_deed_members(kit_dir: &Path, store: &Path, deed_id: &DeedId) -> Result<()> {
     let url = format!("file://{}", store.display());
     let mut client = Client::open(&url).map_err(|e| Error::Deed(e.to_string()))?;
     let deed = client
-        .get(&deed_id)
+        .get(deed_id)
         .map_err(|e| Error::Deed(e.to_string()))?;
     if deed.kind != Kind::Set {
         return Err(Error::Kit(format!("deed {} is not a set", deed.id)));
@@ -314,6 +312,18 @@ pub fn kit_verify(repo: &Path, kit_dir: &Path, store: &Path) -> Result<Revision>
     if from_files != from_deed {
         return Err(Error::Kit("deed members do not match the kit files".into()));
     }
+    Ok(())
+}
+
+/// Check member addresses, the bundle, the mbox, and the rev.
+/// `git am` of `series.mbox` onto the prerequisite must reproduce the
+/// bundle tip's tree and rev.
+pub fn kit_verify(repo: &Path, kit_dir: &Path, store: &Path) -> Result<Revision> {
+    let repo = abs(repo)?;
+    let kit_dir = abs(kit_dir)?;
+    let store = abs(store)?;
+    let (manifest, deed_id) = read_manifest(&kit_dir)?;
+    verify_deed_members(&kit_dir, &store, &deed_id)?;
     verify_git_kit(&repo, &kit_dir, &manifest)
 }
 
@@ -398,7 +408,7 @@ fn format_series(repo: &Path, base: &str, tip: &str) -> Result<Vec<u8>> {
 /// without creating commits or overriding hook/signing configuration.
 /// A `---` line in a message makes `mailinfo` drop the bytes after it (just as
 /// `git am` does), so the rev no longer matches.
-fn applied_matches(repo: &Path, mbox: &Path, base: &str, tip: &str) -> Result<()> {
+fn applied_matches(repo: &Path, mbox: &Path, base: &str, tip: &str) -> Result<Revision> {
     let scratch = TempDir::new()?;
     let wt = scratch.path().join("wt");
     let split_dir = scratch.path().join("split");
@@ -487,7 +497,7 @@ fn applied_matches(repo: &Path, mbox: &Path, base: &str, tip: &str) -> Result<()
     if applied_tree != bundled_tree {
         return Err(Error::Kit("git am tree does not match the bundle".into()));
     }
-    Ok(())
+    Ok(bundled)
 }
 
 fn parse_mailinfo(info: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
@@ -645,8 +655,15 @@ fn require_change_ids(repo: &Path, base: &str, tip: &str) -> Result<()> {
     if listed.is_empty() {
         return Ok(());
     }
-    for sha in listed.split_whitespace() {
-        let raw = git(Some(repo), &["cat-file", "commit", sha])?;
+    let shas: Vec<String> = listed.split_whitespace().map(str::to_string).collect();
+    let entries = cat_file_batch(repo, &shas)?;
+    for (sha, entry) in shas.iter().zip(entries) {
+        let Some((kind, raw)) = entry else {
+            return Err(Error::Git(format!("commit {sha} missing")));
+        };
+        if kind != "commit" {
+            return Err(Error::Git(format!("{sha} is {kind}, not commit")));
+        }
         let text =
             String::from_utf8(raw).map_err(|_| Error::Kit(format!("commit {sha} is not utf-8")))?;
         if read_commit(&text)?.is_some() {
