@@ -3581,19 +3581,38 @@ mod rule_tests {
         assert_eq!(std::mem::offset_of!(StatVfs, f_frsize), 8);
         assert_eq!(std::mem::offset_of!(StatVfs, f_bavail), 32);
         let dir = std::env::temp_dir();
+        let stat_free = || {
+            let out = Command::new("stat")
+                .args(["-f", "-c", "%a %S"])
+                .arg(&dir)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let text = String::from_utf8_lossy(&out.stdout);
+            parse_stat_free(&text).unwrap_or_else(|| panic!("bad stat output: {text}"))
+        };
+        for _ in 0..16 {
+            let before = stat_free();
+            let got = free_bytes(&dir).unwrap();
+            let after = stat_free();
+            if before == after {
+                assert_eq!(got, before);
+                return;
+            }
+            if (before.min(after)..=before.max(after)).contains(&got) {
+                return;
+            }
+        }
+        let expected = stat_free();
         let got = free_bytes(&dir).unwrap();
-        let out = Command::new("stat")
-            .args(["-f", "-c", "%a %S"])
-            .arg(&dir)
-            .output()
-            .unwrap();
         assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
+            got.abs_diff(expected) <= 64 * 1024 * 1024,
+            "got {got}, stat reported {expected}"
         );
-        let text = String::from_utf8_lossy(&out.stdout);
-        assert_eq!(Some(got), parse_stat_free(&text), "{text}");
     }
 }
 
