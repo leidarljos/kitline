@@ -1,7 +1,12 @@
 #+title: Changelog
 #+options: toc:nil num:nil ^:{}
 
-* Unreleased
+* 0.2.0
+
+** Added
+
+- Kit diffing, provenance attestations, wave scheduling, and conflict detection across workspace stacks
+- Cap'n Proto wire schema support alongside batched git reads and patch-id streaming
 
 ** Changed
 
