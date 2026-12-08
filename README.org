@@ -64,12 +64,29 @@ kitline --workspace tests/fixtures/example/workspace.toml --report plan.org --sc
 * Workspace
 
 A node has an id, a repo path, a base, and a branch.
+For a node that pushes or requests a pull request, =branch= names a local
+head in that checkout, such as =fix/replay= or =refs/heads/fix/replay=.
+Both publish to =refs/heads/fix/replay= on =origin=. A remote-tracking
+ref can serve as the comparison =base=, such as =refs/remotes/origin/main=.
+Use =land = false= and =open_pr = false= to inspect a remote-tracking
+branch without generating a push or pull-request command for that node.
 A tag check sits ahead of a pin bump.
 A registry publish check sits ahead of a pin bump.
 Pins come from =build.zig.zon=, Cargo manifests, meson wrap files, and the Cargo metadata keys the workspace lists.
 A run file marks nodes that have already merged.
 =--tickets= is optional.
 =--online= is the only switch that may call =git ls-remote=.
+
+* Speed and the git it reads
+
+kitline reads repositories in process with gitoxide: names, objects, the commit graph (shallow boundaries as git draws them), range lists and file listings.
+Trial merges stay with git's merge-ort, one =git merge-tree --stdin= per repository and run.
+A 47-node workspace over six repositories plans in 1.3 s.
+
+| variable | effect |
+|---|---|
+| =KITLINE_GIX=0= | every read through git processes |
+| =KITLINE_GIX_CHECK=1= | git answers every gix read as well; a difference prints on stderr and git's answer is kept |
 
 * Release
 

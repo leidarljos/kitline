@@ -1,4 +1,6 @@
-use crate::emit::{script_of, sh_quote, Block, EdgeRep, NodeRep, PinRep, Report};
+use crate::emit::{
+    script_of, sh_quote, Block, ConflictRep, EdgeRep, NodeRep, PinRep, Report, ScheduleWave,
+};
 use crate::gitutil;
 use crate::model::{RunFile, Workspace};
 use crate::scan::{self, Pin};
@@ -25,9 +27,12 @@ struct Cli {
     public: bool,
     #[arg(long)]
     strict: bool,
-    /// Hidden. The ticket scan adds an edge both ways and matches id text.
-    #[arg(long, hide = true)]
+    /// Read :DEPENDS:/:BLOCKS: edges from the workspace tickets file.
+    #[arg(long)]
     tickets: bool,
+    /// Write the plan report as a Cap'n Proto PlanReport message.
+    #[arg(long)]
+    capnp_out: Option<PathBuf>,
     /// Hidden. ls-remote matches ref names, so a sha is reported missing.
     #[arg(long, hide = true)]
     online: bool,
@@ -128,8 +133,103 @@ fn execute(cli: Cli) -> i32 {
             } else {
                 let _ = fs::remove_file(&cli.script);
             }
+            if let Some(capnp_path) = &cli.capnp_out {
+                let wire = wire_plan_report(&rep);
+                let bytes = kitline_core::wire::encode_plan_report(&wire);
+                if write_bytes_file(capnp_path, &bytes).is_err() {
+                    return 1;
+                }
+            }
             rep.exit
         }
+    }
+}
+
+fn write_bytes_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+    }
+    fs::write(path, bytes).map_err(|e| e.to_string())
+}
+
+fn wire_plan_report(rep: &Report) -> kitline_core::wire::WirePlanReport {
+    use kitline_core::wire::{
+        WirePlanBlock, WirePlanEdge, WirePlanNode, WirePlanPin, WirePlanReport,
+    };
+    WirePlanReport {
+        exit_code: rep.exit,
+        reasons: rep.reasons.clone(),
+        nodes: rep
+            .nodes
+            .iter()
+            .map(|n| WirePlanNode {
+                id: n.id.clone(),
+                kind: n.kind.clone(),
+                repo: n.repo.clone(),
+                branch: n.branch.clone(),
+                base_ref: n.base_ref.clone(),
+                base_sha: n.base_sha.clone(),
+                head_sha: n.head_sha.clone(),
+                lease: n.lease.clone(),
+                lease_match: n.lease_match.clone(),
+                tree: n.tree.clone(),
+                claimed_tree: n.claimed_tree.clone(),
+                ahead: n.ahead.clone(),
+                behind: n.behind.clone(),
+                merge_tree: n.merge_tree.clone(),
+                merge_files: n.merge_files.clone(),
+                pr: n.pr.clone(),
+                pr_state: n.pr_state.clone(),
+                base_pr: n.base_pr.clone(),
+                base_pr_state: n.base_pr_state.clone(),
+                superseded_by: n.superseded_by.clone(),
+                supersedes: n.supersedes.clone(),
+                landed: n.landed.clone(),
+                refused: n.refused.clone(),
+                notes: n.notes.clone(),
+                merge: n.merge.clone(),
+                private: n.private,
+                keep_head: n.keep_head.clone(),
+            })
+            .collect(),
+        edges: rep
+            .edges
+            .iter()
+            .map(|e| WirePlanEdge {
+                from: e.from.clone(),
+                to: e.to.clone(),
+                kind: e.kind.clone(),
+            })
+            .collect(),
+        pins: rep
+            .pins
+            .iter()
+            .map(|p| WirePlanPin {
+                consumer: p.consumer.clone(),
+                file: p.file.clone(),
+                line: p.line as u64,
+                spec: p.spec.clone(),
+                dep: p.dep.clone(),
+                note: p.note.clone(),
+                private: p.private,
+            })
+            .collect(),
+        notes: rep.notes.clone(),
+        batches: rep.batches.clone(),
+        blocks: rep
+            .blocks
+            .iter()
+            .map(|b| WirePlanBlock {
+                id: b.id.clone(),
+                lines: b.lines.clone(),
+            })
+            .collect(),
+        ci: rep.ci.clone(),
+        manuals: rep.manuals.clone(),
+        script: rep.script.clone(),
+        write_script: rep.write_script,
     }
 }
 
@@ -158,6 +258,7 @@ fn build(cli: &Cli) -> Result<Report, String> {
     };
     let check = ws.publish_check.as_ref().map(|cmd| run_cmd(cmd));
 
+    prefetch(&ws, &ws_dir);
     let mut lives = Vec::new();
     for node in &ws.node {
         lives.push(inspect(node, &ws, &ws_dir)?);
@@ -306,6 +407,12 @@ fn build(cli: &Cli) -> Result<Report, String> {
     } else {
         vec![format!("batch 1 unordered: {}", ready.join(", "))]
     };
+    let (waves, critical_path, max_parallelism) = if cyc.is_empty() {
+        compute_wave_schedule(&lives, &edges)
+    } else {
+        (Vec::new(), Vec::new(), 0)
+    };
+    let conflicts = detect_cross_conflicts(&lives, &waves);
     let script = script_of(&blocks);
     let write_script = exit == 0 && !blocks.is_empty();
 
@@ -367,6 +474,10 @@ fn build(cli: &Cli) -> Result<Report, String> {
         pins: pins_out,
         notes,
         batches: batch,
+        waves,
+        critical_path,
+        max_parallelism,
+        conflicts,
         blocks,
         ci: ws.ci.unwrap_or_default(),
         manuals: ws.manual,
@@ -401,6 +512,81 @@ fn abs_path(base: &Path, p: &str) -> PathBuf {
     }
 }
 
+/// The short name Git and the forge use to publish a local head.
+fn branch_name(branch: &str) -> &str {
+    branch.strip_prefix("refs/heads/").unwrap_or(branch)
+}
+
+// The trial merges the plan asks for, run per repository in one git process
+// before the nodes are inspected: each node's head into its base, and every
+// pair of heads in one repository (sibling_notes). A pair missed here is merged
+// on its own when asked for, so this changes the cost, not the answers.
+fn prefetch(ws: &Workspace, ws_dir: &Path) {
+    // repository name, clone, (base, head) per node in workspace order
+    type Heads = Vec<(String, String)>;
+    let mut by_repo: Vec<(String, PathBuf, Heads)> = Vec::new();
+    let mut ranges: Vec<(PathBuf, String, String)> = Vec::new();
+    for node in &ws.node {
+        let repo = node.repo.clone().unwrap_or_else(|| node.id.clone());
+        let rel = node
+            .path
+            .clone()
+            .or_else(|| ws.repos.get(&repo).map(|r| r.path.clone()))
+            .unwrap_or_else(|| repo.clone());
+        let dir = abs_path(ws_dir, &rel);
+        if !dir.exists() || node.gate.is_some() || node.kind.as_deref() == Some("gate") {
+            continue;
+        }
+        let head = node
+            .branch
+            .as_deref()
+            .and_then(|b| gitutil::rev(&dir, b))
+            .unwrap_or_default();
+        let target = node
+            .base
+            .as_deref()
+            .and_then(|b| gitutil::rev(&dir, b))
+            .unwrap_or_default();
+        let base = match &node.base_commit {
+            Some(c) => gitutil::expand(&dir, c),
+            None => target.clone(),
+        };
+        if !base.is_empty() && !head.is_empty() {
+            ranges.push((dir.clone(), base, head.clone()));
+        }
+        match by_repo.iter_mut().find(|(r, d, _)| *r == repo && *d == dir) {
+            Some((_, _, v)) => v.push((target, head)),
+            None => by_repo.push((repo, dir, vec![(target, head)])),
+        }
+    }
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for (d, _, _) in &ranges {
+        if !dirs.contains(d) {
+            dirs.push(d.clone());
+        }
+    }
+    for d in &dirs {
+        let pairs: Vec<(String, String)> = ranges
+            .iter()
+            .filter(|(x, _, _)| x == d)
+            .map(|(_, b, h)| (b.clone(), h.clone()))
+            .collect();
+        gitutil::prefetch_commits(d, &pairs);
+    }
+    for (_, dir, nodes) in &by_repo {
+        let mut pairs: Vec<(String, String)> =
+            nodes.iter().filter(|(t, h)| t != h).cloned().collect();
+        for i in 0..nodes.len() {
+            for j in (i + 1)..nodes.len() {
+                if nodes[i].1 != nodes[j].1 {
+                    pairs.push((nodes[i].1.clone(), nodes[j].1.clone()));
+                }
+            }
+        }
+        gitutil::prefetch_merges(dir, &pairs);
+    }
+}
+
 fn inspect(node: &crate::model::Node, ws: &Workspace, ws_dir: &Path) -> Result<Live, String> {
     let repo = node.repo.clone().unwrap_or_else(|| node.id.clone());
     let rel = node
@@ -427,9 +613,26 @@ fn inspect(node: &crate::model::Node, ws: &Workspace, ws_dir: &Path) -> Result<L
     if kind != "gate" && branch.is_empty() {
         return Err(format!("node {} has no branch", node.id));
     }
-    if !branch.is_empty() && gitutil::rev(&dir, &branch).is_none() {
-        return Err(format!("node {} missing ref {branch}", node.id));
-    }
+    let head_sha = if branch.is_empty() {
+        String::new()
+    } else if kind != "gate" && (node.land.unwrap_or(true) || node.open_pr.unwrap_or(false)) {
+        let short = branch_name(&branch);
+        let refname = format!("refs/heads/{short}");
+        let tip = if short.starts_with("refs/") || short.starts_with('-') {
+            None
+        } else {
+            gitutil::ok(&dir, &["show-ref", "--verify", "--hash", &refname])
+        };
+        tip.ok_or_else(|| {
+            format!(
+                "node {} needs an existing local branch for publication: {branch}",
+                node.id
+            )
+        })?
+    } else {
+        gitutil::rev(&dir, &branch)
+            .ok_or_else(|| format!("node {} missing ref {branch}", node.id))?
+    };
     if node.source.as_deref() == Some("bundle") && node.bundle.is_none() {
         return Err(format!(
             "node {} names a bundle and has no bundle path",
@@ -443,11 +646,6 @@ fn inspect(node: &crate::model::Node, ws: &Workspace, ws_dir: &Path) -> Result<L
         }
         gitutil::verify_bundle(&dir, &path)?;
     }
-    let head_sha = if branch.is_empty() {
-        String::new()
-    } else {
-        gitutil::rev(&dir, &branch).unwrap_or_default()
-    };
     let target_sha = if base_ref.is_empty() {
         String::new()
     } else {
@@ -611,8 +809,7 @@ fn same_tree_landed(n: &Live) -> bool {
 }
 
 fn tree_on(dir: &Path, target: &str, tree: &str) -> bool {
-    let out = gitutil::git(dir, &["rev-list", "--format=%T", target]);
-    out.stdout.lines().any(|l| l.trim() == tree)
+    gitutil::tree_on(dir, target, tree)
 }
 
 fn pass_refusals(lives: &mut [Live]) {
@@ -761,24 +958,116 @@ fn add_edge(edges: &mut Vec<(String, String, String)>, from: &str, to: &str, kin
     edges.push((from.to_string(), to.to_string(), kind.to_string()));
 }
 
+fn ticket_tokens(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                ',' | ';' | '(' | ')' | '[' | ']' | ':' | '|' | '"' | '\''
+            )
+    })
+    .filter(|t| !t.is_empty())
+}
+
+fn match_ticket_ids<'a>(text: &'a str, ids: &BTreeSet<&str>) -> Vec<&'a str> {
+    ticket_tokens(text)
+        .filter(|tok| ids.contains(tok))
+        .collect()
+}
+
 fn scan_tickets(path: &Path, lives: &[Live], edges: &mut Vec<(String, String, String)>) {
     let Ok(text) = fs::read_to_string(path) else {
         return;
     };
+    scan_tickets_text(&text, lives, edges);
+}
+
+fn scan_tickets_text(text: &str, lives: &[Live], edges: &mut Vec<(String, String, String)>) {
+    let ids: BTreeSet<&str> = lives.iter().map(|n| n.id.as_str()).collect();
+    if ids.is_empty() {
+        return;
+    }
+
+    let mut current: Option<String> = None;
+    let mut pending_depends: Vec<String> = Vec::new();
+    let mut pending_blocks: Vec<String> = Vec::new();
+
+    let flush = |current: &mut Option<String>,
+                 pending_depends: &mut Vec<String>,
+                 pending_blocks: &mut Vec<String>,
+                 edges: &mut Vec<(String, String, String)>| {
+        if let Some(node) = current.as_deref() {
+            for dep in pending_depends.iter() {
+                add_edge(edges, dep, node, "needs");
+            }
+            for target in pending_blocks.iter() {
+                add_edge(edges, node, target, "needs");
+            }
+        }
+        *current = None;
+        pending_depends.clear();
+        pending_blocks.clear();
+    };
+
     for line in text.lines() {
-        let Some((_, rest)) = line.split_once(":DEPENDS:") else {
+        let trimmed = line.trim();
+        if trimmed.starts_with('*') && trimmed.trim_start_matches('*').starts_with(' ') {
+            flush(
+                &mut current,
+                &mut pending_depends,
+                &mut pending_blocks,
+                edges,
+            );
+            let heading = trimmed.trim_start_matches('*').trim();
+            if let Some(found) = match_ticket_ids(heading, &ids).into_iter().next() {
+                current = Some(found.to_string());
+            }
             continue;
-        };
-        for n in lives {
-            if rest.contains(&n.id) {
-                for m in lives {
-                    if m.id != n.id && rest.contains(&m.id) {
-                        add_edge(edges, &n.id, &m.id, "needs");
-                    }
+        }
+        for key in [":ID:", ":CUSTOM_ID:", ":KITLINE_ID:", ":NODE:"] {
+            if let Some((_, rest)) = trimmed.split_once(key) {
+                if let Some(found) = match_ticket_ids(rest, &ids).into_iter().next() {
+                    current = Some(found.to_string());
                 }
             }
         }
+        for key in [":DEPENDS:", ":BLOCKED_BY:"] {
+            if let Some((before, rest)) = trimmed.split_once(key) {
+                let deps = match_ticket_ids(rest, &ids);
+                if current.is_none() {
+                    if let Some(lhs) = match_ticket_ids(before, &ids).into_iter().next() {
+                        for dep in deps {
+                            add_edge(edges, dep, lhs, "needs");
+                        }
+                        continue;
+                    }
+                }
+                for dep in deps {
+                    pending_depends.push(dep.to_string());
+                }
+            }
+        }
+        if let Some((before, rest)) = trimmed.split_once(":BLOCKS:") {
+            let targets = match_ticket_ids(rest, &ids);
+            if current.is_none() {
+                if let Some(lhs) = match_ticket_ids(before, &ids).into_iter().next() {
+                    for target in targets {
+                        add_edge(edges, lhs, target, "needs");
+                    }
+                    continue;
+                }
+            }
+            for target in targets {
+                pending_blocks.push(target.to_string());
+            }
+        }
     }
+    flush(
+        &mut current,
+        &mut pending_depends,
+        &mut pending_blocks,
+        edges,
+    );
 }
 
 fn scan_depends(lives: &[Live], edges: &mut Vec<(String, String, String)>) {
@@ -1875,6 +2164,156 @@ fn ready_one(n: &Live, lives: &[Live], edges: &[(String, String, String)]) -> bo
     true
 }
 
+/// Multi-wave topological schedule over all pending, schedulable nodes plus
+/// the longest dependency chain (critical path) and maximum parallelism width.
+fn compute_wave_schedule(
+    lives: &[Live],
+    edges: &[(String, String, String)],
+) -> (Vec<ScheduleWave>, Vec<String>, usize) {
+    let active: Vec<&Live> = lives
+        .iter()
+        .filter(|n| {
+            !n.done
+                && !n.suppress
+                && !n.fix
+                && n.superseded_by.is_empty()
+                && n.refused.is_empty()
+                && (n.gate == "tag" || (n.gate != "publish" && n.land))
+        })
+        .collect();
+    if active.is_empty() {
+        return (Vec::new(), Vec::new(), 0);
+    }
+
+    let active_set: BTreeSet<&str> = active.iter().map(|n| n.id.as_str()).collect();
+    let mut indeg: BTreeMap<&str, usize> = active_set.iter().map(|&id| (id, 0usize)).collect();
+    let mut adj: BTreeMap<&str, Vec<&str>> =
+        active_set.iter().map(|&id| (id, Vec::new())).collect();
+    let mut preds: BTreeMap<&str, Vec<&str>> =
+        active_set.iter().map(|&id| (id, Vec::new())).collect();
+
+    let mut seen_pair: BTreeSet<(&str, &str)> = BTreeSet::new();
+    for (from, to, _) in edges {
+        let (u, v) = (from.as_str(), to.as_str());
+        if active_set.contains(u) && active_set.contains(v) && seen_pair.insert((u, v)) {
+            adj.get_mut(u).unwrap().push(v);
+            preds.get_mut(v).unwrap().push(u);
+            *indeg.get_mut(v).unwrap() += 1;
+        }
+    }
+
+    let mut level: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut best_pred: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut ready_q: Vec<&str> = indeg
+        .iter()
+        .filter(|(_, &d)| d == 0)
+        .map(|(&id, _)| id)
+        .collect();
+    ready_q.sort_unstable();
+
+    let mut order = Vec::with_capacity(active_set.len());
+    while let Some(u) = ready_q.first().copied() {
+        ready_q.remove(0);
+        order.push(u);
+        let mut lv = 1usize;
+        let mut bp = None;
+        for &p in &preds[u] {
+            let cand = level[p] + 1;
+            if cand > lv || (cand == lv && bp.is_some_and(|old| p < old)) {
+                lv = cand;
+                bp = Some(p);
+            }
+        }
+        level.insert(u, lv);
+        if let Some(p) = bp {
+            best_pred.insert(u, p);
+        }
+        let mut nexts = adj[u].clone();
+        nexts.sort_unstable();
+        for v in nexts {
+            let d = indeg.get_mut(v).unwrap();
+            *d -= 1;
+            if *d == 0 {
+                ready_q.push(v);
+                ready_q.sort_unstable();
+            }
+        }
+    }
+
+    if order.is_empty() {
+        return (Vec::new(), Vec::new(), 0);
+    }
+
+    let mut by_wave: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    for &u in &order {
+        by_wave.entry(level[u]).or_default().push(u.to_string());
+    }
+    let mut waves = Vec::with_capacity(by_wave.len());
+    let mut max_parallelism = 0usize;
+    for (wave, mut nodes) in by_wave {
+        nodes.sort();
+        max_parallelism = max_parallelism.max(nodes.len());
+        waves.push(ScheduleWave { wave, nodes });
+    }
+
+    let max_lv = level.values().copied().max().unwrap_or(0);
+    let mut critical_path = Vec::new();
+    if let Some((&end, _)) = level
+        .iter()
+        .filter(|(_, &lv)| lv == max_lv)
+        .min_by_key(|(&id, _)| id)
+    {
+        let mut cur = Some(end);
+        while let Some(u) = cur {
+            critical_path.push(u.to_string());
+            cur = best_pred.get(u).copied();
+        }
+        critical_path.reverse();
+    }
+
+    (waves, critical_path, max_parallelism)
+}
+
+/// Pairwise in-memory `git merge-tree --write-tree` conflict matrix across
+/// concurrent same-repo nodes scheduled in the same wave.
+fn detect_cross_conflicts(lives: &[Live], waves: &[ScheduleWave]) -> Vec<ConflictRep> {
+    let by_id: BTreeMap<&str, &Live> = lives.iter().map(|n| (n.id.as_str(), n)).collect();
+    let mut conflicts = Vec::new();
+    for w in waves {
+        for i in 0..w.nodes.len() {
+            let Some(&a) = by_id.get(w.nodes[i].as_str()) else {
+                continue;
+            };
+            if a.kind == "gate" || a.head_sha.is_empty() {
+                continue;
+            }
+            for j in (i + 1)..w.nodes.len() {
+                let Some(&b) = by_id.get(w.nodes[j].as_str()) else {
+                    continue;
+                };
+                if b.kind == "gate" || b.head_sha.is_empty() {
+                    continue;
+                }
+                if a.repo != b.repo || a.dir != b.dir || a.head_sha == b.head_sha {
+                    continue;
+                }
+                let (clean, _tree, files) = gitutil::merge_tree(&a.dir, &a.head_sha, &b.head_sha);
+                if !clean {
+                    conflicts.push(ConflictRep {
+                        a: a.id.clone(),
+                        b: b.id.clone(),
+                        repo: a.repo.clone(),
+                        wave: w.wave,
+                        files,
+                        private: a.private || b.private,
+                    });
+                }
+            }
+        }
+    }
+    conflicts
+}
+
 fn block_lines(n: &Live, rewrites: &[Rewrite], ws: &Workspace) -> Vec<String> {
     let mut lines = Vec::new();
     lines.push(format!(
@@ -2005,7 +2444,7 @@ fn block_lines(n: &Live, rewrites: &[Rewrite], ws: &Workspace) -> Vec<String> {
         }
     }
     if n.open_pr && n.pr.is_none() {
-        let head = sh_quote(&n.branch);
+        let head = sh_quote(branch_name(&n.branch));
         let base = sh_quote(&n.base_ref);
         lines.push(format!(
             "prs=$(gh pr list --head {head} --base {base} --state all --json number) || exit 1"
@@ -2017,7 +2456,7 @@ fn block_lines(n: &Live, rewrites: &[Rewrite], ws: &Workspace) -> Vec<String> {
         lines.push("fi".into());
     }
     if n.land && n.kind != "gate" && !n.branch.is_empty() && !n.head_sha.is_empty() {
-        let branch_ref = format!("refs/heads/{}", n.branch);
+        let branch_ref = format!("refs/heads/{}", branch_name(&n.branch));
         lines.insert(
             1,
             format!(
@@ -2167,6 +2606,123 @@ mod tests {
         assert!(ran.success(), "{text}");
         let got = fs::read_to_string(dir.join("Cargo.toml")).unwrap();
         assert_eq!(got, format!("rev = \"{new_sha}\"\n"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_tickets_adds_directed_exact_token_edges() {
+        let mut a = live_at(Path::new("."), "1");
+        a.id = "a".into();
+        let mut ab = live_at(Path::new("."), "2");
+        ab.id = "ab".into();
+        let mut b = live_at(Path::new("."), "3");
+        b.id = "b".into();
+        let mut c = live_at(Path::new("."), "4");
+        c.id = "c".into();
+        let lives = vec![a, ab, b, c];
+        let org = "\
+* TODO Land b after ab
+:PROPERTIES:
+:DEPENDS: ab
+:ID: b
+:END:
+
+* TODO a blocks c
+:PROPERTIES:
+:ID: a
+:BLOCKS: c
+:END:
+";
+        let mut edges = Vec::new();
+        scan_tickets_text(org, &lives, &mut edges);
+        assert_eq!(
+            edges,
+            vec![
+                ("ab".to_string(), "b".to_string(), "needs".to_string()),
+                ("a".to_string(), "c".to_string(), "needs".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn wave_schedule_and_pairwise_cross_node_merge_tree_conflict() {
+        let dir = std::env::temp_dir().join(format!(
+            "kitline-cross-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{args:?} {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        run_git(&["init", "-q", "-b", "main"]);
+        run_git(&["config", "user.email", "rgoswami@ieee.org"]);
+        run_git(&["config", "user.name", "Rohit Goswami"]);
+        run_git(&["config", "commit.gpgsign", "false"]);
+        fs::write(dir.join("shared.txt"), "base\n").unwrap();
+        run_git(&["add", "shared.txt"]);
+        run_git(&["commit", "-qm", "base"]);
+
+        // Branch A edits shared.txt -> "branch-a"
+        run_git(&["checkout", "-q", "-b", "feat-a", "main"]);
+        fs::write(dir.join("shared.txt"), "branch-a\n").unwrap();
+        run_git(&["add", "shared.txt"]);
+        run_git(&["commit", "-qm", "feat-a"]);
+        let sha_a = run_git(&["rev-parse", "HEAD"]);
+
+        // Branch B edits shared.txt -> "branch-b" (clean vs main, conflicts with feat-a!)
+        run_git(&["checkout", "-q", "-b", "feat-b", "main"]);
+        fs::write(dir.join("shared.txt"), "branch-b\n").unwrap();
+        run_git(&["add", "shared.txt"]);
+        run_git(&["commit", "-qm", "feat-b"]);
+        let sha_b = run_git(&["rev-parse", "HEAD"]);
+
+        // Branch C touches disjoint.txt and depends on feat-a -> lands in wave 2
+        run_git(&["checkout", "-q", "-b", "feat-c", "main"]);
+        fs::write(dir.join("disjoint.txt"), "only-c\n").unwrap();
+        run_git(&["add", "disjoint.txt"]);
+        run_git(&["commit", "-qm", "feat-c"]);
+        let sha_c = run_git(&["rev-parse", "HEAD"]);
+
+        let mut a = live_at(&dir, &sha_a);
+        a.id = "feat-a".into();
+        a.land = true;
+        let mut b = live_at(&dir, &sha_b);
+        b.id = "feat-b".into();
+        b.land = true;
+        let mut c = live_at(&dir, &sha_c);
+        c.id = "feat-c".into();
+        c.land = true;
+
+        let lives = vec![a, b, c];
+        let edges = vec![("feat-a".into(), "feat-c".into(), "needs".into())];
+        let (waves, cp, max_par) = compute_wave_schedule(&lives, &edges);
+        assert_eq!(waves.len(), 2);
+        assert_eq!(waves[0].nodes, vec!["feat-a", "feat-b"]);
+        assert_eq!(waves[1].nodes, vec!["feat-c"]);
+        assert_eq!(cp, vec!["feat-a", "feat-c"]);
+        assert_eq!(max_par, 2);
+
+        let conflicts = detect_cross_conflicts(&lives, &waves);
+        assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+        assert_eq!(conflicts[0].a, "feat-a");
+        assert_eq!(conflicts[0].b, "feat-b");
+        assert_eq!(conflicts[0].wave, 1);
+        assert!(conflicts[0].files.iter().any(|f| f == "shared.txt"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

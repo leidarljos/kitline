@@ -2,6 +2,8 @@ use std::ffi::OsStr;
 use std::path::Path;
 use std::process::Command;
 
+use crate::store;
+
 pub struct GitOut {
     pub status: i32,
     pub stdout: String,
@@ -14,21 +16,10 @@ pub struct GitRaw {
     pub stderr: Vec<u8>,
 }
 
-fn git_cmd(dir: &Path) -> Command {
+pub(crate) fn git_cmd(dir: &Path) -> Command {
     let mut cmd = Command::new("git");
-    cmd.arg("--no-pager")
-        .current_dir(dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_COUNT", "0")
-        .env("LC_ALL", "C")
-        .env("TZ", "UTC")
-        .env("GIT_PAGER", "cat")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE");
+    kitline_core::gitenv::configure(&mut cmd);
+    cmd.arg("--no-pager").current_dir(dir);
     cmd
 }
 
@@ -67,6 +58,9 @@ pub fn ok(dir: &Path, args: &[&str]) -> Option<String> {
 }
 
 pub fn rev(dir: &Path, spec: &str) -> Option<String> {
+    if let Some(got) = store::rev(dir, spec) {
+        return got;
+    }
     ok(dir, &["rev-parse", "--verify", spec])
 }
 
@@ -77,6 +71,9 @@ pub fn tree_of(dir: &Path, spec: &str) -> Option<String> {
 pub fn is_ancestor(dir: &Path, older: &str, newer: &str) -> bool {
     if older.is_empty() || newer.is_empty() {
         return false;
+    }
+    if let Some(got) = store::is_ancestor(dir, older, newer) {
+        return got;
     }
     git(
         dir,
@@ -100,6 +97,9 @@ pub fn ahead_behind(dir: &Path, target: &str, head: &str) -> Option<(u64, u64)> 
     if target.is_empty() || head.is_empty() {
         return None;
     }
+    if let Some(got) = store::ahead_behind(dir, target, head) {
+        return Some(got);
+    }
     let spec = format!("{target}...{head}");
     let text = ok(
         dir,
@@ -122,13 +122,106 @@ pub fn show_text(dir: &Path, rev: &str, path: &str) -> Option<String> {
         return None;
     }
     let spec = format!("{rev}:{path}");
+    match store::contents(dir, &spec) {
+        Some(None) => return None,
+        Some(Some((kind, body))) if kind == "blob" => {
+            return Some(String::from_utf8_lossy(&body).trim().to_string())
+        }
+        _ => {}
+    }
     ok(dir, &["show", &spec])
+}
+
+/// Fetch multiple blob texts from `rev` in one `git cat-file --batch` call.
+pub fn show_texts(dir: &Path, rev: &str, paths: &[String]) -> Vec<Option<String>> {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    if rev.is_empty() || paths.is_empty() {
+        return vec![None; paths.len()];
+    }
+    if paths.len() == 1 || paths.iter().any(|p| p.contains('\n') || p.contains('\r')) {
+        return paths.iter().map(|p| show_text(dir, rev, p)).collect();
+    }
+    let mut input = Vec::with_capacity(paths.iter().map(|p| rev.len() + p.len() + 2).sum());
+    for p in paths {
+        input.extend_from_slice(rev.as_bytes());
+        input.push(b':');
+        input.extend_from_slice(p.as_bytes());
+        input.push(b'\n');
+    }
+    let mut child = match git_cmd(dir)
+        .args(["cat-file", "--batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(_) => return paths.iter().map(|p| show_text(dir, rev, p)).collect(),
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        if stdin.write_all(&input).is_err() {
+            let _ = child.wait();
+            return paths.iter().map(|p| show_text(dir, rev, p)).collect();
+        }
+    }
+    let Ok(out) = child.wait_with_output() else {
+        return paths.iter().map(|p| show_text(dir, rev, p)).collect();
+    };
+    if !out.status.success() {
+        return paths.iter().map(|p| show_text(dir, rev, p)).collect();
+    }
+    let raw = &out.stdout;
+    let mut results = Vec::with_capacity(paths.len());
+    let mut pos = 0usize;
+    for _ in paths {
+        let Some(rel_nl) = raw[pos..].iter().position(|&b| b == b'\n') else {
+            return paths.iter().map(|p| show_text(dir, rev, p)).collect();
+        };
+        let Ok(header) = std::str::from_utf8(&raw[pos..pos + rel_nl]) else {
+            return paths.iter().map(|p| show_text(dir, rev, p)).collect();
+        };
+        pos += rel_nl + 1;
+        let parts: Vec<&str> = header.split(' ').collect();
+        if parts.len() == 2 && parts[1] == "missing" {
+            results.push(None);
+            continue;
+        }
+        if parts.len() != 3 {
+            return paths.iter().map(|p| show_text(dir, rev, p)).collect();
+        }
+        let Ok(size) = parts[2].parse::<usize>() else {
+            return paths.iter().map(|p| show_text(dir, rev, p)).collect();
+        };
+        if pos + size + 1 > raw.len() {
+            return paths.iter().map(|p| show_text(dir, rev, p)).collect();
+        }
+        if parts[1] == "blob" {
+            let text = String::from_utf8_lossy(&raw[pos..pos + size])
+                .trim()
+                .to_string();
+            results.push(Some(text));
+        } else {
+            results.push(None);
+        }
+        pos += size + 1;
+    }
+    results
 }
 
 pub fn list_files(dir: &Path, rev: &str) -> Vec<String> {
     if rev.is_empty() {
         return Vec::new();
     }
+    let gix = store::with_view(dir, |v| v.list_files(rev));
+    if gix.is_some() {
+        return store::checked(&format!("ls-tree {rev}"), gix, || list_files_once(dir, rev));
+    }
+    list_files_once(dir, rev)
+}
+
+fn list_files_once(dir: &Path, rev: &str) -> Vec<String> {
     ok(dir, &["ls-tree", "-r", "--name-only", rev])
         .unwrap_or_default()
         .lines()
@@ -138,6 +231,13 @@ pub fn list_files(dir: &Path, rev: &str) -> Vec<String> {
 }
 
 pub fn ref_exists(dir: &Path, name: &str) -> bool {
+    let gix = store::with_view(dir, |v| {
+        Some(v.has_ref(&format!("refs/heads/{name}"))? || v.has_ref(&format!("refs/tags/{name}"))?)
+    });
+    store::checked(&format!("ref {name}"), gix, || ref_exists_once(dir, name))
+}
+
+fn ref_exists_once(dir: &Path, name: &str) -> bool {
     git(
         dir,
         &[
@@ -163,6 +263,11 @@ pub fn ref_exists(dir: &Path, name: &str) -> bool {
 }
 
 pub fn tag_exists(dir: &Path, name: &str) -> bool {
+    let gix = store::with_view(dir, |v| v.has_ref(&format!("refs/tags/{name}")));
+    store::checked(&format!("tag {name}"), gix, || tag_exists_once(dir, name))
+}
+
+fn tag_exists_once(dir: &Path, name: &str) -> bool {
     git(
         dir,
         &[
@@ -189,21 +294,66 @@ pub fn diff_names(dir: &Path, base: &str, head: &str) -> Vec<String> {
 }
 
 pub fn merge_tree(dir: &Path, left: &str, right: &str) -> (bool, String, Vec<String>) {
+    merge_tree_in(dir, None, left, right)
+}
+
+pub fn merge_tree_in(
+    dir: &Path,
+    scratch_objects: Option<&Path>,
+    left: &str,
+    right: &str,
+) -> (bool, String, Vec<String>) {
     if left.is_empty() || right.is_empty() {
         return (true, String::new(), Vec::new());
     }
-    let out = git(
-        dir,
-        &[
-            "merge-tree",
-            "--write-tree",
-            "--name-only",
-            "-z",
-            "--end-of-options",
-            left,
-            right,
-        ],
-    );
+    if scratch_objects.is_none() {
+        if let Some(got) = store::merge(dir, left, right) {
+            return got;
+        }
+        let got = merge_tree_once(dir, None, left, right);
+        store::keep_merge(dir, left, right, &got);
+        return got;
+    }
+    merge_tree_once(dir, scratch_objects, left, right)
+}
+
+/// Trial merges of many pairs in one git process; merge_tree then answers
+/// them from memory.
+pub fn prefetch_merges(dir: &Path, pairs: &[(String, String)]) {
+    store::prefetch_merges(dir, pairs);
+}
+
+fn merge_tree_once(
+    dir: &Path,
+    scratch_objects: Option<&Path>,
+    left: &str,
+    right: &str,
+) -> (bool, String, Vec<String>) {
+    let mut cmd = git_cmd(dir);
+    if let Some(objects) = scratch_objects {
+        cmd.env("GIT_OBJECT_DIRECTORY", objects);
+    }
+    cmd.args([
+        "merge-tree",
+        "--write-tree",
+        "--name-only",
+        "-z",
+        "--end-of-options",
+        left,
+        right,
+    ]);
+    let out = match cmd.output() {
+        Ok(out) => GitOut {
+            status: out.status.code().unwrap_or(1),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        },
+        Err(err) => GitOut {
+            status: 1,
+            stdout: String::new(),
+            stderr: err.to_string(),
+        },
+    };
     let mut parts = out.stdout.split('\0');
     let tree = parts.next().unwrap_or("").trim().to_string();
     if out.status == 0 {
@@ -219,16 +369,16 @@ pub fn merge_tree(dir: &Path, left: &str, right: &str) -> (bool, String, Vec<Str
     (false, tree, files)
 }
 
-pub fn commits_on(dir: &Path, base: &str, tip: &str) -> Vec<String> {
-    if tip.is_empty() {
-        return Vec::new();
-    }
-    let range = if base.is_empty() {
+fn range_of(base: &str, tip: &str) -> String {
+    if base.is_empty() {
         tip.to_string()
     } else {
         format!("{base}..{tip}")
-    };
-    ok(dir, &["rev-list", &range])
+    }
+}
+
+fn rev_list_once(dir: &Path, range: &str) -> Vec<String> {
+    ok(dir, &["rev-list", range])
         .unwrap_or_default()
         .lines()
         .map(str::trim)
@@ -237,7 +387,57 @@ pub fn commits_on(dir: &Path, base: &str, tip: &str) -> Vec<String> {
         .collect()
 }
 
+pub fn commits_on(dir: &Path, base: &str, tip: &str) -> Vec<String> {
+    if tip.is_empty() {
+        return Vec::new();
+    }
+    let range = range_of(base, tip);
+    store::rev_list(dir, &range, || {
+        let gix = store::with_view(dir, |v| v.range(base, tip));
+        store::checked(&format!("rev-list {range}"), gix, || {
+            rev_list_once(dir, &range)
+        })
+    })
+}
+
+/// The commit lists of many (base, tip) pairs, run in parallel ahead of
+/// commits_on.
+pub fn prefetch_commits(dir: &Path, pairs: &[(String, String)]) {
+    let ranges: Vec<String> = pairs
+        .iter()
+        .filter(|(_, t)| !t.is_empty())
+        .map(|(b, t)| range_of(b, t))
+        .collect();
+    if store::with_view(dir, |_| Some(())).is_some() && !*store::GIX_CHECK {
+        // in process: no git start-up to hide behind threads
+        for (b, t) in pairs.iter().filter(|(_, t)| !t.is_empty()) {
+            commits_on(dir, b, t);
+        }
+        return;
+    }
+    store::prefetch_ranges(dir, &ranges, |r| rev_list_once(dir, r));
+}
+
+/// Whether some commit reachable from `target` has the tree `tree`.
+pub fn tree_on(dir: &Path, target: &str, tree: &str) -> bool {
+    if let Some(hit) = store::tree_on(dir, target, tree) {
+        return hit;
+    }
+    let out = git(dir, &["rev-list", "--format=%T", target]);
+    out.stdout.lines().any(|l| l.trim() == tree)
+}
+
 pub fn commit_message(dir: &Path, sha: &str) -> String {
+    if let Some(Some((kind, body))) = store::contents(dir, sha) {
+        if kind == "commit" {
+            let text = String::from_utf8_lossy(&body);
+            if !text.contains("\nencoding ") {
+                // The message follows the first empty line of a commit object.
+                let msg = text.split_once("\n\n").map(|(_, m)| m).unwrap_or("");
+                return msg.trim().to_string();
+            }
+        }
+    }
     ok(dir, &["log", "-1", "--format=%B", sha]).unwrap_or_default()
 }
 

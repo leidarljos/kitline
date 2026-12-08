@@ -1,6 +1,23 @@
 #+title: Changelog
 #+options: toc:nil num:nil ^:{}
 
+* 0.2.0
+
+** Added
+
+- Kit diffing, provenance attestations, wave scheduling, and conflict detection across workspace stacks
+- Cap'n Proto wire schema support alongside batched git reads and patch-id streaming
+
+** Changed
+
+- Reads go through gitoxide in process (=src/gixview.rs=): names, objects, the commit graph with trees, range lists, file listings and ref lookups; merges stay with =git merge-tree --stdin=. A shallow boundary commit keeps no parents, as in git, and a commit first met as a shallow commit's parent is walked again when a ref reaches it in full. =KITLINE_GIX=0= turns it off and =KITLINE_GIX_CHECK=1= compares every read with git. The 47-node workspace: 4.5 s to 1.25 s, twelve git processes, byte-identical output
+- One long-lived view per repository (=src/store.rs=): names and blobs through one =git cat-file --batch-command=, ancestry and ahead/behind counts from the commit graph read once with =git rev-list --parents --all=, trial merges of all node and sibling pairs through one =git merge-tree --stdin=, range lists kept for the run; every answer is git's, and a query the store cannot answer runs the one-off command. A 47-node workspace over six repositories went from 150.8 s to 4.5 s with a byte-identical report and script; tree searches answer from the graph (which carries each commit's tree), and the per-node range lists run in parallel ahead of the plan
+
+** Fixed
+
+- The pin scan reads only =build.zig.zon=, =Cargo.toml= and =.wrap= blobs; it read every file of a tree, one git call each, so a workspace on a large repository took minutes per node
+- Git runs without a =GIT_CONFIG_SYSTEM= path; =GIT_CONFIG_NOSYSTEM= keeps the system config out, and git wrappers that keep a hooks path in the system config refused the override, so every ref looked missing
+
 * 0.1.3
 
 ** Changed
