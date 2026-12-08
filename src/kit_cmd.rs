@@ -3,7 +3,8 @@
 use clap::{Parser, Subcommand};
 use kitline_core::wire::{encode_kit_summary, WireKitSummary};
 use kitline_core::{
-    default_deedar_store, kit_check, kit_freeze, kit_make, kit_pack, kit_verify, DeedId,
+    default_deedar_store, kit_check, kit_diff, kit_freeze, kit_make, kit_pack, kit_provenance,
+    kit_verify, DeedId,
 };
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -62,6 +63,24 @@ enum Action {
         /// Emit the kit summary as a Cap'n Proto KitSummary message on stdout.
         #[arg(long)]
         capnp: bool,
+    },
+    /// Semantically diff two kits by Kitline-Change trailer and canonical git patch-id.
+    Diff {
+        /// First (older/baseline) kit directory.
+        kit_a: PathBuf,
+        /// Second (newer/updated) kit directory.
+        kit_b: PathBuf,
+        /// Emit machine-readable JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Emit an in-toto Statement v1 + SLSA Provenance v1 JSON attestation for a kit.
+    Provenance {
+        /// Kit directory holding manifest.toml, SHA256SUMS, kit.bundle, and series.mbox.
+        kit_dir: PathBuf,
+        /// Builder URI recorded in runDetails.builder.id.
+        #[arg(long, default_value = "https://kitline.leidarljos.dev/builder/v1")]
+        builder: String,
     },
 }
 
@@ -252,6 +271,20 @@ fn dispatch(cmd: Action) -> Result<(), String> {
                     capnp,
                 )?;
             }
+            Ok(())
+        }
+        Action::Diff { kit_a, kit_b, json } => {
+            let report = kit_diff(&kit_a, &kit_b).map_err(|e| e.to_string())?;
+            if json {
+                print!("{}", report.render_json());
+            } else {
+                print!("{}", report.render_text());
+            }
+            Ok(())
+        }
+        Action::Provenance { kit_dir, builder } => {
+            let doc = kit_provenance(&kit_dir, &builder).map_err(|e| e.to_string())?;
+            print!("{doc}");
             Ok(())
         }
     }

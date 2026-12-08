@@ -1,4 +1,6 @@
-use crate::emit::{script_of, sh_quote, Block, EdgeRep, NodeRep, PinRep, Report};
+use crate::emit::{
+    script_of, sh_quote, Block, ConflictRep, EdgeRep, NodeRep, PinRep, Report, ScheduleWave,
+};
 use crate::gitutil;
 use crate::model::{RunFile, Workspace};
 use crate::scan::{self, Pin};
@@ -404,6 +406,12 @@ fn build(cli: &Cli) -> Result<Report, String> {
     } else {
         vec![format!("batch 1 unordered: {}", ready.join(", "))]
     };
+    let (waves, critical_path, max_parallelism) = if cyc.is_empty() {
+        compute_wave_schedule(&lives, &edges)
+    } else {
+        (Vec::new(), Vec::new(), 0)
+    };
+    let conflicts = detect_cross_conflicts(&lives, &waves);
     let script = script_of(&blocks);
     let write_script = exit == 0 && !blocks.is_empty();
 
@@ -465,6 +473,10 @@ fn build(cli: &Cli) -> Result<Report, String> {
         pins: pins_out,
         notes,
         batches: batch,
+        waves,
+        critical_path,
+        max_parallelism,
+        conflicts,
         blocks,
         ci: ws.ci.unwrap_or_default(),
         manuals: ws.manual,
@@ -2082,6 +2094,156 @@ fn ready_one(n: &Live, lives: &[Live], edges: &[(String, String, String)]) -> bo
     true
 }
 
+/// Multi-wave topological schedule over all pending, schedulable nodes plus
+/// the longest dependency chain (critical path) and maximum parallelism width.
+fn compute_wave_schedule(
+    lives: &[Live],
+    edges: &[(String, String, String)],
+) -> (Vec<ScheduleWave>, Vec<String>, usize) {
+    let active: Vec<&Live> = lives
+        .iter()
+        .filter(|n| {
+            !n.done
+                && !n.suppress
+                && !n.fix
+                && n.superseded_by.is_empty()
+                && n.refused.is_empty()
+                && (n.gate == "tag" || (n.gate != "publish" && n.land))
+        })
+        .collect();
+    if active.is_empty() {
+        return (Vec::new(), Vec::new(), 0);
+    }
+
+    let active_set: BTreeSet<&str> = active.iter().map(|n| n.id.as_str()).collect();
+    let mut indeg: BTreeMap<&str, usize> = active_set.iter().map(|&id| (id, 0usize)).collect();
+    let mut adj: BTreeMap<&str, Vec<&str>> =
+        active_set.iter().map(|&id| (id, Vec::new())).collect();
+    let mut preds: BTreeMap<&str, Vec<&str>> =
+        active_set.iter().map(|&id| (id, Vec::new())).collect();
+
+    let mut seen_pair: BTreeSet<(&str, &str)> = BTreeSet::new();
+    for (from, to, _) in edges {
+        let (u, v) = (from.as_str(), to.as_str());
+        if active_set.contains(u) && active_set.contains(v) && seen_pair.insert((u, v)) {
+            adj.get_mut(u).unwrap().push(v);
+            preds.get_mut(v).unwrap().push(u);
+            *indeg.get_mut(v).unwrap() += 1;
+        }
+    }
+
+    let mut level: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut best_pred: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut ready_q: Vec<&str> = indeg
+        .iter()
+        .filter(|(_, &d)| d == 0)
+        .map(|(&id, _)| id)
+        .collect();
+    ready_q.sort_unstable();
+
+    let mut order = Vec::with_capacity(active_set.len());
+    while let Some(u) = ready_q.first().copied() {
+        ready_q.remove(0);
+        order.push(u);
+        let mut lv = 1usize;
+        let mut bp = None;
+        for &p in &preds[u] {
+            let cand = level[p] + 1;
+            if cand > lv || (cand == lv && bp.is_some_and(|old| p < old)) {
+                lv = cand;
+                bp = Some(p);
+            }
+        }
+        level.insert(u, lv);
+        if let Some(p) = bp {
+            best_pred.insert(u, p);
+        }
+        let mut nexts = adj[u].clone();
+        nexts.sort_unstable();
+        for v in nexts {
+            let d = indeg.get_mut(v).unwrap();
+            *d -= 1;
+            if *d == 0 {
+                ready_q.push(v);
+                ready_q.sort_unstable();
+            }
+        }
+    }
+
+    if order.is_empty() {
+        return (Vec::new(), Vec::new(), 0);
+    }
+
+    let mut by_wave: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    for &u in &order {
+        by_wave.entry(level[u]).or_default().push(u.to_string());
+    }
+    let mut waves = Vec::with_capacity(by_wave.len());
+    let mut max_parallelism = 0usize;
+    for (wave, mut nodes) in by_wave {
+        nodes.sort();
+        max_parallelism = max_parallelism.max(nodes.len());
+        waves.push(ScheduleWave { wave, nodes });
+    }
+
+    let max_lv = level.values().copied().max().unwrap_or(0);
+    let mut critical_path = Vec::new();
+    if let Some((&end, _)) = level
+        .iter()
+        .filter(|(_, &lv)| lv == max_lv)
+        .min_by_key(|(&id, _)| id)
+    {
+        let mut cur = Some(end);
+        while let Some(u) = cur {
+            critical_path.push(u.to_string());
+            cur = best_pred.get(u).copied();
+        }
+        critical_path.reverse();
+    }
+
+    (waves, critical_path, max_parallelism)
+}
+
+/// Pairwise in-memory `git merge-tree --write-tree` conflict matrix across
+/// concurrent same-repo nodes scheduled in the same wave.
+fn detect_cross_conflicts(lives: &[Live], waves: &[ScheduleWave]) -> Vec<ConflictRep> {
+    let by_id: BTreeMap<&str, &Live> = lives.iter().map(|n| (n.id.as_str(), n)).collect();
+    let mut conflicts = Vec::new();
+    for w in waves {
+        for i in 0..w.nodes.len() {
+            let Some(&a) = by_id.get(w.nodes[i].as_str()) else {
+                continue;
+            };
+            if a.kind == "gate" || a.head_sha.is_empty() {
+                continue;
+            }
+            for j in (i + 1)..w.nodes.len() {
+                let Some(&b) = by_id.get(w.nodes[j].as_str()) else {
+                    continue;
+                };
+                if b.kind == "gate" || b.head_sha.is_empty() {
+                    continue;
+                }
+                if a.repo != b.repo || a.dir != b.dir || a.head_sha == b.head_sha {
+                    continue;
+                }
+                let (clean, _tree, files) = gitutil::merge_tree(&a.dir, &a.head_sha, &b.head_sha);
+                if !clean {
+                    conflicts.push(ConflictRep {
+                        a: a.id.clone(),
+                        b: b.id.clone(),
+                        repo: a.repo.clone(),
+                        wave: w.wave,
+                        files,
+                        private: a.private || b.private,
+                    });
+                }
+            }
+        }
+    }
+    conflicts
+}
+
 fn block_lines(n: &Live, rewrites: &[Rewrite], ws: &Workspace) -> Vec<String> {
     let mut lines = Vec::new();
     lines.push(format!(
@@ -2410,5 +2572,87 @@ mod tests {
                 ("a".to_string(), "c".to_string(), "needs".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn wave_schedule_and_pairwise_cross_node_merge_tree_conflict() {
+        let dir = std::env::temp_dir().join(format!(
+            "kitline-cross-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{args:?} {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        run_git(&["init", "-q", "-b", "main"]);
+        run_git(&["config", "user.email", "rgoswami@ieee.org"]);
+        run_git(&["config", "user.name", "Rohit Goswami"]);
+        run_git(&["config", "commit.gpgsign", "false"]);
+        fs::write(dir.join("shared.txt"), "base\n").unwrap();
+        run_git(&["add", "shared.txt"]);
+        run_git(&["commit", "-qm", "base"]);
+
+        // Branch A edits shared.txt -> "branch-a"
+        run_git(&["checkout", "-q", "-b", "feat-a", "main"]);
+        fs::write(dir.join("shared.txt"), "branch-a\n").unwrap();
+        run_git(&["add", "shared.txt"]);
+        run_git(&["commit", "-qm", "feat-a"]);
+        let sha_a = run_git(&["rev-parse", "HEAD"]);
+
+        // Branch B edits shared.txt -> "branch-b" (clean vs main, conflicts with feat-a!)
+        run_git(&["checkout", "-q", "-b", "feat-b", "main"]);
+        fs::write(dir.join("shared.txt"), "branch-b\n").unwrap();
+        run_git(&["add", "shared.txt"]);
+        run_git(&["commit", "-qm", "feat-b"]);
+        let sha_b = run_git(&["rev-parse", "HEAD"]);
+
+        // Branch C touches disjoint.txt and depends on feat-a -> lands in wave 2
+        run_git(&["checkout", "-q", "-b", "feat-c", "main"]);
+        fs::write(dir.join("disjoint.txt"), "only-c\n").unwrap();
+        run_git(&["add", "disjoint.txt"]);
+        run_git(&["commit", "-qm", "feat-c"]);
+        let sha_c = run_git(&["rev-parse", "HEAD"]);
+
+        let mut a = live_at(&dir, &sha_a);
+        a.id = "feat-a".into();
+        a.land = true;
+        let mut b = live_at(&dir, &sha_b);
+        b.id = "feat-b".into();
+        b.land = true;
+        let mut c = live_at(&dir, &sha_c);
+        c.id = "feat-c".into();
+        c.land = true;
+
+        let lives = vec![a, b, c];
+        let edges = vec![("feat-a".into(), "feat-c".into(), "needs".into())];
+        let (waves, cp, max_par) = compute_wave_schedule(&lives, &edges);
+        assert_eq!(waves.len(), 2);
+        assert_eq!(waves[0].nodes, vec!["feat-a", "feat-b"]);
+        assert_eq!(waves[1].nodes, vec!["feat-c"]);
+        assert_eq!(cp, vec!["feat-a", "feat-c"]);
+        assert_eq!(max_par, 2);
+
+        let conflicts = detect_cross_conflicts(&lives, &waves);
+        assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+        assert_eq!(conflicts[0].a, "feat-a");
+        assert_eq!(conflicts[0].b, "feat-b");
+        assert_eq!(conflicts[0].wave, 1);
+        assert!(conflicts[0].files.iter().any(|f| f == "shared.txt"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

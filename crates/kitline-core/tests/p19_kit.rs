@@ -542,3 +542,96 @@ fn kit_make_refuses_a_commit_with_no_change_id() {
         other => panic!("expected a kit refusal, got {other:?}"),
     }
 }
+
+#[test]
+fn kit_diff_classifies_rebased_modified_added_and_provenance_attests_files() {
+    let root = common::Tmp::new();
+    let repo = common::repo(root.path());
+    common::write(&repo.path, "base.txt", "v1\n");
+    common::commit(
+        &repo.path,
+        "base\n",
+        "2020-01-01T00:00:00+0000",
+        "2020-01-01T00:00:00+0000",
+    );
+    let base1 = common::head(&repo.path);
+
+    let cid1 = kitline_core::mint();
+    let cid2 = kitline_core::mint();
+    let cid3 = kitline_core::mint();
+
+    // Series A on base1: commit 1 (cid1) + commit 2 (cid2)
+    common::write(&repo.path, "a.txt", "one\n");
+    common::commit(
+        &repo.path,
+        &format!("first change\n\nKitline-Change: {cid1}\n"),
+        "2020-01-02T00:00:00+0000",
+        "2020-01-02T00:00:00+0000",
+    );
+    common::write(&repo.path, "b.txt", "two\n");
+    common::commit(
+        &repo.path,
+        &format!("second change\n\nKitline-Change: {cid2}\n"),
+        "2020-01-03T00:00:00+0000",
+        "2020-01-03T00:00:00+0000",
+    );
+    let tip_a = common::head(&repo.path);
+    let kit_a = root.path().join("kit-a");
+    kitline_core::kit_pack(&repo.path, &format!("{base1}..{tip_a}"), &kit_a).unwrap();
+
+    // Advance base to base2 (unrelated file), then replay cid1 identically, modify cid2, add cid3.
+    common::git(&repo.path, &["checkout", "-q", "-b", "v2", &base1], &[]);
+    common::write(&repo.path, "upstream.txt", "new upstream\n");
+    common::commit(
+        &repo.path,
+        "upstream advance\n",
+        "2020-01-04T00:00:00+0000",
+        "2020-01-04T00:00:00+0000",
+    );
+    let base2 = common::head(&repo.path);
+
+    common::write(&repo.path, "a.txt", "one\n");
+    common::commit(
+        &repo.path,
+        &format!("first change\n\nKitline-Change: {cid1}\n"),
+        "2020-01-05T00:00:00+0000",
+        "2020-01-05T00:00:00+0000",
+    );
+    common::write(&repo.path, "b.txt", "two-revised\n");
+    common::commit(
+        &repo.path,
+        &format!("second change\n\nKitline-Change: {cid2}\n"),
+        "2020-01-06T00:00:00+0000",
+        "2020-01-06T00:00:00+0000",
+    );
+    common::write(&repo.path, "c.txt", "three\n");
+    common::commit(
+        &repo.path,
+        &format!("third change\n\nKitline-Change: {cid3}\n"),
+        "2020-01-07T00:00:00+0000",
+        "2020-01-07T00:00:00+0000",
+    );
+    let tip_b = common::head(&repo.path);
+    let kit_b = root.path().join("kit-b");
+    kitline_core::kit_pack(&repo.path, &format!("{base2}..{tip_b}"), &kit_b).unwrap();
+
+    let diff = kitline_core::kit_diff(&kit_a, &kit_b).unwrap();
+    assert_eq!(diff.relation, kitline_core::SeriesRelation::Diverged);
+    assert_eq!(diff.items.len(), 3);
+    assert_eq!(
+        diff.items[0].status,
+        kitline_core::PatchStatus::RebasedIdentical
+    );
+    assert_eq!(diff.items[1].status, kitline_core::PatchStatus::Modified);
+    assert_eq!(diff.items[2].status, kitline_core::PatchStatus::Added);
+    let json = diff.render_json();
+    assert!(json.contains("\"rebased-identical\""), "{json}");
+    assert!(json.contains("\"modified\""), "{json}");
+    assert!(json.contains("\"added\""), "{json}");
+
+    let prov = kitline_core::kit_provenance(&kit_b, "https://kitline.test/builder").unwrap();
+    assert!(prov.contains("https://in-toto.io/Statement/v1"), "{prov}");
+    assert!(prov.contains("https://slsa.dev/provenance/v1"), "{prov}");
+    assert!(prov.contains("\"kit.bundle\""), "{prov}");
+    assert!(prov.contains(&cid3.to_string()), "{prov}");
+}
