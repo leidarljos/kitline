@@ -42,9 +42,11 @@ pub fn scan_rev(dir: &Path, rev: &str, metadata_rev: &[String]) -> Vec<Pin> {
         let Some(text) = text else {
             continue;
         };
-        if file == "build.zig.zon" || file.ends_with("/build.zig.zon") {
+        let zon = file == "build.zig.zon" || file.ends_with("/build.zig.zon");
+        let cargo = file == "Cargo.toml" || file.ends_with("/Cargo.toml");
+        if zon {
             scan_zon(&text, &file, &mut out);
-        } else if file == "Cargo.toml" || file.ends_with("/Cargo.toml") {
+        } else if cargo {
             let root = file == "Cargo.toml";
             scan_cargo(&text, &file, root, metadata_rev, &mut out);
         } else if file.ends_with(".wrap") {

@@ -77,6 +77,17 @@ A run file marks nodes that have already merged.
 =--tickets= is optional.
 =--online= is the only switch that may call =git ls-remote=.
 
+* Speed and the git it reads
+
+kitline reads repositories in process with gitoxide: names, objects, the commit graph (shallow boundaries as git draws them), range lists and file listings.
+Trial merges stay with git's merge-ort, one =git merge-tree --stdin= per repository and run.
+A 47-node workspace over six repositories plans in 1.3 s.
+
+| variable | effect |
+|---|---|
+| =KITLINE_GIX=0= | every read through git processes |
+| =KITLINE_GIX_CHECK=1= | git answers every gix read as well; a difference prints on stderr and git's answer is kept |
+
 * Release
 
 A release bump sets =[workspace.package] version= in the root

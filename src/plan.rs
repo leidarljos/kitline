@@ -258,6 +258,7 @@ fn build(cli: &Cli) -> Result<Report, String> {
     };
     let check = ws.publish_check.as_ref().map(|cmd| run_cmd(cmd));
 
+    prefetch(&ws, &ws_dir);
     let mut lives = Vec::new();
     for node in &ws.node {
         lives.push(inspect(node, &ws, &ws_dir)?);
@@ -516,6 +517,76 @@ fn branch_name(branch: &str) -> &str {
     branch.strip_prefix("refs/heads/").unwrap_or(branch)
 }
 
+// The trial merges the plan asks for, run per repository in one git process
+// before the nodes are inspected: each node's head into its base, and every
+// pair of heads in one repository (sibling_notes). A pair missed here is merged
+// on its own when asked for, so this changes the cost, not the answers.
+fn prefetch(ws: &Workspace, ws_dir: &Path) {
+    // repository name, clone, (base, head) per node in workspace order
+    type Heads = Vec<(String, String)>;
+    let mut by_repo: Vec<(String, PathBuf, Heads)> = Vec::new();
+    let mut ranges: Vec<(PathBuf, String, String)> = Vec::new();
+    for node in &ws.node {
+        let repo = node.repo.clone().unwrap_or_else(|| node.id.clone());
+        let rel = node
+            .path
+            .clone()
+            .or_else(|| ws.repos.get(&repo).map(|r| r.path.clone()))
+            .unwrap_or_else(|| repo.clone());
+        let dir = abs_path(ws_dir, &rel);
+        if !dir.exists() || node.gate.is_some() || node.kind.as_deref() == Some("gate") {
+            continue;
+        }
+        let head = node
+            .branch
+            .as_deref()
+            .and_then(|b| gitutil::rev(&dir, b))
+            .unwrap_or_default();
+        let target = node
+            .base
+            .as_deref()
+            .and_then(|b| gitutil::rev(&dir, b))
+            .unwrap_or_default();
+        let base = match &node.base_commit {
+            Some(c) => gitutil::expand(&dir, c),
+            None => target.clone(),
+        };
+        if !base.is_empty() && !head.is_empty() {
+            ranges.push((dir.clone(), base, head.clone()));
+        }
+        match by_repo.iter_mut().find(|(r, d, _)| *r == repo && *d == dir) {
+            Some((_, _, v)) => v.push((target, head)),
+            None => by_repo.push((repo, dir, vec![(target, head)])),
+        }
+    }
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for (d, _, _) in &ranges {
+        if !dirs.contains(d) {
+            dirs.push(d.clone());
+        }
+    }
+    for d in &dirs {
+        let pairs: Vec<(String, String)> = ranges
+            .iter()
+            .filter(|(x, _, _)| x == d)
+            .map(|(_, b, h)| (b.clone(), h.clone()))
+            .collect();
+        gitutil::prefetch_commits(d, &pairs);
+    }
+    for (_, dir, nodes) in &by_repo {
+        let mut pairs: Vec<(String, String)> =
+            nodes.iter().filter(|(t, h)| t != h).cloned().collect();
+        for i in 0..nodes.len() {
+            for j in (i + 1)..nodes.len() {
+                if nodes[i].1 != nodes[j].1 {
+                    pairs.push((nodes[i].1.clone(), nodes[j].1.clone()));
+                }
+            }
+        }
+        gitutil::prefetch_merges(dir, &pairs);
+    }
+}
+
 fn inspect(node: &crate::model::Node, ws: &Workspace, ws_dir: &Path) -> Result<Live, String> {
     let repo = node.repo.clone().unwrap_or_else(|| node.id.clone());
     let rel = node
@@ -738,8 +809,7 @@ fn same_tree_landed(n: &Live) -> bool {
 }
 
 fn tree_on(dir: &Path, target: &str, tree: &str) -> bool {
-    let out = gitutil::git(dir, &["rev-list", "--format=%T", target]);
-    out.stdout.lines().any(|l| l.trim() == tree)
+    gitutil::tree_on(dir, target, tree)
 }
 
 fn pass_refusals(lives: &mut [Live]) {

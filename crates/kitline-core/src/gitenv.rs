@@ -73,7 +73,8 @@ fn apply_mode_with_keys(cmd: &mut Command, mode: Mode, keys: impl IntoIterator<I
     match mode {
         Mode::Hermetic => {
             cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                // GIT_CONFIG_NOSYSTEM keeps the system config out; a GIT_CONFIG_SYSTEM
+                // path is refused by git wrappers that keep a hooks path there.
                 .env("GIT_CONFIG_NOSYSTEM", "1");
         }
         Mode::Operator => {
@@ -162,7 +163,10 @@ mod tests {
         apply_mode(&mut cmd, Mode::Hermetic);
         let env = envs(&cmd);
         assert!(env.contains(&("GIT_CONFIG_GLOBAL".into(), Some("/dev/null".into()))));
-        assert!(env.contains(&("GIT_CONFIG_SYSTEM".into(), Some("/dev/null".into()))));
+        assert!(env.contains(&("GIT_CONFIG_NOSYSTEM".into(), Some("1".into()))));
+        assert!(!env
+            .iter()
+            .any(|(k, v)| k == "GIT_CONFIG_SYSTEM" && v.is_some()));
         assert_eq!(cmd.get_args().count(), 0);
     }
 

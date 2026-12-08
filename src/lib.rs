@@ -1,10 +1,12 @@
 mod emit;
 mod gitutil;
+mod gixview;
 mod kit_cmd;
 mod model;
 mod plan;
 mod scan;
 mod stamp;
+mod store;
 mod triage;
 
 const HELP: &str = "\
