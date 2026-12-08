@@ -1,14 +1,24 @@
 //! Triage phases 1, 2 and 6, plus a landing order.
 //!
 //! Phase 1 inventories every head. Phase 2 grades what is already
-//! upstream with patch-id, cherry and merge-base. Phase 6 records
-//! freshness. The plan lists KEEP, DROP, REBASE, the remaining heads, and
-//! an unrelated head as UNSORTED. Heads that still need a decision are
-//! grouped into stacks: a head whose tip contains another head is stacked
-//! on it. ORDER lists parents first, which is the land sequence.
+//! upstream with patch-id, cherry and merge-base. A rewritten trunk is
+//! the same test again: a non-merge commit ahead of the merge base counts
+//! when its `Kitline-Change` is already on the trunk, or when its subject
+//! has at least six words and that exact line is on the trunk. Phase 6
+//! records freshness. The plan lists KEEP, DROP, REBASE, the remaining
+//! heads, and an unrelated head as UNSORTED. Heads that still need a
+//! decision are grouped into stacks: a head whose tip contains another
+//! head is stacked on it. ORDER lists parents first, which is the land
+//! sequence. Heads with no ancestry parent on the same merge base whose
+//! leading commits are the same or copies (patch-id, or subject when the
+//! content drifted) form one stack too: RUNS names the reference head whose copy
+//! lands first, each copy's own tail, and each drifted position.
 //! Rows use full ref names. Git commands take the commit sha.
+//! Each graded row is appended to `<out>.partial` and removed when the
+//! final plan is written.
 //! `triage verify` re-reads each ref and re-runs each DROP check.
-//! It rejects an ORDER that lists a parent after its child.
+//! It rejects an ORDER that lists a parent after its child, and re-derives
+//! each run in RUNS.
 //! Each cited sha has to peel to a commit, the recorded tip has to
 //! match that ref, and ahead, behind, and the snapshot have to match
 //! the repo. The snapshot covers the heads selected by `#+include`
@@ -16,8 +26,9 @@
 
 use crate::gitutil;
 use clap::Parser;
+use kitline_core::ChangeId;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::Write;
@@ -68,7 +79,18 @@ struct TriageCli {
     /// Heads matching a glob are left out of the plan. The trunk stays.
     #[arg(long = "exclude")]
     exclude: Vec<String>,
-    /// Local path or URL. A local repo is cloned into a private bare store.
+    /// Also drop a head whose tip another head contains. Off by default, so a
+    /// stack keeps its parent as a landing step; on for pruning a pile of
+    /// copies. Two heads at one tip always lose the later name.
+    #[arg(long = "drop-held")]
+    drop_held: bool,
+    /// Emit the TriagePlan as a Cap'n Proto message on stdout (still writes --out).
+    #[arg(long)]
+    capnp: bool,
+    /// Write the TriagePlan as a Cap'n Proto message to this path.
+    #[arg(long)]
+    capnp_out: Option<PathBuf>,
+    /// Local path or URL. Local repos are read in place without mutating objects or refs; remote URLs are cloned bare.
     repo: PathBuf,
 }
 
@@ -95,9 +117,17 @@ struct Head {
 
 struct Ctx<'a> {
     repo: &'a Path,
+    scratch_objects: Option<&'a Path>,
     trunk_ref: &'a [u8],
     trunk_sha: &'a str,
     trunk_tree: &'a str,
+    marks: &'a TrunkMarks,
+}
+
+/// Change ids and subjects reachable from the trunk. Built once per run.
+struct TrunkMarks {
+    ids: HashSet<ChangeId>,
+    subjects: HashSet<String>,
 }
 
 struct Cherry {
@@ -111,7 +141,7 @@ struct Merge {
     conflicts: Vec<String>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Bucket {
     Keep,
     Drop,
@@ -216,14 +246,21 @@ fn finish(result: Result<(), String>) -> i32 {
 
 fn plan(cli: &TriageCli) -> Result<(), String> {
     let repo = locate(&cli.repo)?;
-    require_full_history(&repo)?;
     let scratch = scratch_dir()?;
-    let bare = scratch.path.join("bare.git");
-    clone_bare(&repo, &bare)?;
-    let trunk_ref = trunk_ref(&bare, &cli.trunk, &cli.remote)?;
-    let trunk_sha = trunk_tip(&bare, &cli.trunk, &cli.remote)?;
+    let (work_repo, scratch_objects) = if repo.exists() {
+        require_full_history(&repo)?;
+        let objs = prepare_scratch_objects(&repo, &scratch.path)?;
+        (repo.clone(), Some(objs))
+    } else {
+        let bare = scratch.path.join("bare.git");
+        clone_bare(&repo, &bare)?;
+        require_full_history(&bare)?;
+        (bare, None)
+    };
+    let trunk_ref = trunk_ref(&work_repo, &cli.trunk, &cli.remote)?;
+    let trunk_sha = trunk_tip(&work_repo, &cli.trunk, &cli.remote)?;
     let trunk_tree = git_ok(
-        &bare,
+        &work_repo,
         &[
             "rev-parse",
             "--verify",
@@ -231,25 +268,32 @@ fn plan(cli: &TriageCli) -> Result<(), String> {
             &format!("{trunk_sha}^{{tree}}"),
         ],
     )?;
-    let heads = selected_heads(&bare, &trunk_ref, &cli.include, &cli.exclude)?;
+    let heads = selected_heads(&work_repo, &trunk_ref, &cli.include, &cli.exclude)?;
     if !heads.iter().any(|h| h.name == trunk_ref) {
         return Err(format!("trunk {} is not a head", cli.trunk));
     }
     let snap = snapshot(&heads);
+    let marks = trunk_marks(&work_repo, &trunk_sha)?;
     let ctx = Ctx {
-        repo: &bare,
+        repo: &work_repo,
+        scratch_objects: scratch_objects.as_deref(),
         trunk_ref: &trunk_ref,
         trunk_sha: &trunk_sha,
         trunk_tree: &trunk_tree,
+        marks: &marks,
     };
     let mut rows = Vec::with_capacity(heads.len());
     let mut patches = PatchCache::new();
+    let mut partial = PartialPlan::create(&cli.out)?;
     for head in &heads {
         let short = short_of(&head.name);
         let kept = head.name == trunk_ref || cli.keep.iter().any(|pat| glob_match(pat, short));
-        rows.push(classify(&ctx, head, kept, &mut patches)?);
+        let row = classify(&ctx, head, kept, &mut patches)?;
+        partial.push(&row)?;
+        rows.push(row);
     }
-    let land = land_plan(&bare, &rows)?;
+    drop_contained(&work_repo, &heads, &trunk_ref, cli.drop_held, &mut rows)?;
+    let land = land_plan(&work_repo, &rows, &mut patches)?;
     let mut text = render(
         &repo,
         &cli.trunk,
@@ -262,6 +306,36 @@ fn plan(cli: &TriageCli) -> Result<(), String> {
     )?;
     text.push_str(&land.text);
     write_text(&cli.out, &text)?;
+    partial.finish()?;
+    if cli.capnp || cli.capnp_out.is_some() {
+        let wire = wire_triage_plan(
+            &repo,
+            &cli.trunk,
+            &cli.remote,
+            &trunk_sha,
+            &cli.include,
+            &cli.exclude,
+            &snap,
+            &rows,
+            &land,
+        )?;
+        let bytes = kitline_core::wire::encode_triage_plan(&wire);
+        if let Some(out_path) = &cli.capnp_out {
+            if let Some(parent) = out_path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+            }
+            fs::write(out_path, &bytes).map_err(|e| e.to_string())?;
+        }
+        if cli.capnp {
+            std::io::stdout()
+                .lock()
+                .write_all(&bytes)
+                .map_err(|e| format!("stdout: {e}"))?;
+            return Ok(());
+        }
+    }
     for bucket in [
         Bucket::Keep,
         Bucket::Drop,
@@ -274,6 +348,9 @@ fn plan(cli: &TriageCli) -> Result<(), String> {
     }
     println!("stacks {}", land.stacks);
     println!("order {}", land.order);
+    if land.runs > 0 {
+        println!("runs {}", land.runs);
+    }
     for line in &land.lines {
         println!("{line}");
     }
@@ -281,17 +358,83 @@ fn plan(cli: &TriageCli) -> Result<(), String> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn wire_triage_plan(
+    repo: &Path,
+    trunk: &str,
+    remote: &str,
+    trunk_sha: &str,
+    include: &[String],
+    exclude: &[String],
+    snap: &str,
+    rows: &[Row],
+    land: &Land,
+) -> Result<kitline_core::wire::WireTriagePlan, String> {
+    use kitline_core::wire::{WireTriageBucket, WireTriagePlan, WireTriageRow};
+    let repo_str = repo
+        .to_str()
+        .ok_or_else(|| "repo path is not utf-8".to_string())?;
+    Ok(WireTriagePlan {
+        repo: repo_str.to_string(),
+        trunk: trunk.to_string(),
+        remote: remote.to_string(),
+        trunk_sha: trunk_sha.to_string(),
+        include: include.to_vec(),
+        exclude: exclude.to_vec(),
+        snapshot: snap.to_string(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        rows: rows
+            .iter()
+            .map(|r| WireTriageRow {
+                branch: r.branch.clone(),
+                sha: r.sha.clone(),
+                base: r.base.clone(),
+                ahead: r.ahead,
+                behind: r.behind,
+                author_old: r.author_old.clone(),
+                author_new: r.author_new.clone(),
+                author_new_epoch: r.author_new_epoch,
+                grade: r.grade.clone(),
+                bucket: match r.bucket {
+                    Bucket::Keep => WireTriageBucket::Keep,
+                    Bucket::Drop => WireTriageBucket::Drop,
+                    Bucket::Rebase => WireTriageBucket::Rebase,
+                    Bucket::Rest => WireTriageBucket::Rest,
+                    Bucket::Unsorted => WireTriageBucket::Unsorted,
+                },
+                check: r.check.clone(),
+                evidence: r.evidence.clone(),
+                applies: r.applies.clone(),
+                conflicts: r.conflicts.clone(),
+                dropped: r.dropped.clone(),
+                reason: r.reason.clone(),
+            })
+            .collect(),
+        stacks: land.stacks as u64,
+        order_count: land.order as u64,
+        runs_count: land.runs as u64,
+        order_lines: land.lines.clone(),
+    })
+}
+
 fn verify(path: &Path) -> Result<(), String> {
     let text = fs::read_to_string(path).map_err(|e| format!("bad plan: {e}"))?;
     let plan = parse_plan(&text)?;
-    require_full_history(&plan.repo)?;
     let scratch = scratch_dir()?;
-    let bare = scratch.path.join("bare.git");
-    clone_bare(&plan.repo, &bare)?;
-    let trunk_ref = trunk_ref(&bare, &plan.trunk, &plan.remote)?;
-    let trunk_sha = trunk_tip(&bare, &plan.trunk, &plan.remote)?;
+    let (work_repo, scratch_objects) = if plan.repo.exists() {
+        require_full_history(&plan.repo)?;
+        let objs = prepare_scratch_objects(&plan.repo, &scratch.path)?;
+        (plan.repo.clone(), Some(objs))
+    } else {
+        let bare = scratch.path.join("bare.git");
+        clone_bare(&plan.repo, &bare)?;
+        require_full_history(&bare)?;
+        (bare, None)
+    };
+    let trunk_ref = trunk_ref(&work_repo, &plan.trunk, &plan.remote)?;
+    let trunk_sha = trunk_tip(&work_repo, &plan.trunk, &plan.remote)?;
     let trunk_tree = git_ok(
-        &bare,
+        &work_repo,
         &[
             "rev-parse",
             "--verify",
@@ -299,38 +442,131 @@ fn verify(path: &Path) -> Result<(), String> {
             &format!("{trunk_sha}^{{tree}}"),
         ],
     )?;
+    let marks = trunk_marks(&work_repo, &trunk_sha)?;
     let ctx = Ctx {
-        repo: &bare,
+        repo: &work_repo,
+        scratch_objects: scratch_objects.as_deref(),
         trunk_ref: &trunk_ref,
         trunk_sha: &trunk_sha,
         trunk_tree: &trunk_tree,
+        marks: &marks,
     };
     let mut failed = Vec::new();
     let mut patches = PatchCache::new();
+    let heads = selected_heads(&work_repo, &trunk_ref, &plan.include, &plan.exclude)?;
     for row in &plan.drops {
         if row.grade != row.check || row.check.is_empty() {
             failed.push(format!("drop does not hold: {}", escape_cell(&row.branch)));
             continue;
         }
         let full = head_ref(&row.branch);
-        if !branch_exists(&bare, &full)? {
+        if !branch_exists(&work_repo, &full)? {
             failed.push(format!("drop does not hold: {}", escape_cell(&row.branch)));
             continue;
         }
         // Grade uses the live tip. The sha cell has to name that tip too.
-        let live = live_sha(&bare, &full)?;
-        let holds = check_holds(&ctx, &live, &row.check, &mut patches)?;
+        let live = live_sha(&work_repo, &full)?;
+        let holds = if row.check == "contained" {
+            contained_by(&work_repo, &heads, &trunk_ref, &full, &live)?.is_some()
+        } else {
+            check_holds(&ctx, &live, &row.check, &mut patches)?
+        };
         if !holds {
             failed.push(format!("drop does not hold: {}", escape_cell(&row.branch)));
         }
     }
-    order_holds(&bare, &text, &mut failed)?;
-    repo_holds(&bare, &trunk_ref, &trunk_sha, &plan, &mut failed)?;
+    order_holds(&work_repo, &text, &mut failed)?;
+    runs_hold(&work_repo, &trunk_sha, &text, &mut patches, &mut failed)?;
+    repo_holds(&work_repo, &trunk_ref, &trunk_sha, &plan, &mut failed)?;
     if failed.is_empty() {
         Ok(())
     } else {
         Err(failed.join("\n"))
     }
+}
+
+/// Drop a head that another selected head already holds, so a pile of
+/// branches loses the names that add nothing. Two heads at one tip always
+/// lose the name that sorts later (`same tip as`), so one of them stays.
+/// With `strict` (`--drop-held`), a head whose tip another head's tip has as
+/// an ancestor drops too (`contained in`); without it a stack keeps its parent. The trunk does not count as a holder: a head
+/// the trunk holds is already `ancestor`. Kept and dropped rows are left.
+fn drop_contained(
+    repo: &Path,
+    heads: &[Head],
+    trunk_ref: &[u8],
+    strict: bool,
+    rows: &mut [Row],
+) -> Result<(), String> {
+    let trunk_short = short_of(trunk_ref).to_vec();
+    for row in rows.iter_mut() {
+        if matches!(row.bucket, Bucket::Keep | Bucket::Drop) {
+            continue;
+        }
+        // The trunk under another remote, or as a local head, is the trunk.
+        if short_of(&row.branch) == trunk_short.as_slice() {
+            continue;
+        }
+        let Some(other) = contained_by(repo, heads, trunk_ref, &row.branch, &row.sha)? else {
+            continue;
+        };
+        if other.sha != row.sha && !strict {
+            continue;
+        }
+        let kind = if other.sha == row.sha {
+            "same tip as"
+        } else {
+            "contained in"
+        };
+        row.grade = "contained".to_string();
+        row.bucket = Bucket::Drop;
+        row.check = "contained".to_string();
+        row.evidence = format!(
+            "{kind} {} {}",
+            escape_cell(short_of(&other.name)),
+            other.sha
+        );
+        row.reason = "held by another head".to_string();
+    }
+    Ok(())
+}
+
+/// The selected head that holds `sha`, other than `name` and the trunk: a
+/// head whose tip strictly contains it first, else a head at the same tip
+/// whose name sorts first. One `for-each-ref --contains` per call.
+fn contained_by<'h>(
+    repo: &Path,
+    heads: &'h [Head],
+    trunk_ref: &[u8],
+    name: &[u8],
+    sha: &str,
+) -> Result<Option<&'h Head>, String> {
+    let listed = git_ok(
+        repo,
+        &[
+            "for-each-ref",
+            "--contains",
+            sha,
+            "--format=%(refname)",
+            "refs/heads",
+            "refs/remotes",
+        ],
+    )?;
+    let holders: HashSet<&[u8]> = listed.lines().map(str::as_bytes).collect();
+    let mut same: Option<&Head> = None;
+    for other in heads {
+        if other.name == name || other.name == trunk_ref || !holders.contains(other.name.as_slice())
+        {
+            continue;
+        }
+        if other.sha != sha {
+            return Ok(Some(other));
+        }
+        if other.name.as_slice() < name && same.is_none() {
+            same = Some(other);
+        }
+    }
+    Ok(same)
 }
 
 fn check_holds(
@@ -339,7 +575,7 @@ fn check_holds(
     check: &str,
     patches: &mut PatchCache,
 ) -> Result<bool, String> {
-    let merge = merge_outcome(ctx.repo, ctx.trunk_sha, sha)?;
+    let merge = merge_outcome(ctx.repo, ctx.scratch_objects, ctx.trunk_sha, sha)?;
     let noop = merge.clean && merge.tree == ctx.trunk_tree;
     match check {
         "ancestor" => Ok(gitutil::is_ancestor(ctx.repo, sha, ctx.trunk_sha)),
@@ -356,6 +592,7 @@ fn check_holds(
             Ok(hit.is_some() && noop)
         }
         "no-op" => Ok(noop),
+        "change-id" | "subject" => rewritten_holds(ctx, sha, check),
         _ => Ok(false),
     }
 }
@@ -397,7 +634,7 @@ fn classify(
             reason: "unrelated".to_string(),
         });
     };
-    let merge = merge_outcome(ctx.repo, ctx.trunk_sha, &head.sha)?;
+    let merge = merge_outcome(ctx.repo, ctx.scratch_objects, ctx.trunk_sha, &head.sha)?;
     let applies = if merge.clean { "yes" } else { "no" };
     let conflicts = join_list(&merge.conflicts);
     let noop = merge.clean && merge.tree == ctx.trunk_tree;
@@ -514,27 +751,52 @@ fn decide(
             "squash-equal without no-op",
         ));
     }
+    let note = match rewritten_for(ctx, base, &head.sha)? {
+        Rewritten::Drop(decision) => return Ok(decision),
+        Rewritten::Partial(text) => Some(text),
+        Rewritten::None => None,
+    };
+    Ok(with_note(
+        open_decision(noop, merge, some_up, some_new, &cherries),
+        note,
+    ))
+}
+
+fn open_decision(
+    noop: bool,
+    merge: &Merge,
+    some_up: bool,
+    some_new: bool,
+    cherries: &[Cherry],
+) -> Decision {
     if noop {
-        return Ok(drop_of(
+        return drop_of(
             "no-op",
             format!("merge-tree {}", merge.tree),
             "merge-tree equals trunk",
-        ));
+        );
     }
     if some_up && some_new {
-        return Ok(Decision {
+        return Decision {
             grade: "partial".to_string(),
             bucket: Bucket::Rebase,
             check: String::new(),
             evidence: String::new(),
-            dropped: sha_list(&cherries, true),
+            dropped: sha_list(cherries, true),
             reason: "partial upstream",
-        });
+        };
     }
     if !merge.clean {
-        return Ok(plain("open", Bucket::Rebase, "does not apply"));
+        return plain("open", Bucket::Rebase, "does not apply");
     }
-    Ok(plain("open", Bucket::Rest, "applies"))
+    plain("open", Bucket::Rest, "applies")
+}
+
+fn with_note(mut decision: Decision, note: Option<String>) -> Decision {
+    if let Some(text) = note {
+        decision.evidence = text;
+    }
+    decision
 }
 
 fn sha_list(cherries: &[Cherry], upstream: bool) -> String {
@@ -1457,7 +1719,12 @@ fn patch_id(repo: &Path, from: &str, to: &str) -> Result<Option<String>, String>
     let diff = git_bytes(
         repo,
         &[
+            "-c",
+            "core.quotePath=true",
             "diff",
+            "--find-renames",
+            "--no-ext-diff",
+            "--no-textconv",
             "--no-color",
             "--binary",
             "--full-index",
@@ -1487,8 +1754,13 @@ fn patch_id(repo: &Path, from: &str, to: &str) -> Result<Option<String>, String>
     Ok(Some(hex.to_string()))
 }
 
-fn merge_outcome(repo: &Path, trunk: &str, branch: &str) -> Result<Merge, String> {
-    let (clean, tree, conflicts) = gitutil::merge_tree(repo, trunk, branch);
+fn merge_outcome(
+    repo: &Path,
+    scratch_objects: Option<&Path>,
+    trunk: &str,
+    branch: &str,
+) -> Result<Merge, String> {
+    let (clean, tree, conflicts) = gitutil::merge_tree_in(repo, scratch_objects, trunk, branch);
     if clean && tree.len() != 40 {
         return Err(format!("merge-tree {branch}"));
     }
@@ -1497,6 +1769,23 @@ fn merge_outcome(repo: &Path, trunk: &str, branch: &str) -> Result<Merge, String
         tree,
         conflicts,
     })
+}
+
+/// Create a private scratch object directory backed by `repo`'s objects via
+/// `info/alternates` so `git merge-tree --write-tree` never mutates `repo`.
+fn prepare_scratch_objects(repo: &Path, scratch_root: &Path) -> Result<PathBuf, String> {
+    let src_objects = objects_path(repo)?;
+    let bytes = src_objects.as_os_str().as_bytes();
+    if bytes.contains(&b'\n') || bytes.contains(&b'\r') {
+        return Err("objects path contains a newline".into());
+    }
+    let dir = scratch_root.join("objects");
+    let info = dir.join("info");
+    fs::create_dir_all(&info).map_err(|e| format!("scratch objects: {e}"))?;
+    let mut alt = bytes.to_vec();
+    alt.push(b'\n');
+    fs::write(info.join("alternates"), alt).map_err(|e| format!("scratch alternates: {e}"))?;
+    Ok(dir)
 }
 
 fn branch_exists(repo: &Path, branch: &[u8]) -> Result<bool, String> {
@@ -1544,6 +1833,7 @@ fn locate(repo: &Path) -> Result<PathBuf, String> {
 }
 
 fn clone_bare(src: &Path, dst: &Path) -> Result<(), String> {
+    refuse_tight_disk(src, clone_temp(dst))?;
     let src = src
         .to_str()
         .ok_or_else(|| "repo path is not utf-8".to_string())?;
@@ -1628,28 +1918,44 @@ fn require_full_history(repo: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// The refs `--trunk` may name, most specific first: a full ref, a local
+/// branch, the branch on `remote`, and `<remote>/<branch>` as typed.
+fn trunk_candidates(trunk: &str, remote: &str) -> Vec<String> {
+    if trunk.starts_with("refs/") {
+        return vec![trunk.to_string()];
+    }
+    let mut refs = vec![
+        format!("refs/heads/{trunk}"),
+        format!("refs/remotes/{remote}/{trunk}"),
+    ];
+    if let Some(branch) = trunk.strip_prefix(&format!("{remote}/")) {
+        if !branch.is_empty() {
+            refs.push(format!("refs/remotes/{remote}/{branch}"));
+        }
+    }
+    refs.dedup();
+    refs
+}
+
+fn trunk_not_found(trunk: &str, tried: &[String]) -> String {
+    format!("trunk {trunk} is not a head (tried {})", tried.join(", "))
+}
+
 fn trunk_ref(repo: &Path, trunk: &str, remote: &str) -> Result<Vec<u8>, String> {
-    let local = format!("refs/heads/{trunk}");
-    if verify_ref(repo, &local).is_some() {
-        return Ok(local.into_bytes());
-    }
-    let via = format!("refs/remotes/{remote}/{trunk}");
-    if verify_ref(repo, &via).is_some() {
-        return Ok(via.into_bytes());
-    }
-    Err(format!("trunk {trunk} is not a head"))
+    let tried = trunk_candidates(trunk, remote);
+    tried
+        .iter()
+        .find(|spec| verify_ref(repo, spec).is_some())
+        .map(|spec| spec.clone().into_bytes())
+        .ok_or_else(|| trunk_not_found(trunk, &tried))
 }
 
 fn trunk_tip(repo: &Path, trunk: &str, remote: &str) -> Result<String, String> {
-    let local = format!("refs/heads/{trunk}");
-    if let Some(sha) = verify_ref(repo, &local) {
-        return Ok(sha);
-    }
-    let via = format!("refs/remotes/{remote}/{trunk}");
-    if let Some(sha) = verify_ref(repo, &via) {
-        return Ok(sha);
-    }
-    Err(format!("trunk {trunk} is not a head"))
+    let tried = trunk_candidates(trunk, remote);
+    tried
+        .iter()
+        .find_map(|spec| verify_ref(repo, spec))
+        .ok_or_else(|| trunk_not_found(trunk, &tried))
 }
 
 fn verify_ref(repo: &Path, spec: &str) -> Option<String> {
@@ -1705,19 +2011,8 @@ fn git_stdin(args: &[&str], stdin: &[u8]) -> Result<Out, String> {
 
 fn command() -> Command {
     let mut cmd = Command::new("git");
-    cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
-        // GIT_CONFIG_NOSYSTEM keeps the system config out; a GIT_CONFIG_SYSTEM
-        // path is refused by git wrappers that keep a hooks path there.
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_COUNT", "0")
-        .env("LC_ALL", "C")
-        .env("TZ", "UTC")
-        .env("GIT_PAGER", "cat")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .stdin(Stdio::null())
+    kitline_core::gitenv::configure(&mut cmd);
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     cmd
@@ -1789,6 +2084,7 @@ struct Land {
     lines: Vec<String>,
     stacks: usize,
     order: usize,
+    runs: usize,
 }
 
 fn land_candidate(row: &Row) -> bool {
@@ -1807,7 +2103,11 @@ fn land_verb(row: &Row) -> &'static str {
 /// Parents first. Graphite's `gt log short` lists the tip first; this list
 /// is that sequence reversed, the same direction as the parent-before-child
 /// tree `git machete discover` prints.
-fn land_plan(repo: &Path, rows: &[Row]) -> Result<Land, String> {
+///
+/// Heads with no ancestry parent that start from the same merge base with
+/// copies of the same commits are one stack too: the head that lands first
+/// is the reference and every copy is stacked on it. RUNS names the run.
+fn land_plan(repo: &Path, rows: &[Row], patches: &mut PatchCache) -> Result<Land, String> {
     let cands: Vec<usize> = rows
         .iter()
         .enumerate()
@@ -1820,6 +2120,7 @@ fn land_plan(repo: &Path, rows: &[Row]) -> Result<Land, String> {
             lines: Vec::new(),
             stacks: 0,
             order: 0,
+            runs: 0,
         });
     }
     let mut shas: Vec<String> = cands.iter().map(|&i| rows[i].sha.clone()).collect();
@@ -1847,6 +2148,16 @@ fn land_plan(repo: &Path, rows: &[Row]) -> Result<Land, String> {
             (rank, rows[i].author_new_epoch, rows[i].branch.clone())
         })
         .collect();
+    let runs = find_runs(repo, rows, &cands, &imm, &keys, patches)?;
+    let mut notes = vec![String::new(); cands.len()];
+    for run in &runs {
+        let reference = escape_cell(&rows[cands[run.reference]].branch);
+        for copy in &run.copies {
+            // A copy had no ancestry parent, so the reference is its only one.
+            imm[copy.local].push(run.reference);
+            notes[copy.local] = format!(" shares {} with {reference}", copy.shares);
+        }
+    }
     for group in &mut imm {
         group.sort_by(|&a, &b| keys[a].cmp(&keys[b]).then(a.cmp(&b)));
         group.dedup();
@@ -1862,13 +2173,18 @@ fn land_plan(repo: &Path, rows: &[Row]) -> Result<Land, String> {
                 &imm[local],
                 rows,
                 &cands,
+                &notes[local],
             )
         })
         .collect::<Vec<_>>();
-    let (tree, stacks) = stack_tree(rows, &cands, &imm, &order, &number);
+    let (tree, stacks) = stack_tree(rows, &cands, &imm, &order, &number, &notes);
     let mut text = String::new();
     text.push_str(&format!("#+stacks: {stacks}\n"));
-    text.push_str(&format!("#+order: {}\n\n", lines.len()));
+    text.push_str(&format!("#+order: {}\n", lines.len()));
+    if !runs.is_empty() {
+        text.push_str(&format!("#+runs: {}\n", runs.len()));
+    }
+    text.push('\n');
     text.push_str("* STACKS\n\n");
     text.push_str(&tree);
     if !tree.ends_with('\n') {
@@ -1881,15 +2197,26 @@ fn land_plan(repo: &Path, rows: &[Row]) -> Result<Land, String> {
         text.push('\n');
     }
     text.push('\n');
+    if !runs.is_empty() {
+        text.push_str(&runs_text(rows, &cands, &runs));
+    }
     Ok(Land {
         text,
         order: lines.len(),
         stacks,
         lines,
+        runs: runs.len(),
     })
 }
 
-fn step_text(n: usize, row: &Row, parents: &[usize], rows: &[Row], cands: &[usize]) -> String {
+fn step_text(
+    n: usize,
+    row: &Row,
+    parents: &[usize],
+    rows: &[Row],
+    cands: &[usize],
+    note: &str,
+) -> String {
     let also = if parents.len() < 2 {
         String::new()
     } else {
@@ -1900,7 +2227,11 @@ fn step_text(n: usize, row: &Row, parents: &[usize], rows: &[Row], cands: &[usiz
             .join(" ");
         format!(" also {rest}")
     };
-    format!("{n}. {} {}{also}", land_verb(row), escape_cell(&row.branch))
+    format!(
+        "{n}. {} {}{also}{note}",
+        land_verb(row),
+        escape_cell(&row.branch)
+    )
 }
 
 fn parent_map(repo: &Path, shas: &[String]) -> Result<HashMap<String, Vec<String>>, String> {
@@ -2037,6 +2368,7 @@ fn stack_tree(
     imm: &[Vec<usize>],
     order: &[usize],
     number: &[usize],
+    notes: &[String],
 ) -> (String, usize) {
     let n = cands.len();
     let mut children = vec![Vec::new(); n];
@@ -2063,6 +2395,7 @@ fn stack_tree(
             imm,
             &children,
             number,
+            notes,
             &mut printed,
             &mut buf,
             &mut stacks,
@@ -2078,6 +2411,7 @@ fn stack_tree(
                 imm,
                 &children,
                 number,
+                notes,
                 &mut printed,
                 &mut buf,
                 &mut stacks,
@@ -2096,6 +2430,7 @@ fn emit_stack(
     imm: &[Vec<usize>],
     children: &[Vec<usize>],
     number: &[usize],
+    notes: &[String],
     printed: &mut HashSet<usize>,
     buf: &mut String,
     stacks: &mut usize,
@@ -2106,7 +2441,14 @@ fn emit_stack(
     if depth == 0 {
         *stacks += 1;
     }
-    let text = step_text(number[local], &rows[cands[local]], &imm[local], rows, cands);
+    let text = step_text(
+        number[local],
+        &rows[cands[local]],
+        &imm[local],
+        rows,
+        cands,
+        &notes[local],
+    );
     buf.push_str(&"  ".repeat(depth));
     buf.push_str("- ");
     buf.push_str(&text);
@@ -2120,11 +2462,873 @@ fn emit_stack(
             imm,
             children,
             number,
+            notes,
             printed,
             buf,
             stacks,
         );
     }
+}
+
+/// A first-parent commit ahead of a merge base.
+struct Leading {
+    sha: String,
+    subject: String,
+}
+
+/// One position of a shared run where the copies differ in content but keep
+/// the same subject. `pos` counts from 1 at the merge base.
+#[derive(Debug, PartialEq, Eq)]
+struct Drift {
+    pos: usize,
+    reference: String,
+    copy: String,
+    subject: String,
+}
+
+/// A head whose leading commits copy the reference's. `shares` counts the
+/// commits of the run this head carries, `last` is its copy of the last
+/// one, and `tail` counts its own commits after the run.
+struct RunCopy {
+    local: usize,
+    shares: usize,
+    last: String,
+    tail: usize,
+    drifted: Vec<Drift>,
+}
+
+/// Heads cut from rewritten copies of one run of commits on one merge base.
+/// The reference is the head that lands first; `shares` is the longest run
+/// any copy shares with it.
+struct Run {
+    reference: usize,
+    base: String,
+    shares: usize,
+    last: String,
+    tail: usize,
+    copies: Vec<RunCopy>,
+}
+
+/// Group heads with no ancestry parent whose leading commits are copies of
+/// each other. Only heads on the same merge base compare, in landing order,
+/// and each head joins at most one run: the first reference it matches.
+/// A head with an ancestry parent stays where ancestry put it.
+fn find_runs(
+    repo: &Path,
+    rows: &[Row],
+    cands: &[usize],
+    imm: &[Vec<usize>],
+    keys: &[(u8, i64, Vec<u8>)],
+    patches: &mut PatchCache,
+) -> Result<Vec<Run>, String> {
+    let mut by_base: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (local, parents) in imm.iter().enumerate() {
+        let row = &rows[cands[local]];
+        if parents.is_empty() && !row.base.is_empty() {
+            by_base.entry(row.base.as_str()).or_default().push(local);
+        }
+    }
+    let mut runs = Vec::new();
+    for (base, mut group) in by_base {
+        if group.len() < 2 {
+            continue;
+        }
+        group.sort_by(|&a, &b| keys[a].cmp(&keys[b]).then(a.cmp(&b)));
+        let mut lead = Vec::with_capacity(group.len());
+        for &local in &group {
+            lead.push(leading(repo, base, &rows[cands[local]].sha)?);
+        }
+        let mut taken = vec![false; group.len()];
+        for i in 0..group.len() {
+            if taken[i] {
+                continue;
+            }
+            let mut copies = Vec::new();
+            for j in (i + 1)..group.len() {
+                if taken[j] {
+                    continue;
+                }
+                let Some((shares, drifted)) = shared_run(repo, &lead[i], &lead[j], patches)? else {
+                    continue;
+                };
+                taken[j] = true;
+                copies.push(RunCopy {
+                    local: group[j],
+                    shares,
+                    last: lead[j][shares - 1].sha.clone(),
+                    tail: lead[j].len() - shares,
+                    drifted,
+                });
+            }
+            let Some(shares) = copies.iter().map(|c| c.shares).max() else {
+                continue;
+            };
+            taken[i] = true;
+            runs.push(Run {
+                reference: group[i],
+                base: base.to_string(),
+                shares,
+                last: lead[i][shares - 1].sha.clone(),
+                tail: lead[i].len() - shares,
+                copies,
+            });
+        }
+    }
+    Ok(runs)
+}
+
+/// First-parent commits of `base..tip`, oldest first.
+fn leading(repo: &Path, base: &str, tip: &str) -> Result<Vec<Leading>, String> {
+    let range = format!("{base}..{tip}");
+    let out = git_bytes(
+        repo,
+        &[
+            "log",
+            "--reverse",
+            "--first-parent",
+            "--format=%H %s",
+            "--end-of-options",
+            &range,
+        ],
+    )?;
+    if out.status != 0 {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("log {range}: {}", err.trim()));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut commits = Vec::new();
+    for line in text.lines().filter(|l| !l.is_empty()) {
+        let (sha, subject) = line.split_once(' ').unwrap_or((line, ""));
+        if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("log {range}: {line}"));
+        }
+        commits.push(Leading {
+            sha: sha.to_string(),
+            subject: subject.to_string(),
+        });
+    }
+    Ok(commits)
+}
+
+/// Length of the leading run two heads share, and where it drifted. A
+/// position belongs to the run when both commits have the same patch-id, or
+/// the same non-empty subject (drifted). The run stops at the first position
+/// that is neither. The same commit is patch-equal to itself, so two heads
+/// forked from a commit no head sits on share their common commits as a run;
+/// ancestry alone does not stack them because neither tip holds the other.
+/// A run with no patch-equal commit is a subject coincidence, not a run.
+fn shared_run(
+    repo: &Path,
+    reference: &[Leading],
+    copy: &[Leading],
+    patches: &mut PatchCache,
+) -> Result<Option<(usize, Vec<Drift>)>, String> {
+    let mut shares = 0usize;
+    let mut equal = 0usize;
+    let mut drifted = Vec::new();
+    for (a, b) in reference.iter().zip(copy) {
+        let pa = commit_patch(repo, &a.sha, patches)?;
+        let pb = commit_patch(repo, &b.sha, patches)?;
+        if pa.is_some() && pa == pb {
+            equal += 1;
+        } else if !a.subject.is_empty() && a.subject == b.subject {
+            drifted.push(Drift {
+                pos: shares + 1,
+                reference: a.sha.clone(),
+                copy: b.sha.clone(),
+                subject: a.subject.clone(),
+            });
+        } else {
+            break;
+        }
+        shares += 1;
+    }
+    if equal == 0 {
+        return Ok(None);
+    }
+    Ok(Some((shares, drifted)))
+}
+
+/// One run per top-level item: the reference with its copy of the run and
+/// its own tail, then each copy, then each drifted position under its copy.
+fn runs_text(rows: &[Row], cands: &[usize], runs: &[Run]) -> String {
+    let mut text = String::from("* RUNS\n\n");
+    for run in runs {
+        text.push_str(&format!(
+            "- run {} base {} shares {} last {} tail {}\n",
+            escape_cell(&rows[cands[run.reference]].branch),
+            run.base,
+            run.shares,
+            run.last,
+            run.tail
+        ));
+        for copy in &run.copies {
+            text.push_str(&format!(
+                "  - copy {} shares {} last {} tail {}\n",
+                escape_cell(&rows[cands[copy.local]].branch),
+                copy.shares,
+                copy.last,
+                copy.tail
+            ));
+            for drift in &copy.drifted {
+                text.push_str(&format!(
+                    "    - drifted {} {} {} {}\n",
+                    drift.pos,
+                    drift.reference,
+                    drift.copy,
+                    escape_cell(drift.subject.as_bytes())
+                ));
+            }
+        }
+    }
+    text.push('\n');
+    text
+}
+
+/// A RUNS item as the plan states it.
+struct RunClaim {
+    reference: Vec<u8>,
+    base: String,
+    shares: String,
+    last: String,
+    tail: String,
+    copies: Vec<CopyClaim>,
+}
+
+struct CopyClaim {
+    branch: Vec<u8>,
+    shares: String,
+    last: String,
+    tail: String,
+    drifted: Vec<(String, String, String)>,
+}
+
+/// `key value` pairs after the leading words of a RUNS line.
+fn run_fields(line: &str, lead: usize) -> HashMap<String, String> {
+    let words: Vec<&str> = line.split(' ').filter(|w| !w.is_empty()).collect();
+    let mut map = HashMap::new();
+    let mut i = lead;
+    while i + 1 < words.len() {
+        map.insert(words[i].to_string(), words[i + 1].to_string());
+        i += 2;
+    }
+    map
+}
+
+fn parse_runs(text: &str) -> Result<Vec<RunClaim>, String> {
+    let mut section = String::new();
+    let mut runs: Vec<RunClaim> = Vec::new();
+    for line in text.lines() {
+        if let Some(title) = line.strip_prefix("* ") {
+            section = title.trim().to_string();
+            continue;
+        }
+        if section != "RUNS" || line.is_empty() {
+            continue;
+        }
+        let field =
+            |map: &HashMap<String, String>, key: &str| map.get(key).cloned().unwrap_or_default();
+        if let Some(rest) = line.strip_prefix("- run ") {
+            let branch = rest.split(' ').next().unwrap_or("");
+            let map = run_fields(rest, 1);
+            runs.push(RunClaim {
+                reference: unescape_cell(branch)?,
+                base: field(&map, "base"),
+                shares: field(&map, "shares"),
+                last: field(&map, "last"),
+                tail: field(&map, "tail"),
+                copies: Vec::new(),
+            });
+        } else if let Some(rest) = line.strip_prefix("  - copy ") {
+            let run = runs
+                .last_mut()
+                .ok_or_else(|| "RUNS copy has no run".to_string())?;
+            let branch = rest.split(' ').next().unwrap_or("");
+            let map = run_fields(rest, 1);
+            run.copies.push(CopyClaim {
+                branch: unescape_cell(branch)?,
+                shares: field(&map, "shares"),
+                last: field(&map, "last"),
+                tail: field(&map, "tail"),
+                drifted: Vec::new(),
+            });
+        } else if let Some(rest) = line.strip_prefix("    - drifted ") {
+            let copy = runs
+                .last_mut()
+                .and_then(|run| run.copies.last_mut())
+                .ok_or_else(|| "RUNS drifted line has no copy".to_string())?;
+            // The subject is last and is only for the reader.
+            let mut words = rest.splitn(4, ' ');
+            let pos = words.next().unwrap_or("").to_string();
+            let reference = words.next().unwrap_or("").to_string();
+            let theirs = words.next().unwrap_or("").to_string();
+            copy.drifted.push((pos, reference, theirs));
+        } else {
+            return Err(format!("RUNS line not understood: {line}"));
+        }
+    }
+    Ok(runs)
+}
+
+/// Re-derive every run the plan states against the live heads: each head
+/// still sits on the stated merge base, each copy still shares the stated
+/// number of commits with the reference and drifts at the stated positions,
+/// the last and tail cells match, and ORDER lists the reference first.
+fn runs_hold(
+    repo: &Path,
+    trunk_sha: &str,
+    text: &str,
+    patches: &mut PatchCache,
+    failed: &mut Vec<String>,
+) -> Result<(), String> {
+    let claims = parse_runs(text)?;
+    if claims.is_empty() {
+        return Ok(());
+    }
+    let order = parse_order(text)?;
+    let place = |branch: &[u8]| order.iter().position(|b| b.as_slice() == branch);
+    for claim in &claims {
+        let name = escape_cell(&claim.reference);
+        let Some(reference) = run_head(repo, trunk_sha, &claim.reference, &claim.base)? else {
+            failed.push(format!("run does not hold: {name}"));
+            continue;
+        };
+        let mut longest = 0usize;
+        for copy in &claim.copies {
+            let copy_name = escape_cell(&copy.branch);
+            let Some(theirs) = run_head(repo, trunk_sha, &copy.branch, &claim.base)? else {
+                failed.push(format!("run does not hold: {copy_name}"));
+                continue;
+            };
+            let Some((shares, drifted)) = shared_run(repo, &reference, &theirs, patches)? else {
+                failed.push(format!("run does not hold: {copy_name}"));
+                continue;
+            };
+            longest = longest.max(shares);
+            let got: Vec<(String, String, String)> = drifted
+                .into_iter()
+                .map(|d| (d.pos.to_string(), d.reference, d.copy))
+                .collect();
+            let holds = same_count(&copy.shares, shares as u64)
+                && copy.last == theirs[shares - 1].sha
+                && same_count(&copy.tail, (theirs.len() - shares) as u64)
+                && copy.drifted == got;
+            if !holds {
+                failed.push(format!("run does not hold: {copy_name}"));
+            }
+            if let (Some(at_ref), Some(at_copy)) = (place(&claim.reference), place(&copy.branch)) {
+                if at_copy < at_ref {
+                    failed.push(format!("order puts {name} after {copy_name}"));
+                }
+            }
+        }
+        let holds = longest > 0
+            && same_count(&claim.shares, longest as u64)
+            && claim.last == reference[longest - 1].sha
+            && same_count(&claim.tail, (reference.len() - longest) as u64);
+        if !holds {
+            failed.push(format!("run does not hold: {name}"));
+        }
+    }
+    Ok(())
+}
+
+/// The leading commits of a head that still sits on `base`, or `None`.
+fn run_head(
+    repo: &Path,
+    trunk_sha: &str,
+    branch: &[u8],
+    base: &str,
+) -> Result<Option<Vec<Leading>>, String> {
+    let full = head_ref(branch);
+    if !branch_exists(repo, &full)? {
+        return Ok(None);
+    }
+    let tip = live_sha(repo, &full)?;
+    if merge_base(repo, trunk_sha, &tip)?.as_deref() != Some(base) {
+        return Ok(None);
+    }
+    Ok(Some(leading(repo, base, &tip)?))
+}
+
+/// A subject shorter than this is too generic to treat as the same change.
+const MIN_SUBJECT_WORDS: usize = 6;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Upstream {
+    Change,
+    Subject,
+    None,
+}
+
+enum Rewritten {
+    Drop(Decision),
+    Partial(String),
+    None,
+}
+
+struct Logged {
+    sha: String,
+    subject: String,
+    message: String,
+    broken: bool,
+}
+
+fn rewritten_holds(ctx: &Ctx<'_>, sha: &str, check: &str) -> Result<bool, String> {
+    let Some(base) = merge_base(ctx.repo, ctx.trunk_sha, sha)? else {
+        return Ok(false);
+    };
+    match rewritten_for(ctx, &base, sha)? {
+        Rewritten::Drop(decision) => Ok(decision.grade == check),
+        _ => Ok(false),
+    }
+}
+
+/// Change-id first, then a long subject. One log of `base..tip`, merges omitted.
+fn rewritten_for(ctx: &Ctx<'_>, base: &str, sha: &str) -> Result<Rewritten, String> {
+    let range = format!("{base}..{sha}");
+    let logged = git_log(ctx.repo, true, &range)?;
+    let mut by_change = 0usize;
+    let mut by_subject = 0usize;
+    for commit in &logged {
+        match commit_upstream(commit, ctx.marks)? {
+            Upstream::Change => by_change += 1,
+            Upstream::Subject => by_subject += 1,
+            Upstream::None => {}
+        }
+    }
+    Ok(verdict(by_change, by_subject, logged.len()))
+}
+
+fn verdict(by_change: usize, by_subject: usize, n: usize) -> Rewritten {
+    let matched = by_change + by_subject;
+    if n == 0 || matched == 0 {
+        return Rewritten::None;
+    }
+    if matched < n {
+        return Rewritten::Partial(format!("{matched} of {n} upstream by change-id/subject"));
+    }
+    if by_subject == 0 {
+        return Rewritten::Drop(drop_of(
+            "change-id",
+            matched.to_string(),
+            "change-id on trunk",
+        ));
+    }
+    Rewritten::Drop(drop_of(
+        "subject",
+        matched.to_string(),
+        "subject on trunk (rewritten)",
+    ))
+}
+
+fn commit_upstream(commit: &Logged, marks: &TrunkMarks) -> Result<Upstream, String> {
+    if commit.broken {
+        return Ok(Upstream::None);
+    }
+    let on_id = match message_change(&commit.message) {
+        Ok(Some(id)) => marks.ids.contains(&id),
+        Ok(None) => false,
+        Err(err) => return Err(format!("{err} ({})", commit.sha)),
+    };
+    let on_subject = marks.subjects.contains(&commit.subject);
+    Ok(kind_of(on_id, &commit.subject, on_subject))
+}
+
+fn kind_of(change_on_trunk: bool, subject: &str, subject_on_trunk: bool) -> Upstream {
+    if change_on_trunk {
+        Upstream::Change
+    } else if subject_on_trunk && subject_words(subject) >= MIN_SUBJECT_WORDS {
+        Upstream::Subject
+    } else {
+        Upstream::None
+    }
+}
+
+fn subject_words(subject: &str) -> usize {
+    subject.split_whitespace().count()
+}
+
+fn message_change(message: &str) -> Result<Option<ChangeId>, String> {
+    if !message.to_ascii_lowercase().contains("kitline-change:") {
+        return Ok(None);
+    }
+    kitline_core::read(message).map_err(|err| err.to_string())
+}
+
+fn trunk_marks(repo: &Path, trunk: &str) -> Result<TrunkMarks, String> {
+    let logged = git_log(repo, false, trunk)?;
+    let mut ids = HashSet::new();
+    let mut subjects = HashSet::new();
+    for commit in logged {
+        if commit.broken {
+            continue;
+        }
+        if !commit.subject.is_empty() {
+            subjects.insert(commit.subject);
+        }
+        if let Some(id) =
+            message_change(&commit.message).map_err(|err| format!("{err} ({})", commit.sha))?
+        {
+            ids.insert(id);
+        }
+    }
+    Ok(TrunkMarks { ids, subjects })
+}
+
+fn git_log(repo: &Path, no_merges: bool, range: &str) -> Result<Vec<Logged>, String> {
+    let out = if no_merges {
+        git_bytes(
+            repo,
+            &[
+                "log",
+                "-z",
+                "--no-merges",
+                "--format=%H%n%s%n%B",
+                "--end-of-options",
+                range,
+            ],
+        )?
+    } else {
+        git_bytes(
+            repo,
+            &[
+                "log",
+                "-z",
+                "--format=%H%n%s%n%B",
+                "--end-of-options",
+                range,
+            ],
+        )?
+    };
+    if out.status != 0 {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("log {range}: {}", err.trim()));
+    }
+    parse_log(&out.stdout)
+}
+
+fn parse_log(bytes: &[u8]) -> Result<Vec<Logged>, String> {
+    let mut out = Vec::new();
+    for record in bytes.split(|b| *b == 0) {
+        if record.is_empty() {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(record) else {
+            out.push(Logged {
+                sha: String::new(),
+                subject: String::new(),
+                message: String::new(),
+                broken: true,
+            });
+            continue;
+        };
+        let Some((sha, rest)) = text.split_once('\n') else {
+            return Err("commit log record has no subject".into());
+        };
+        if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("commit log sha {sha}"));
+        }
+        let Some((subject, message)) = rest.split_once('\n') else {
+            return Err(format!("commit log record for {sha} has no message"));
+        };
+        out.push(Logged {
+            sha: sha.to_string(),
+            subject: subject.to_string(),
+            message: message.to_string(),
+            broken: false,
+        });
+    }
+    Ok(out)
+}
+
+struct PartialPlan {
+    path: PathBuf,
+    file: fs::File,
+}
+
+impl PartialPlan {
+    fn create(out: &Path) -> Result<Self, String> {
+        let path = partial_path(out);
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| format!("partial plan: {e}"))?;
+            }
+        }
+        let file = fs::File::create(&path).map_err(|e| format!("partial plan: {e}"))?;
+        Ok(Self { path, file })
+    }
+
+    fn push(&mut self, row: &Row) -> Result<(), String> {
+        let line = format!("{}\n", data_row(row));
+        self.file
+            .write_all(line.as_bytes())
+            .map_err(|e| format!("partial plan: {e}"))?;
+        self.file
+            .flush()
+            .map_err(|e| format!("partial plan: {e}"))?;
+        self.file
+            .sync_all()
+            .map_err(|e| format!("partial plan: {e}"))?;
+        Ok(())
+    }
+
+    fn finish(self) -> Result<(), String> {
+        let PartialPlan { path, file } = self;
+        drop(file);
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(format!("partial plan: {err}")),
+        }
+    }
+}
+
+fn partial_path(out: &Path) -> PathBuf {
+    let mut name = out.as_os_str().to_os_string();
+    name.push(".partial");
+    PathBuf::from(name)
+}
+
+fn clone_temp(dst: &Path) -> &Path {
+    match dst.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
+}
+
+/// The bare clone needs about as much room as the objects it copies.
+/// Refuse when the temp filesystem has less than twice that.
+fn refuse_tight_disk(repo: &Path, temp: &Path) -> Result<(), String> {
+    let Some(objects) = repo_objects_bytes(repo)? else {
+        return Ok(());
+    };
+    let free = free_bytes(temp)?;
+    if clone_fits(free, objects) {
+        return Ok(());
+    }
+    Err(space_message(temp, free, objects))
+}
+
+fn clone_fits(free: u64, objects: u64) -> bool {
+    free >= objects.saturating_mul(2)
+}
+
+fn space_message(dir: &Path, free: u64, objects: u64) -> String {
+    let need = objects.saturating_mul(2);
+    format!(
+        "not enough free space in {}: {free} bytes free, need {need} bytes (twice {objects} bytes of git objects)",
+        dir.display()
+    )
+}
+
+fn repo_objects_bytes(repo: &Path) -> Result<Option<u64>, String> {
+    if !repo.exists() {
+        return Ok(None);
+    }
+    if let Ok(bytes) = objects_dir_bytes(repo) {
+        return Ok(Some(bytes));
+    }
+    count_objects_bytes(repo)
+}
+
+fn objects_dir_bytes(repo: &Path) -> Result<u64, String> {
+    let path = objects_path(repo)?;
+    if !path.is_dir() {
+        return Err(format!(
+            "objects path is not a directory: {}",
+            path.display()
+        ));
+    }
+    dir_file_bytes(&path)
+}
+
+fn objects_path(repo: &Path) -> Result<PathBuf, String> {
+    let args = [
+        OsStr::new("-c"),
+        OsStr::new("core.quotePath=false"),
+        OsStr::new("rev-parse"),
+        OsStr::new("--path-format=absolute"),
+        OsStr::new("--git-path"),
+        OsStr::new("objects"),
+    ];
+    let out = gitutil::git_raw(repo, &args);
+    if out.status != 0 {
+        return Err(format!("objects path: {}", stderr_text(&out.stderr)));
+    }
+    let path = trim_ascii(&out.stdout);
+    if path.is_empty() {
+        return Err("objects path is empty".into());
+    }
+    Ok(PathBuf::from(OsStr::from_bytes(path)))
+}
+
+fn dir_file_bytes(root: &Path) -> Result<u64, String> {
+    let mut total = 0u64;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries =
+            fs::read_dir(&dir).map_err(|e| format!("objects size {}: {e}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("objects size {}: {e}", dir.display()))?;
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path)
+                .map_err(|e| format!("objects size {}: {e}", path.display()))?;
+            let kind = meta.file_type();
+            if kind.is_symlink() {
+                continue;
+            }
+            if kind.is_dir() {
+                stack.push(path);
+            } else if kind.is_file() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    Ok(total)
+}
+
+fn count_objects_bytes(repo: &Path) -> Result<Option<u64>, String> {
+    let out = gitutil::git(repo, &["count-objects", "-vH"]);
+    if out.status != 0 {
+        return Ok(None);
+    }
+    parse_count_objects(&out.stdout)
+        .map(Some)
+        .ok_or_else(|| format!("count-objects: {}", out.stdout.trim()))
+}
+
+fn parse_count_objects(text: &str) -> Option<u64> {
+    let mut loose = None;
+    let mut packed = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("size-pack:") {
+            packed = parse_human_bytes(rest.trim());
+        } else if let Some(rest) = line.strip_prefix("size:") {
+            loose = parse_human_bytes(rest.trim());
+        }
+    }
+    Some(loose?.saturating_add(packed?))
+}
+
+fn parse_human_bytes(text: &str) -> Option<u64> {
+    let mut parts = text.split_whitespace();
+    let number = parts.next()?;
+    let unit = parts.next().unwrap_or("bytes");
+    if parts.next().is_some() {
+        return None;
+    }
+    let value: f64 = number.parse().ok()?;
+    if !value.is_finite() || value < 0.0 {
+        return None;
+    }
+    let factor = match unit {
+        "bytes" => 1.0,
+        "KiB" => 1024.0,
+        "MiB" => 1024.0 * 1024.0,
+        "GiB" => 1024.0 * 1024.0 * 1024.0,
+        "TiB" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        _ => return None,
+    };
+    let bytes = value * factor;
+    if !bytes.is_finite() || bytes > u64::MAX as f64 {
+        return None;
+    }
+    Some(bytes.round() as u64)
+}
+
+#[cfg_attr(
+    all(target_os = "linux", target_pointer_width = "64"),
+    allow(dead_code)
+)]
+fn parse_stat_free(text: &str) -> Option<u64> {
+    let mut parts = text.split_whitespace();
+    let avail: u64 = parts.next()?.parse().ok()?;
+    let size: u64 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(avail.saturating_mul(size))
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+fn free_bytes(path: &Path) -> Result<u64, String> {
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.contains(&0) {
+        return Err("temp path contains a nul".into());
+    }
+    let mut c_path = Vec::with_capacity(bytes.len() + 1);
+    c_path.extend_from_slice(bytes);
+    c_path.push(0);
+    let mut st = StatVfs {
+        f_bsize: 0,
+        f_frsize: 0,
+        f_blocks: 0,
+        f_bfree: 0,
+        f_bavail: 0,
+        f_files: 0,
+        f_ffree: 0,
+        f_favail: 0,
+        f_fsid: 0,
+        f_flag: 0,
+        f_namemax: 0,
+        f_type: 0,
+        f_spare: [0; 5],
+    };
+    // glibc `struct statvfs` on 64-bit Linux. `f_bavail` * `f_frsize` is the
+    // space a normal user can still allocate on this filesystem.
+    // SAFETY: `c_path` is NUL-terminated with no interior NUL, and `st` is a
+    // writable `StatVfs` of that layout.
+    let rc = unsafe { statvfs(c_path.as_ptr().cast(), &mut st) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(format!("free space in {}: {err}", path.display()));
+    }
+    if st.f_frsize == 0 {
+        return Err(format!("free space in {}: block size is 0", path.display()));
+    }
+    Ok(st.f_bavail.saturating_mul(st.f_frsize))
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+#[repr(C)]
+struct StatVfs {
+    f_bsize: u64,
+    f_frsize: u64,
+    f_blocks: u64,
+    f_bfree: u64,
+    f_bavail: u64,
+    f_files: u64,
+    f_ffree: u64,
+    f_favail: u64,
+    f_fsid: u64,
+    f_flag: u64,
+    f_namemax: u64,
+    f_type: u32,
+    f_spare: [i32; 5],
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+extern "C" {
+    fn statvfs(path: *const std::os::raw::c_char, buf: *mut StatVfs) -> i32;
+}
+
+#[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+fn free_bytes(path: &Path) -> Result<u64, String> {
+    let text = path
+        .to_str()
+        .ok_or_else(|| "temp path is not utf-8".to_string())?;
+    let out = Command::new("stat")
+        .args(["-f", "-c", "%a %S", text])
+        .output()
+        .map_err(|e| format!("free space in {text}: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("free space in {text}: {}", err.trim()));
+    }
+    let got = String::from_utf8_lossy(&out.stdout);
+    parse_stat_free(&got).ok_or_else(|| format!("free space in {text}: {}", got.trim()))
 }
 
 #[cfg(test)]
@@ -2165,3 +3369,279 @@ mod order_tests {
         assert!(order.iter().position(|i| *i == 1).unwrap() < 2);
     }
 }
+
+#[cfg(test)]
+mod rule_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static N: AtomicU64 = AtomicU64::new(0);
+
+    fn empty_marks() -> TrunkMarks {
+        TrunkMarks {
+            ids: HashSet::new(),
+            subjects: HashSet::new(),
+        }
+    }
+
+    fn logged(subject: &str, message: &str) -> Logged {
+        Logged {
+            sha: "a".repeat(40),
+            subject: subject.to_string(),
+            message: message.to_string(),
+            broken: false,
+        }
+    }
+
+    fn sample_row(branch: &str) -> Row {
+        Row {
+            branch: branch.as_bytes().to_vec(),
+            sha: "a".repeat(40),
+            base: "b".repeat(40),
+            ahead: 1,
+            behind: 2,
+            author_old: "2020-01-01T00:00:00Z".to_string(),
+            author_new: "2020-01-02T00:00:00Z".to_string(),
+            author_new_epoch: 1,
+            grade: "open".to_string(),
+            bucket: Bucket::Rest,
+            check: String::new(),
+            evidence: String::new(),
+            applies: "yes".to_string(),
+            conflicts: String::new(),
+            dropped: String::new(),
+            reason: "applies".to_string(),
+        }
+    }
+
+    #[test]
+    fn change_id_on_trunk_drops_the_branch() {
+        let id = ChangeId::from_bytes([1u8; 16]);
+        let message = format!("record the parser change on the trunk\n\nKitline-Change: {id}\n");
+        assert_eq!(message_change(&message).unwrap(), Some(id));
+        let mut marks = empty_marks();
+        marks.ids.insert(id);
+        let commit = logged("record the parser change on the trunk", &message);
+        assert_eq!(commit_upstream(&commit, &marks).unwrap(), Upstream::Change);
+        match verdict(2, 0, 2) {
+            Rewritten::Drop(decision) => {
+                assert_eq!(decision.grade, "change-id");
+                assert_eq!(decision.check, "change-id");
+                assert_eq!(decision.bucket, Bucket::Drop);
+                assert_eq!(decision.reason, "change-id on trunk");
+                assert_eq!(decision.evidence, "2");
+            }
+            _ => panic!("expected change-id drop"),
+        }
+    }
+
+    #[test]
+    fn long_subject_on_trunk_drops_the_branch() {
+        let subject = "adjust landing order after formatting pass";
+        assert_eq!(subject_words(subject), 6);
+        let mut marks = empty_marks();
+        marks.subjects.insert(subject.to_string());
+        let commit = logged(subject, &format!("{subject}\n"));
+        assert_eq!(commit_upstream(&commit, &marks).unwrap(), Upstream::Subject);
+        let dotted = logged(
+            "adjust landing order after formatting pass.",
+            "adjust landing order after formatting pass.\n",
+        );
+        assert_eq!(commit_upstream(&dotted, &marks).unwrap(), Upstream::None);
+        match verdict(0, 1, 1) {
+            Rewritten::Drop(decision) => {
+                assert_eq!(decision.grade, "subject");
+                assert_eq!(decision.check, "subject");
+                assert_eq!(decision.reason, "subject on trunk (rewritten)");
+                assert_eq!(decision.evidence, "1");
+                assert_eq!(decision.bucket, Bucket::Drop);
+            }
+            _ => panic!("expected subject drop"),
+        }
+    }
+
+    #[test]
+    fn short_subject_is_not_upstream() {
+        assert!(subject_words("style: fmt") < MIN_SUBJECT_WORDS);
+        assert_eq!(subject_words("one two three four five"), 5);
+        assert_eq!(kind_of(false, "style: fmt", true), Upstream::None);
+        assert_eq!(
+            kind_of(false, "one two three four five", true),
+            Upstream::None
+        );
+        assert_eq!(
+            kind_of(false, "one two three four five six", true),
+            Upstream::Subject
+        );
+        assert_eq!(
+            kind_of(false, "one two three four five six", false),
+            Upstream::None
+        );
+        assert_eq!(
+            kind_of(true, "one two three four five six", true),
+            Upstream::Change
+        );
+        assert_eq!(message_change("style: fmt\n").unwrap(), None);
+    }
+
+    #[test]
+    fn partial_upstream_records_the_count() {
+        match verdict(1, 0, 2) {
+            Rewritten::Partial(text) => {
+                assert_eq!(text, "1 of 2 upstream by change-id/subject");
+            }
+            _ => panic!("expected a partial note"),
+        }
+        assert!(matches!(verdict(0, 0, 3), Rewritten::None));
+        assert!(matches!(verdict(0, 0, 0), Rewritten::None));
+        match verdict(1, 1, 2) {
+            Rewritten::Drop(decision) => {
+                assert_eq!(decision.reason, "subject on trunk (rewritten)");
+                assert_eq!(decision.evidence, "2");
+            }
+            _ => panic!("expected a mixed drop"),
+        }
+    }
+
+    #[test]
+    fn preflight_message_names_the_temp_dir_and_free_space() {
+        let dir = Path::new("/var/tmp/kitline-triage-example");
+        let msg = space_message(dir, 4096, 10000);
+        assert!(msg.contains("/var/tmp/kitline-triage-example"), "{msg}");
+        assert!(msg.contains("4096"), "{msg}");
+        assert!(msg.contains("20000"), "{msg}");
+        assert!(!clone_fits(4096, 10000));
+        assert!(!clone_fits(19999, 10000));
+        assert!(clone_fits(20000, 10000));
+        assert!(clone_fits(0, 0));
+    }
+
+    #[test]
+    fn count_objects_adds_loose_and_pack() {
+        let text = "count: 1\nsize: 0 bytes\nsize-pack: 1.50 KiB\n";
+        assert_eq!(parse_count_objects(text), Some(1536));
+    }
+
+    #[test]
+    fn parse_log_keeps_subject_and_message() {
+        let sha = "a".repeat(40);
+        let raw = format!("{sha}\nsubj\nsubj\n\nbody\n\0");
+        let got = parse_log(raw.as_bytes()).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].subject, "subj");
+        assert_eq!(got[0].message, "subj\n\nbody\n");
+        assert!(!got[0].broken);
+        let broken = parse_log(b"\xff\0").unwrap();
+        assert!(broken[0].broken);
+        assert_eq!(
+            commit_upstream(&broken[0], &empty_marks()).unwrap(),
+            Upstream::None
+        );
+    }
+
+    #[test]
+    fn dir_file_bytes_sums_files_and_skips_symlinks() {
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("kitline-bytes-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("sub/a.txt"), b"abcd").unwrap();
+        fs::write(dir.join("b.txt"), b"ef").unwrap();
+        symlink("a.txt", dir.join("link")).unwrap();
+        assert_eq!(dir_file_bytes(&dir).unwrap(), 6);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn partial_rows_are_appended_then_removed() {
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("kitline-partial-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("plan.org");
+        let mut partial = PartialPlan::create(&out).unwrap();
+        let path = partial_path(&out);
+        partial.push(&sample_row("refs/heads/one")).unwrap();
+        partial.push(&sample_row("refs/heads/two")).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "{text}");
+        assert!(lines[0].contains("refs/heads/one"), "{text}");
+        assert!(lines[1].contains("refs/heads/two"), "{text}");
+        partial.finish().unwrap();
+        assert!(!path.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn free_bytes_matches_stat() {
+        assert_eq!(std::mem::size_of::<StatVfs>(), 112);
+        assert_eq!(std::mem::offset_of!(StatVfs, f_frsize), 8);
+        assert_eq!(std::mem::offset_of!(StatVfs, f_bavail), 32);
+        let dir = std::env::temp_dir();
+        let stat_free = || {
+            let out = Command::new("stat")
+                .args(["-f", "-c", "%a %S"])
+                .arg(&dir)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let text = String::from_utf8_lossy(&out.stdout);
+            parse_stat_free(&text).unwrap_or_else(|| panic!("bad stat output: {text}"))
+        };
+        for _ in 0..16 {
+            let before = stat_free();
+            let got = free_bytes(&dir).unwrap();
+            let after = stat_free();
+            if before == after {
+                assert_eq!(got, before);
+                return;
+            }
+            if (before.min(after)..=before.max(after)).contains(&got) {
+                return;
+            }
+        }
+        let expected = stat_free();
+        let got = free_bytes(&dir).unwrap();
+        assert!(
+            got.abs_diff(expected) <= 64 * 1024 * 1024,
+            "got {got}, stat reported {expected}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod trunk_tests {
+    use super::{trunk_candidates, trunk_not_found};
+
+    #[test]
+    fn trunk_accepts_a_branch_a_remote_branch_and_a_full_ref() {
+        assert_eq!(
+            trunk_candidates("develop", "origin"),
+            vec!["refs/heads/develop", "refs/remotes/origin/develop"]
+        );
+        assert_eq!(
+            trunk_candidates("origin/develop", "origin"),
+            vec![
+                "refs/heads/origin/develop",
+                "refs/remotes/origin/origin/develop",
+                "refs/remotes/origin/develop",
+            ]
+        );
+        assert_eq!(
+            trunk_candidates("refs/remotes/upstream/main", "origin"),
+            vec!["refs/remotes/upstream/main"]
+        );
+        assert!(trunk_not_found("x", &["refs/heads/x".into()]).contains("tried refs/heads/x"));
+    }
+}
+
+#[cfg(test)]
+#[path = "triage_hash_tests.rs"]
+mod hash_mode_tests;

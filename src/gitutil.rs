@@ -18,20 +18,8 @@ pub struct GitRaw {
 
 pub(crate) fn git_cmd(dir: &Path) -> Command {
     let mut cmd = Command::new("git");
-    cmd.arg("--no-pager")
-        .current_dir(dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        // GIT_CONFIG_NOSYSTEM keeps the system config out; a GIT_CONFIG_SYSTEM
-        // path is refused by git wrappers that keep a hooks path there.
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_COUNT", "0")
-        .env("LC_ALL", "C")
-        .env("TZ", "UTC")
-        .env("GIT_PAGER", "cat")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE");
+    kitline_core::gitenv::configure(&mut cmd);
+    cmd.arg("--no-pager").current_dir(dir);
     cmd
 }
 
@@ -144,6 +132,84 @@ pub fn show_text(dir: &Path, rev: &str, path: &str) -> Option<String> {
     ok(dir, &["show", &spec])
 }
 
+/// Fetch multiple blob texts from `rev` in one `git cat-file --batch` call.
+pub fn show_texts(dir: &Path, rev: &str, paths: &[String]) -> Vec<Option<String>> {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    if rev.is_empty() || paths.is_empty() {
+        return vec![None; paths.len()];
+    }
+    if paths.len() == 1 || paths.iter().any(|p| p.contains('\n') || p.contains('\r')) {
+        return paths.iter().map(|p| show_text(dir, rev, p)).collect();
+    }
+    let mut input = Vec::with_capacity(paths.iter().map(|p| rev.len() + p.len() + 2).sum());
+    for p in paths {
+        input.extend_from_slice(rev.as_bytes());
+        input.push(b':');
+        input.extend_from_slice(p.as_bytes());
+        input.push(b'\n');
+    }
+    let mut child = match git_cmd(dir)
+        .args(["cat-file", "--batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(_) => return paths.iter().map(|p| show_text(dir, rev, p)).collect(),
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        if stdin.write_all(&input).is_err() {
+            let _ = child.wait();
+            return paths.iter().map(|p| show_text(dir, rev, p)).collect();
+        }
+    }
+    let Ok(out) = child.wait_with_output() else {
+        return paths.iter().map(|p| show_text(dir, rev, p)).collect();
+    };
+    if !out.status.success() {
+        return paths.iter().map(|p| show_text(dir, rev, p)).collect();
+    }
+    let raw = &out.stdout;
+    let mut results = Vec::with_capacity(paths.len());
+    let mut pos = 0usize;
+    for _ in paths {
+        let Some(rel_nl) = raw[pos..].iter().position(|&b| b == b'\n') else {
+            return paths.iter().map(|p| show_text(dir, rev, p)).collect();
+        };
+        let Ok(header) = std::str::from_utf8(&raw[pos..pos + rel_nl]) else {
+            return paths.iter().map(|p| show_text(dir, rev, p)).collect();
+        };
+        pos += rel_nl + 1;
+        let parts: Vec<&str> = header.split(' ').collect();
+        if parts.len() == 2 && parts[1] == "missing" {
+            results.push(None);
+            continue;
+        }
+        if parts.len() != 3 {
+            return paths.iter().map(|p| show_text(dir, rev, p)).collect();
+        }
+        let Ok(size) = parts[2].parse::<usize>() else {
+            return paths.iter().map(|p| show_text(dir, rev, p)).collect();
+        };
+        if pos + size + 1 > raw.len() {
+            return paths.iter().map(|p| show_text(dir, rev, p)).collect();
+        }
+        if parts[1] == "blob" {
+            let text = String::from_utf8_lossy(&raw[pos..pos + size])
+                .trim()
+                .to_string();
+            results.push(Some(text));
+        } else {
+            results.push(None);
+        }
+        pos += size + 1;
+    }
+    results
+}
+
 pub fn list_files(dir: &Path, rev: &str) -> Vec<String> {
     if rev.is_empty() {
         return Vec::new();
@@ -228,15 +294,27 @@ pub fn diff_names(dir: &Path, base: &str, head: &str) -> Vec<String> {
 }
 
 pub fn merge_tree(dir: &Path, left: &str, right: &str) -> (bool, String, Vec<String>) {
+    merge_tree_in(dir, None, left, right)
+}
+
+pub fn merge_tree_in(
+    dir: &Path,
+    scratch_objects: Option<&Path>,
+    left: &str,
+    right: &str,
+) -> (bool, String, Vec<String>) {
     if left.is_empty() || right.is_empty() {
         return (true, String::new(), Vec::new());
     }
-    if let Some(got) = store::merge(dir, left, right) {
+    if scratch_objects.is_none() {
+        if let Some(got) = store::merge(dir, left, right) {
+            return got;
+        }
+        let got = merge_tree_once(dir, None, left, right);
+        store::keep_merge(dir, left, right, &got);
         return got;
     }
-    let got = merge_tree_once(dir, left, right);
-    store::keep_merge(dir, left, right, &got);
-    got
+    merge_tree_once(dir, scratch_objects, left, right)
 }
 
 /// Trial merges of many pairs in one git process; merge_tree then answers
@@ -245,19 +323,37 @@ pub fn prefetch_merges(dir: &Path, pairs: &[(String, String)]) {
     store::prefetch_merges(dir, pairs);
 }
 
-fn merge_tree_once(dir: &Path, left: &str, right: &str) -> (bool, String, Vec<String>) {
-    let out = git(
-        dir,
-        &[
-            "merge-tree",
-            "--write-tree",
-            "--name-only",
-            "-z",
-            "--end-of-options",
-            left,
-            right,
-        ],
-    );
+fn merge_tree_once(
+    dir: &Path,
+    scratch_objects: Option<&Path>,
+    left: &str,
+    right: &str,
+) -> (bool, String, Vec<String>) {
+    let mut cmd = git_cmd(dir);
+    if let Some(objects) = scratch_objects {
+        cmd.env("GIT_OBJECT_DIRECTORY", objects);
+    }
+    cmd.args([
+        "merge-tree",
+        "--write-tree",
+        "--name-only",
+        "-z",
+        "--end-of-options",
+        left,
+        right,
+    ]);
+    let out = match cmd.output() {
+        Ok(out) => GitOut {
+            status: out.status.code().unwrap_or(1),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        },
+        Err(err) => GitOut {
+            status: 1,
+            stdout: String::new(),
+            stderr: err.to_string(),
+        },
+    };
     let mut parts = out.stdout.split('\0');
     let tree = parts.next().unwrap_or("").trim().to_string();
     if out.status == 0 {

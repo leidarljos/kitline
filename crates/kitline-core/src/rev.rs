@@ -1,10 +1,11 @@
+use std::collections::HashMap;
 use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
 use crate::change::{ObjectId, RevId};
 use crate::error::{Error, Result};
-use crate::gitcmd::{git, git_stdin, git_text, DiffRepo};
+use crate::gitcmd::{cat_file_batch, git_stdin, git_text, DiffRepo};
 
 /// A revision is the series content and the base it sits on.
 /// The base is not an input to [`RevId`].
@@ -54,11 +55,106 @@ fn rev_of(repo: &Path, base: &str, tip: &str) -> Result<RevId> {
     let mut hasher = Sha256::new();
     hasher.update(b"kitline-revid-v1\n");
     if !listed.is_empty() {
+        let shas: Vec<String> = listed.split_whitespace().map(str::to_string).collect();
         // One shared object repository for the whole range. Its attributes
         // are the tip's, including for earlier commits in the series.
         let diff = DiffRepo::open(repo, tip)?;
-        for sha in listed.split_whitespace() {
-            feed_commit(&mut hasher, &diff, sha)?;
+
+        // Batch-read `base` plus every series commit in one `git cat-file --batch`
+        // call instead of running `rev-list`, `rev-parse`, and `cat-file` per commit.
+        let mut specs = Vec::with_capacity(shas.len() + 1);
+        specs.push(base.to_string());
+        specs.extend(shas.iter().cloned());
+        let fetched = cat_file_batch(diff.path(), &specs)?;
+
+        let mut trees: HashMap<String, String> = HashMap::with_capacity(specs.len());
+        if let Some(Some((kind, raw))) = fetched.first() {
+            if kind == "commit" {
+                if let Some((tree, _)) = parse_commit_tree_and_parents(raw) {
+                    trees.insert(base.to_string(), tree);
+                }
+            }
+        }
+
+        struct CommitMeta {
+            sha: String,
+            raw: Vec<u8>,
+            tree: String,
+            parents: Vec<String>,
+        }
+
+        let mut commits = Vec::with_capacity(shas.len());
+        let mut missing_parents: Vec<String> = Vec::new();
+        for (sha, entry) in shas.into_iter().zip(fetched.into_iter().skip(1)) {
+            let Some((kind, raw)) = entry else {
+                return Err(Error::Git(format!("commit {sha} missing")));
+            };
+            if kind != "commit" {
+                return Err(Error::Git(format!("{sha} is {kind}, not commit")));
+            }
+            let (tree, parents) = parse_commit_tree_and_parents(&raw)
+                .ok_or_else(|| Error::Git(format!("commit {sha} has no tree header")))?;
+            trees.insert(sha.clone(), tree.clone());
+            if parents.len() == 1 && !trees.contains_key(&parents[0]) {
+                missing_parents.push(parents[0].clone());
+            }
+            commits.push(CommitMeta {
+                sha,
+                raw,
+                tree,
+                parents,
+            });
+        }
+
+        missing_parents.sort();
+        missing_parents.dedup();
+        if !missing_parents.is_empty() {
+            let extra = cat_file_batch(diff.path(), &missing_parents)?;
+            for (parent_sha, entry) in missing_parents.into_iter().zip(extra) {
+                if let Some((kind, raw)) = entry {
+                    if kind == "commit" {
+                        if let Some((tree, _)) = parse_commit_tree_and_parents(&raw) {
+                            trees.insert(parent_sha, tree);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut empty_tree: Option<String> = None;
+        for c in commits {
+            if c.parents.len() > 1 {
+                return Err(Error::Merge(c.sha));
+            }
+            let prior = if let Some(parent) = c.parents.first() {
+                match trees.get(parent) {
+                    Some(tree) => tree.clone(),
+                    None => git_text(
+                        Some(diff.path()),
+                        &["rev-parse", "--verify", &format!("{parent}^{{tree}}")],
+                    )?,
+                }
+            } else {
+                if empty_tree.is_none() {
+                    let raw = git_stdin(
+                        Some(diff.path()),
+                        &["hash-object", "-t", "tree", "--stdin"],
+                        Some(b""),
+                    )?;
+                    empty_tree = Some(String::from_utf8_lossy(&raw).trim().to_string());
+                }
+                empty_tree.clone().unwrap()
+            };
+            if c.tree == prior {
+                return Err(Error::Empty(c.sha));
+            }
+            let patch = patch_id(&diff, &c.sha)?;
+            let (headers, message) = split_once(&c.raw, b"\n\n")
+                .ok_or_else(|| Error::Git(format!("commit {} has no message separator", c.sha)))?;
+            let author = author_ident(headers)?;
+            hasher.update(patch);
+            feed_bytes(&mut hasher, message)?;
+            feed_bytes(&mut hasher, &author)?;
         }
     }
     let digest = hasher.finalize();
@@ -67,20 +163,18 @@ fn rev_of(repo: &Path, base: &str, tip: &str) -> Result<RevId> {
     Ok(RevId::from_bytes(bytes))
 }
 
-/// Per commit, in series order: 20-byte `git patch-id --verbatim`, then the
-/// exact message bytes, then the author ident `Name <email>`. Lengths are
-/// big-endian u32. The base commit is not included.
-fn feed_commit(hasher: &mut Sha256, repo: &DiffRepo, sha: &str) -> Result<()> {
-    refuse_merge_or_empty(repo.path(), sha)?;
-    let patch = patch_id(repo, sha)?;
-    let raw = git(Some(repo.path()), &["cat-file", "commit", sha])?;
-    let (headers, message) = split_once(&raw, b"\n\n")
-        .ok_or_else(|| Error::Git(format!("commit {sha} has no message separator")))?;
-    let author = author_ident(headers)?;
-    hasher.update(patch);
-    feed_bytes(hasher, message)?;
-    feed_bytes(hasher, &author)?;
-    Ok(())
+fn parse_commit_tree_and_parents(raw: &[u8]) -> Option<(String, Vec<String>)> {
+    let (headers, _) = split_once(raw, b"\n\n").unwrap_or((raw, b""));
+    let mut tree: Option<String> = None;
+    let mut parents = Vec::new();
+    for line in headers.split(|b| *b == b'\n') {
+        if let Some(rest) = line.strip_prefix(b"tree ") {
+            tree = Some(String::from_utf8_lossy(rest).trim().to_string());
+        } else if let Some(rest) = line.strip_prefix(b"parent ") {
+            parents.push(String::from_utf8_lossy(rest).trim().to_string());
+        }
+    }
+    Some((tree?, parents))
 }
 
 fn feed_bytes(hasher: &mut Sha256, bytes: &[u8]) -> Result<()> {
@@ -91,44 +185,61 @@ fn feed_bytes(hasher: &mut Sha256, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Merges and empty commits have no single patch. Name them before
-/// `diff-tree`, which omits both without `-m` or `-c`.
-fn refuse_merge_or_empty(repo: &Path, sha: &str) -> Result<()> {
-    let line = git_text(Some(repo), &["rev-list", "--parents", "-n", "1", sha])?;
-    let mut ids = line.split_whitespace();
-    let commit = ids.next().unwrap_or(sha);
-    let parents: Vec<&str> = ids.collect();
-    if parents.len() > 1 {
-        return Err(Error::Merge(commit.to_string()));
+pub(crate) fn tree_step_patch_id(
+    repo: &DiffRepo,
+    prev_tree: &str,
+    next_tree: &str,
+) -> Result<[u8; 20]> {
+    if prev_tree == next_tree {
+        return Err(Error::Empty(next_tree.to_string()));
     }
-    let tree = git_text(
-        Some(repo),
-        &["rev-parse", "--verify", &format!("{commit}^{{tree}}")],
-    )?;
-    let prior = if let Some(parent) = parents.first() {
-        git_text(
-            Some(repo),
-            &["rev-parse", "--verify", &format!("{parent}^{{tree}}")],
-        )?
-    } else {
-        let raw = git_stdin(
-            Some(repo),
-            &["hash-object", "-t", "tree", "--stdin"],
-            Some(b""),
-        )?;
-        String::from_utf8_lossy(&raw).trim().to_string()
-    };
-    if tree == prior {
-        return Err(Error::Empty(commit.to_string()));
-    }
+    let out = repo.pipe_patch_id(&[
+        "-c",
+        "core.abbrev=40",
+        "-c",
+        "core.quotePath=true",
+        "diff-tree",
+        "--no-renames",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        "--patch",
+        "--binary",
+        "-r",
+        "--full-index",
+        prev_tree,
+        next_tree,
+    ])?;
+    let text = String::from_utf8_lossy(&out);
+    let hex = text
+        .split_whitespace()
+        .next()
+        .ok_or_else(|| Error::Git(format!("patch-id returned nothing for {next_tree}")))?;
+    decode_fixed(hex)
+}
+
+pub(crate) fn feed_step(
+    hasher: &mut Sha256,
+    patch: [u8; 20],
+    message: &[u8],
+    author: &[u8],
+) -> Result<()> {
+    hasher.update(patch);
+    feed_bytes(hasher, message)?;
+    feed_bytes(hasher, author)?;
     Ok(())
 }
 
 fn patch_id(repo: &DiffRepo, sha: &str) -> Result<[u8; 20]> {
-    let diff = repo.run(&[
+    let out = repo.pipe_patch_id(&[
         "-c",
         "core.abbrev=40",
+        "-c",
+        "core.quotePath=true",
         "diff-tree",
+        "--no-renames",
+        "--no-ext-diff",
+        "--no-textconv",
         "--no-color",
         "--patch",
         "--binary",
@@ -137,7 +248,6 @@ fn patch_id(repo: &DiffRepo, sha: &str) -> Result<[u8; 20]> {
         "--full-index",
         sha,
     ])?;
-    let out = git_stdin(None, &["patch-id", "--verbatim"], Some(&diff))?;
     let text = String::from_utf8_lossy(&out);
     let hex = text
         .split_whitespace()

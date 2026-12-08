@@ -53,6 +53,22 @@ pub struct Block {
     pub lines: Vec<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScheduleWave {
+    pub wave: usize,
+    pub nodes: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConflictRep {
+    pub a: String,
+    pub b: String,
+    pub repo: String,
+    pub wave: usize,
+    pub files: Vec<String>,
+    pub private: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct Report {
     pub exit: i32,
@@ -62,6 +78,10 @@ pub struct Report {
     pub pins: Vec<PinRep>,
     pub notes: Vec<String>,
     pub batches: Vec<String>,
+    pub waves: Vec<ScheduleWave>,
+    pub critical_path: Vec<String>,
+    pub max_parallelism: usize,
+    pub conflicts: Vec<ConflictRep>,
     pub blocks: Vec<Block>,
     pub ci: String,
     pub manuals: Vec<String>,
@@ -171,6 +191,63 @@ pub fn render(rep: &Report, public: bool) -> String {
         s.push_str("* Batches\n\n");
         for b in &rep.batches {
             s.push_str(&format!("{b}\n"));
+        }
+        s.push('\n');
+    }
+    if !rep.waves.is_empty() {
+        let visible_waves: Vec<(usize, Vec<&str>)> = rep
+            .waves
+            .iter()
+            .map(|w| {
+                let ids: Vec<&str> = w
+                    .nodes
+                    .iter()
+                    .filter(|id| !public || !rep.nodes.iter().any(|n| &n.id == *id && n.private))
+                    .map(String::as_str)
+                    .collect();
+                (w.wave, ids)
+            })
+            .filter(|(_, ids)| !ids.is_empty())
+            .collect();
+        if !visible_waves.is_empty() {
+            s.push_str("* Schedule\n\n");
+            s.push_str(&format!(
+                "waves: {} max parallelism: {}\n",
+                visible_waves.len(),
+                rep.max_parallelism
+            ));
+            let visible_cp: Vec<&str> = rep
+                .critical_path
+                .iter()
+                .filter(|id| !public || !rep.nodes.iter().any(|n| &n.id == *id && n.private))
+                .map(String::as_str)
+                .collect();
+            if !visible_cp.is_empty() {
+                s.push_str(&format!("critical path: {}\n", visible_cp.join(" -> ")));
+            }
+            for (wave, ids) in visible_waves {
+                s.push_str(&format!("wave {wave}: {}\n", ids.join(", ")));
+            }
+            s.push('\n');
+        }
+    }
+    let visible_conflicts: Vec<&ConflictRep> = rep
+        .conflicts
+        .iter()
+        .filter(|c| !public || !c.private)
+        .collect();
+    if !visible_conflicts.is_empty() {
+        s.push_str("* Cross-Node Conflicts\n\n");
+        for c in visible_conflicts {
+            let files = if c.files.is_empty() {
+                String::new()
+            } else {
+                format!(" files: {}", c.files.join(" "))
+            };
+            s.push_str(&format!(
+                "conflict wave {}: {} x {} repo: {}{}\n",
+                c.wave, c.a, c.b, c.repo, files
+            ));
         }
         s.push('\n');
     }

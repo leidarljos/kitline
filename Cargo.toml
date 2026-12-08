@@ -21,7 +21,8 @@ name = "kitline"
 path = "src/main.rs"
 
 [dependencies]
-gix = { version = ">=0.70",  default-features = false, features = ["revision", "sha1"] }
+capnp = "0.27"
+gix = { version = ">=0.70", default-features = false, features = ["revision", "sha1"] }
 clap = { version = "4.5", features = ["derive"] }
 kitline-core = { path = "crates/kitline-core" }
 serde = { version = "1", features = ["derive"] }

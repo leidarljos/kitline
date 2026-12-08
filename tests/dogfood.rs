@@ -288,13 +288,136 @@ fn stamp_then_track_round_trips_the_change_id() {
         String::from_utf8_lossy(&tracked.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&tracked.stdout).trim(), id);
-    git(&repo, &["commit", "--allow-empty", "-qm", "plain"]);
-    let missing = Command::new(bin)
+
+    // Stamp with --from carries the previous commit's id onto a fresh message.
+    let carried = Command::new(bin)
+        .args([
+            "stamp",
+            "--from",
+            "HEAD",
+            "--repo",
+            repo.to_str().unwrap(),
+            "-m",
+            "amended subject",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        carried.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&carried.stderr)
+    );
+    let carried_text = String::from_utf8(carried.stdout).unwrap();
+    assert!(
+        carried_text.contains(&format!("Kitline-Change: {id}")),
+        "{carried_text}"
+    );
+
+    // Stamp with explicit --change-id reuses it and refuses disagreement.
+    let explicit = Command::new(bin)
+        .args([
+            "stamp",
+            "--change-id",
+            &id,
+            "-m",
+            "explicit subject",
+            "--capnp",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        explicit.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&explicit.stderr)
+    );
+    let decoded_stamp = kitline_core::wire::decode_stamp_result(&explicit.stdout).unwrap();
+    assert_eq!(decoded_stamp.id, id);
+    assert!(decoded_stamp.added);
+
+    let other_id = "k".repeat(32);
+    let disagree = Command::new(bin)
+        .args([
+            "stamp",
+            "--change-id",
+            &other_id,
+            "-F",
+            msg_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_ne!(disagree.status.code(), Some(0));
+
+    // Plain non-empty commit falls back to patch-id:<hex> with exit 0; --strict exits 1.
+    commit_file(
+        &repo,
+        "plain.txt",
+        "hello\n",
+        "plain change",
+        "2020-01-02T00:00:00Z",
+    );
+    let fallback = Command::new(bin)
         .args(["track", "HEAD", "--repo", repo.to_str().unwrap()])
         .output()
         .unwrap();
-    assert_ne!(missing.status.code(), Some(0));
-    assert!(String::from_utf8_lossy(&missing.stderr).contains("no Kitline-Change"));
+    assert_eq!(
+        fallback.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&fallback.stderr)
+    );
+    let fb_id = String::from_utf8_lossy(&fallback.stdout).trim().to_string();
+    assert!(
+        fb_id.starts_with("patch-id:") && fb_id.len() == "patch-id:".len() + 40,
+        "{fb_id}"
+    );
+    let fallback_capnp = Command::new(bin)
+        .args(["track", "HEAD", "--repo", repo.to_str().unwrap(), "--capnp"])
+        .output()
+        .unwrap();
+    assert_eq!(fallback_capnp.status.code(), Some(0));
+    let decoded_track = kitline_core::wire::decode_track_result(&fallback_capnp.stdout).unwrap();
+    assert_eq!(
+        decoded_track.source,
+        kitline_core::wire::WireTrackSource::PatchId
+    );
+    assert_eq!(decoded_track.id, fb_id);
+    assert!(decoded_track.found);
+
+    let strict_plain = Command::new(bin)
+        .args([
+            "track",
+            "HEAD",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--strict",
+        ])
+        .output()
+        .unwrap();
+    assert_ne!(strict_plain.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&strict_plain.stderr).contains("no Kitline-Change"));
+
+    // Empty unstamped commit warns on stderr and exits 0 (unless --strict).
+    git(&repo, &["commit", "--allow-empty", "-qm", "plain empty"]);
+    let empty_warn = Command::new(bin)
+        .args(["track", "HEAD", "--repo", repo.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(empty_warn.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&empty_warn.stderr).contains("warning:"));
+    let strict_empty = Command::new(bin)
+        .args([
+            "track",
+            "HEAD",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--strict",
+        ])
+        .output()
+        .unwrap();
+    assert_ne!(strict_empty.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&strict_empty.stderr).contains("no Kitline-Change"));
 }
 
 fn section(text: &str, title: &str) -> String {
@@ -640,10 +763,10 @@ fn help_lists_the_dogfood_verbs_and_hides_broken_flags() {
     assert!(text.contains("triage"));
     assert!(text.contains("stamp"));
     assert!(text.contains("track"));
-    assert!(!text.contains("--tickets"));
+    assert!(text.contains("--tickets"));
     assert!(!text.contains("--online"));
     let plan = Command::new(bin)
-        .args(["--workspace", "--help"])
+        .args(["--workspace", "x", "--help"])
         .output()
         .unwrap();
     let shown = format!(
@@ -652,6 +775,85 @@ fn help_lists_the_dogfood_verbs_and_hides_broken_flags() {
         String::from_utf8_lossy(&plan.stderr)
     );
     assert!(shown.contains("--workspace"), "{shown}");
-    assert!(!shown.contains("--tickets"), "{shown}");
+    assert!(shown.contains("--tickets"), "{shown}");
     assert!(!shown.contains("--online"), "{shown}");
+}
+
+#[test]
+fn triage_handles_partial_clone_in_place_and_emits_capnp() {
+    let root = tmp();
+    let origin = root.join("origin.git");
+    let work = root.join("work");
+    init(&work);
+    commit_file(&work, "README", "one\n", "root", "2020-01-01T00:00:00Z");
+    git(&work, &["checkout", "-q", "-b", "feature"]);
+    commit_file(&work, "f.txt", "f\n", "feature", "2020-01-02T00:00:00Z");
+    git(&work, &["checkout", "-q", "main"]);
+    git(
+        &root,
+        &[
+            "clone",
+            "--bare",
+            "-q",
+            work.to_str().unwrap(),
+            origin.to_str().unwrap(),
+        ],
+    );
+    git(&origin, &["config", "uploadpack.allowFilter", "true"]);
+
+    let partial = root.join("partial");
+    let url = format!("file://{}", origin.display());
+    git(
+        &root,
+        &[
+            "clone",
+            "-q",
+            "--filter=blob:none",
+            &url,
+            partial.to_str().unwrap(),
+        ],
+    );
+    let before_refs = git(
+        &partial,
+        &["for-each-ref", "--format=%(refname) %(objectname)"],
+    );
+
+    let plan_path = root.join("plan.org");
+    let capnp_path = root.join("plan.capnp");
+    let ran = Command::new(env!("CARGO_BIN_EXE_kitline"))
+        .args([
+            "triage",
+            partial.to_str().unwrap(),
+            "--trunk",
+            "main",
+            "--out",
+            plan_path.to_str().unwrap(),
+            "--capnp-out",
+            capnp_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        ran.status.code(),
+        Some(0),
+        "stdout {}\nstderr {}",
+        String::from_utf8_lossy(&ran.stdout),
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    assert_eq!(
+        git(
+            &partial,
+            &["for-each-ref", "--format=%(refname) %(objectname)"]
+        ),
+        before_refs
+    );
+    let wire = kitline_core::wire::decode_triage_plan(&fs::read(&capnp_path).unwrap()).unwrap();
+    assert_eq!(wire.trunk, "main");
+    assert!(
+        wire.rows
+            .iter()
+            .any(|r| r.branch == b"refs/remotes/origin/feature"),
+        "{:?}",
+        wire.rows
+    );
 }

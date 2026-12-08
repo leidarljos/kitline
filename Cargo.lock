@@ -1490,6 +1490,7 @@ dependencies = [
 name = "kitline"
 version = "0.1.3"
 dependencies = [
+ "capnp",
  "clap",
  "gix",
  "kitline-core",
@@ -1502,6 +1503,7 @@ dependencies = [
 name = "kitline-core"
 version = "0.1.3"
 dependencies = [
+ "capnp",
  "claimdag",
  "deedar",
  "serde",
