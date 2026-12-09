@@ -1965,3 +1965,157 @@ fn siblings_forked_off_an_unnamed_commit_share_a_run() {
     );
     assert_verifies(&plan);
 }
+
+/// Legacy/malformed `Kitline-Change` trailers (slugs or non-reverse-hex) and
+/// multi-trailer squash commits on trunk or side branches must warn and keep
+/// triaging instead of aborting the whole repository.
+#[test]
+fn triage_tolerates_legacy_malformed_and_squashed_change_ids() {
+    let root = tmp();
+    let repo = root.join("repo");
+    init_empty(&repo);
+    commit_file(&repo, "root.txt", "root\n", &["root"]);
+    let base = git(&repo, &["rev-parse", "HEAD"]);
+
+    let id_one = "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk";
+    let id_two = "mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm";
+    let id_off = "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn";
+    let legacy_subj = "move the pair centre by half the hop";
+
+    // Trunk carries a legacy human-slug trailer, a non-reverse-hex trailer, and
+    // a squash-merge commit carrying two distinct valid Kitline-Change trailers.
+    commit_file(
+        &repo,
+        "slug.txt",
+        "trunk-slug\n",
+        &[legacy_subj, "Kitline-Change: divacancy-centre-hop"],
+    );
+    let slug_sha = git(&repo, &["rev-parse", "HEAD"]);
+    commit_file(
+        &repo,
+        "badhex.txt",
+        "trunk-badhex\n",
+        &[
+            "note on-the-fly potentials for ice VII",
+            "Kitline-Change: rewwkjvovhoffwnzthsghxcmnemvtqoq",
+        ],
+    );
+    let badhex_sha = git(&repo, &["rev-parse", "HEAD"]);
+    commit_file(
+        &repo,
+        "squash.txt",
+        "trunk-squash\n",
+        &[
+            "squash two stamped changes onto trunk",
+            &format!("first part\n\nKitline-Change: {id_one}"),
+            &format!("second part\n\nKitline-Change: {id_two}"),
+        ],
+    );
+
+    // Branch matching one of the squashed ids on trunk -> DROP by change-id.
+    branch_from(
+        &repo,
+        &base,
+        "from-squash",
+        "from-squash.txt",
+        "side-one\n",
+        &[
+            "first change rewritten",
+            &format!("Kitline-Change: {id_one}"),
+        ],
+    );
+    // Branch carrying the legacy slug trailer with matching long subject -> DROP by subject.
+    branch_from(
+        &repo,
+        &base,
+        "legacy-match",
+        "legacy-side.txt",
+        "side-slug\n",
+        &[legacy_subj, "Kitline-Change: divacancy-centre-hop"],
+    );
+    // Branch carrying an unlanded legacy slug -> stays REST (not aborted).
+    branch_from(
+        &repo,
+        &base,
+        "legacy-open",
+        "legacy-open.txt",
+        "open-slug\n",
+        &[
+            "unlanded branch with legacy slug trailer",
+            "Kitline-Change: catalog-arrhenius-rate",
+        ],
+    );
+    let legacy_open_sha = git(&repo, &["rev-parse", "legacy-open"]);
+    // Branch squash with one landed id and one unlanded id -> must NOT falsely drop.
+    branch_from(
+        &repo,
+        &base,
+        "partial-squash",
+        "partial-squash.txt",
+        "partial\n",
+        &[
+            "partial squash that still has unlanded work",
+            &format!("part one\n\nKitline-Change: {id_two}"),
+            &format!("part two\n\nKitline-Change: {id_off}"),
+        ],
+    );
+
+    let plan = root.join("plan.org");
+    let ran = Command::new(env!("CARGO_BIN_EXE_kitline"))
+        .args([
+            "triage",
+            repo.to_str().unwrap(),
+            "--trunk",
+            "main",
+            "--out",
+            plan.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&ran.stderr);
+    assert_eq!(
+        ran.status.code(),
+        Some(0),
+        "stdout {}\nstderr {stderr}",
+        String::from_utf8_lossy(&ran.stdout)
+    );
+    assert!(
+        stderr.contains("divacancy-centre-hop") && stderr.contains(&slug_sha),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("rewwkjvovhoffwnzthsghxcmnemvtqoq") && stderr.contains(&badhex_sha),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("catalog-arrhenius-rate") && stderr.contains(&legacy_open_sha),
+        "{stderr}"
+    );
+
+    let text = fs::read_to_string(&plan).unwrap();
+    let parsed = parse(&text);
+    let section = |name: &str| {
+        parsed
+            .section
+            .get(&format!("refs/heads/{name}"))
+            .cloned()
+            .unwrap_or_default()
+    };
+    let grade = |name: &str| {
+        parsed.rows[&format!("refs/heads/{name}")]
+            .get("grade")
+            .cloned()
+            .unwrap_or_default()
+    };
+
+    assert_eq!(section("from-squash"), "DROP", "{text}");
+    assert_eq!(grade("from-squash"), "change-id", "{text}");
+    assert_eq!(section("legacy-match"), "DROP", "{text}");
+    assert_eq!(grade("legacy-match"), "subject", "{text}");
+    assert_eq!(section("legacy-open"), "REST", "{text}");
+    assert_eq!(grade("legacy-open"), "open", "{text}");
+    assert_eq!(section("partial-squash"), "REST", "{text}");
+    assert_eq!(grade("partial-squash"), "open", "{text}");
+
+    assert_verifies(&plan);
+}

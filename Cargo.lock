@@ -1496,6 +1496,7 @@ dependencies = [
  "kitline-core",
  "serde",
  "sha2",
+ "tempfile",
  "toml",
 ]
 

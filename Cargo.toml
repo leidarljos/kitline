@@ -27,4 +27,5 @@ clap = { version = "4.5", features = ["derive"] }
 kitline-core = { path = "crates/kitline-core" }
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10.9"
+tempfile = "3.27.0"
 toml = "0.8"

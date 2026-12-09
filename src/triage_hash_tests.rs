@@ -12,7 +12,12 @@ fn renamed_non_ascii_paths_keep_their_patch_ids_in_both_git_modes() {
         let revision = kitline_core::revision(&repo, "HEAD^", "HEAD").unwrap();
         let triage = super::patch_id(&repo, "HEAD^", "HEAD").unwrap().unwrap();
         assert_eq!(triage, "80061edca6dd3f4f0bef37d4ac04611dd0d813e9");
-        std::fs::write(output, format!("{revision:?}\n{triage}\n")).unwrap();
+        let head = common::head(&repo);
+        let mut cache = super::PatchCache::new();
+        super::bulk_patches(&repo, "HEAD^..HEAD", &mut cache).unwrap();
+        let bulk = cache.get(&head).cloned().flatten().unwrap();
+        assert_eq!(bulk, triage);
+        std::fs::write(output, format!("{revision:?}\n{triage}\n{bulk}\n")).unwrap();
         return;
     }
 

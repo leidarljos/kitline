@@ -26,8 +26,9 @@
 
 use crate::gitutil;
 use clap::Parser;
-use kitline_core::ChangeId;
+use kitline_core::{ChangeId, LenientTrailers};
 use sha2::{Digest, Sha256};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
@@ -35,11 +36,35 @@ use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Patch-id of a trunk commit against its first parent. `None` is a root
-/// or an empty diff. Shared across heads so each trunk commit is diffed once.
-type PatchCache = HashMap<String, Option<String>>;
+/// Patch ids by commit (against first parent; `None` for a root or empty diff)
+/// plus the trunk ranges already primed in bulk so each commit is diffed once.
+#[derive(Default)]
+struct PatchCache {
+    ids: HashMap<String, Option<String>>,
+    /// Merge bases whose `base..trunk` range is fully loaded in `ids`.
+    primed: Vec<String>,
+    /// Fast exact-hit set of merge bases already covered by `primed`.
+    primed_set: HashSet<String>,
+}
+
+impl PatchCache {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn contains(&self, commit: &str) -> bool {
+        self.ids.contains_key(commit)
+    }
+
+    fn get(&self, commit: &str) -> Option<&Option<String>> {
+        self.ids.get(commit)
+    }
+
+    fn insert(&mut self, commit: String, id: Option<String>) {
+        self.ids.insert(commit, id);
+    }
+}
 
 const COLS: &[&str] = &[
     "branch",
@@ -101,12 +126,12 @@ struct Out {
 }
 
 struct Scratch {
-    path: PathBuf,
+    dir: tempfile::TempDir,
 }
 
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+impl Scratch {
+    fn path(&self) -> &Path {
+        self.dir.path()
     }
 }
 
@@ -128,6 +153,36 @@ struct Ctx<'a> {
 struct TrunkMarks {
     ids: HashSet<ChangeId>,
     subjects: HashSet<String>,
+    warned: RefCell<HashSet<(String, String)>>,
+    /// Memoized lenient trailer parses by commit sha so stacked branches do not
+    /// re-invoke `git interpret-trailers` for shared commits.
+    parsed: RefCell<HashMap<String, LenientTrailers>>,
+}
+
+impl TrunkMarks {
+    fn warn_invalid(&self, sha: &str, bad: &str) {
+        if self
+            .warned
+            .borrow_mut()
+            .insert((sha.to_string(), bad.to_string()))
+        {
+            eprintln!("triage: warning: ignoring invalid Kitline-Change '{bad}' on {sha}");
+        }
+    }
+
+    fn trailers_for(&self, message: &str) -> Result<LenientTrailers, String> {
+        if !message.to_ascii_lowercase().contains("kitline-change:") {
+            return Ok(LenientTrailers::default());
+        }
+        if let Some(cached) = self.parsed.borrow().get(message) {
+            return Ok(cached.clone());
+        }
+        let found = message_changes(message)?;
+        self.parsed
+            .borrow_mut()
+            .insert(message.to_string(), found.clone());
+        Ok(found)
+    }
 }
 
 struct Cherry {
@@ -249,10 +304,10 @@ fn plan(cli: &TriageCli) -> Result<(), String> {
     let scratch = scratch_dir()?;
     let (work_repo, scratch_objects) = if repo.exists() {
         require_full_history(&repo)?;
-        let objs = prepare_scratch_objects(&repo, &scratch.path)?;
+        let objs = prepare_scratch_objects(&repo, scratch.path())?;
         (repo.clone(), Some(objs))
     } else {
-        let bare = scratch.path.join("bare.git");
+        let bare = scratch.path().join("bare.git");
         clone_bare(&repo, &bare)?;
         require_full_history(&bare)?;
         (bare, None)
@@ -423,10 +478,10 @@ fn verify(path: &Path) -> Result<(), String> {
     let scratch = scratch_dir()?;
     let (work_repo, scratch_objects) = if plan.repo.exists() {
         require_full_history(&plan.repo)?;
-        let objs = prepare_scratch_objects(&plan.repo, &scratch.path)?;
+        let objs = prepare_scratch_objects(&plan.repo, scratch.path())?;
         (plan.repo.clone(), Some(objs))
     } else {
-        let bare = scratch.path.join("bare.git");
+        let bare = scratch.path().join("bare.git");
         clone_bare(&plan.repo, &bare)?;
         require_full_history(&bare)?;
         (bare, None)
@@ -580,7 +635,7 @@ fn check_holds(
     match check {
         "ancestor" => Ok(gitutil::is_ancestor(ctx.repo, sha, ctx.trunk_sha)),
         "patch-equal" => {
-            let cherries = cherry(ctx.repo, ctx.trunk_sha, sha)?;
+            let cherries = cherry(ctx.repo, ctx.trunk_sha, sha, patches)?;
             let all = !cherries.is_empty() && cherries.iter().all(|c| c.upstream);
             Ok(all && noop)
         }
@@ -715,7 +770,7 @@ fn decide(
             "ancestor of trunk",
         ));
     }
-    let cherries = cherry(ctx.repo, ctx.trunk_sha, &head.sha)?;
+    let cherries = cherry(ctx.repo, ctx.trunk_sha, &head.sha, patches)?;
     let all_up = !cherries.is_empty() && cherries.iter().all(|c| c.upstream);
     let some_up = cherries.iter().any(|c| c.upstream);
     let some_new = cherries.iter().any(|c| !c.upstream);
@@ -1633,7 +1688,214 @@ fn canonical_stamp(display: &str) -> String {
     }
 }
 
-fn cherry(repo: &Path, trunk: &str, branch: &str) -> Result<Vec<Cherry>, String> {
+/// `git cherry trunk branch`, answered from bulk patch ids.
+///
+/// Each branch commit (merges left out, oldest first) is upstream when its
+/// patch id equals that of a non-merge commit reachable from the trunk and not
+/// from the branch. `git cherry` recomputes the trunk side for every branch;
+/// here it is streamed once per trunk slice and shared across branches.
+/// Without a merge base this falls back to `git cherry`.
+fn cherry(
+    repo: &Path,
+    trunk: &str,
+    branch: &str,
+    patches: &mut PatchCache,
+) -> Result<Vec<Cherry>, String> {
+    let Some(base) = merge_base(repo, trunk, branch)? else {
+        return git_cherry(repo, trunk, branch);
+    };
+    let range = format!("{trunk}..{branch}");
+    let branch_commits = rev_list(repo, &["--reverse", "--no-merges"], &range)?;
+    if branch_commits.is_empty() {
+        return Ok(Vec::new());
+    }
+    prime_trunk(repo, &base, trunk, patches)?;
+    let upstream_ids: HashSet<String> =
+        rev_list(repo, &["--no-merges"], &format!("{branch}..{trunk}"))?
+            .iter()
+            .filter_map(|commit| patches.get(commit).cloned().flatten())
+            .collect();
+    bulk_patches(repo, &range, patches)?;
+    let mut rows = Vec::with_capacity(branch_commits.len());
+    for sha in branch_commits {
+        let id = match patches.get(&sha) {
+            Some(id) => id.clone(),
+            None => commit_patch(repo, &sha, patches)?,
+        };
+        let upstream = id.is_some_and(|id| upstream_ids.contains(&id));
+        rows.push(Cherry { upstream, sha });
+    }
+    Ok(rows)
+}
+
+fn rev_list(repo: &Path, flags: &[&str], range: &str) -> Result<Vec<String>, String> {
+    let mut args = vec!["rev-list"];
+    args.extend_from_slice(flags);
+    args.extend_from_slice(&["--end-of-options", range]);
+    let out = git_ok(repo, &args)?;
+    Ok(out
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect())
+}
+
+/// Ensure every commit in `base..trunk` is loaded in `patches`.
+///
+/// If an earlier `done` is an ancestor of `base`, `done..trunk` already covers
+/// `base..trunk`. If `base` is an ancestor of `done`, only the newly exposed
+/// slice `base..done` needs streaming because `done` is an ancestor of `trunk`.
+fn prime_trunk(
+    repo: &Path,
+    base: &str,
+    trunk: &str,
+    patches: &mut PatchCache,
+) -> Result<(), String> {
+    if patches.primed_set.contains(base) {
+        return Ok(());
+    }
+    if patches
+        .primed
+        .iter()
+        .any(|done| gitutil::is_ancestor(repo, done, base))
+    {
+        patches.primed_set.insert(base.to_string());
+        return Ok(());
+    }
+    if let Some(pos) = patches
+        .primed
+        .iter()
+        .position(|done| gitutil::is_ancestor(repo, base, done))
+    {
+        let older_top = patches.primed[pos].clone();
+        bulk_patches(repo, &format!("{base}..{older_top}"), patches)?;
+        patches.primed[pos] = base.to_string();
+        patches.primed_set.insert(base.to_string());
+        return Ok(());
+    }
+    bulk_patches(repo, &format!("{base}..{trunk}"), patches)?;
+    patches.primed.push(base.to_string());
+    patches.primed_set.insert(base.to_string());
+    Ok(())
+}
+
+fn is_hex_oid(s: &str) -> bool {
+    (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Stream patch ids for every uncached commit in `range` via one
+/// `git log --stdin --no-walk=unsorted -p | git patch-id --stable` pipeline,
+/// using the same diff flags as [`patch_id`] so hermetic and operator git
+/// configurations produce identical patch ids while diffing each commit at most once.
+fn bulk_patches(repo: &Path, range: &str, patches: &mut PatchCache) -> Result<(), String> {
+    let commits = rev_list(repo, &[], range)?;
+    let missing: Vec<String> = commits
+        .into_iter()
+        .filter(|commit| !patches.contains(commit))
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let mut log_cmd = Command::new("git");
+    kitline_core::gitenv::configure(&mut log_cmd);
+    log_cmd
+        .arg("--no-pager")
+        .arg("-C")
+        .arg(repo)
+        .args([
+            "-c",
+            "core.quotePath=true",
+            "log",
+            "--stdin",
+            "--no-walk=unsorted",
+            "--format=%H",
+            "--diff-merges=first-parent",
+            "-p",
+            "--find-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--binary",
+            "--full-index",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut log = log_cmd.spawn().map_err(|e| format!("git log: {e}"))?;
+    let log_in = log.stdin.take().ok_or("git log stdin was not piped")?;
+    let diff = log.stdout.take().ok_or("git log stdout was not piped")?;
+    let mut ids_cmd = Command::new("git");
+    kitline_core::gitenv::configure(&mut ids_cmd);
+    ids_cmd
+        .arg("--no-pager")
+        .arg("-C")
+        .arg(repo)
+        .args(["patch-id", "--stable"])
+        .stdin(Stdio::from(diff))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let ids = match ids_cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            drop(log_in);
+            let _ = log.kill();
+            let _ = log.wait();
+            return Err(format!("git patch-id: {e}"));
+        }
+    };
+    let mut write_err: Option<std::io::Error> = None;
+    let (out, logged) = std::thread::scope(|scope| {
+        let feeder = scope.spawn(|| {
+            let mut writer = std::io::BufWriter::new(log_in);
+            for commit in &missing {
+                writeln!(writer, "{commit}")?;
+            }
+            writer.flush()
+        });
+        let out = ids
+            .wait_with_output()
+            .map_err(|e| format!("git patch-id: {e}"));
+        if let Ok(Err(err)) = feeder.join() {
+            write_err = Some(err);
+        }
+        let logged = log.wait_with_output().map_err(|e| format!("git log: {e}"));
+        (out, logged)
+    });
+    let out = out?;
+    let logged = logged?;
+    if !logged.status.success() {
+        return Err(format!(
+            "log {range}: {}",
+            String::from_utf8_lossy(&logged.stderr).trim()
+        ));
+    }
+    if !out.status.success() {
+        return Err(format!(
+            "patch-id {range}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    if let Some(err) = write_err {
+        return Err(format!("log {range}: stdin: {err}"));
+    }
+    let mut found: HashMap<String, String> = HashMap::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(id), Some(commit)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if is_hex_oid(id) && is_hex_oid(commit) {
+            found.insert(commit.to_string(), id.to_string());
+        }
+    }
+    for commit in missing {
+        let id = found.remove(&commit);
+        patches.insert(commit, id);
+    }
+    Ok(())
+}
+
+fn git_cherry(repo: &Path, trunk: &str, branch: &str) -> Result<Vec<Cherry>, String> {
     let out = gitutil::git(repo, &["cherry", "--end-of-options", trunk, branch]);
     if out.status != 0 {
         return Err(format!("cherry {branch}: {}", out.stderr.trim()));
@@ -1674,6 +1936,7 @@ fn squash_hit(
     let Some(want) = patch_id(repo, base, branch)? else {
         return Ok(None);
     };
+    prime_trunk(repo, base, trunk, patches)?;
     let listed = git_ok(
         repo,
         &[
@@ -1972,12 +2235,11 @@ fn verify_ref(repo: &Path, spec: &str) -> Option<String> {
 }
 
 fn scratch_dir() -> Result<Scratch, String> {
-    static N: AtomicU64 = AtomicU64::new(0);
-    let n = N.fetch_add(1, Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!("kitline-triage-{}-{n}", std::process::id()));
-    let _ = fs::remove_dir_all(&path);
-    fs::create_dir_all(&path).map_err(|e| e.to_string())?;
-    Ok(Scratch { path })
+    let dir = tempfile::Builder::new()
+        .prefix("kitline-triage-")
+        .tempdir()
+        .map_err(|e| e.to_string())?;
+    Ok(Scratch { dir })
 }
 
 fn write_text(path: &Path, text: &str) -> Result<(), String> {
@@ -2926,11 +3188,13 @@ fn commit_upstream(commit: &Logged, marks: &TrunkMarks) -> Result<Upstream, Stri
     if commit.broken {
         return Ok(Upstream::None);
     }
-    let on_id = match message_change(&commit.message) {
-        Ok(Some(id)) => marks.ids.contains(&id),
-        Ok(None) => false,
-        Err(err) => return Err(format!("{err} ({})", commit.sha)),
-    };
+    let found = marks.trailers_for(&commit.message)?;
+    for bad in &found.invalid {
+        marks.warn_invalid(&commit.sha, bad);
+    }
+    let on_id = found.invalid.is_empty()
+        && !found.ids.is_empty()
+        && found.ids.iter().all(|id| marks.ids.contains(id));
     let on_subject = marks.subjects.contains(&commit.subject);
     Ok(kind_of(on_id, &commit.subject, on_subject))
 }
@@ -2949,15 +3213,18 @@ fn subject_words(subject: &str) -> usize {
     subject.split_whitespace().count()
 }
 
-fn message_change(message: &str) -> Result<Option<ChangeId>, String> {
-    if !message.to_ascii_lowercase().contains("kitline-change:") {
-        return Ok(None);
-    }
-    kitline_core::read(message).map_err(|err| err.to_string())
+fn message_changes(message: &str) -> Result<LenientTrailers, String> {
+    kitline_core::read_lenient(message).map_err(|err| err.to_string())
 }
 
 fn trunk_marks(repo: &Path, trunk: &str) -> Result<TrunkMarks, String> {
     let logged = git_log(repo, false, trunk)?;
+    let marks = TrunkMarks {
+        ids: HashSet::new(),
+        subjects: HashSet::new(),
+        warned: RefCell::new(HashSet::new()),
+        parsed: RefCell::new(HashMap::new()),
+    };
     let mut ids = HashSet::new();
     let mut subjects = HashSet::new();
     for commit in logged {
@@ -2967,13 +3234,18 @@ fn trunk_marks(repo: &Path, trunk: &str) -> Result<TrunkMarks, String> {
         if !commit.subject.is_empty() {
             subjects.insert(commit.subject);
         }
-        if let Some(id) =
-            message_change(&commit.message).map_err(|err| format!("{err} ({})", commit.sha))?
-        {
-            ids.insert(id);
+        let found = marks.trailers_for(&commit.message)?;
+        for bad in &found.invalid {
+            marks.warn_invalid(&commit.sha, bad);
         }
+        ids.extend(found.ids);
     }
-    Ok(TrunkMarks { ids, subjects })
+    Ok(TrunkMarks {
+        ids,
+        subjects,
+        warned: marks.warned,
+        parsed: marks.parsed,
+    })
 }
 
 fn git_log(repo: &Path, no_merges: bool, range: &str) -> Result<Vec<Logged>, String> {
@@ -3382,6 +3654,8 @@ mod rule_tests {
         TrunkMarks {
             ids: HashSet::new(),
             subjects: HashSet::new(),
+            warned: RefCell::new(HashSet::new()),
+            parsed: RefCell::new(HashMap::new()),
         }
     }
 
@@ -3419,7 +3693,9 @@ mod rule_tests {
     fn change_id_on_trunk_drops_the_branch() {
         let id = ChangeId::from_bytes([1u8; 16]);
         let message = format!("record the parser change on the trunk\n\nKitline-Change: {id}\n");
-        assert_eq!(message_change(&message).unwrap(), Some(id));
+        let found = message_changes(&message).unwrap();
+        assert_eq!(found.ids, vec![id]);
+        assert!(found.invalid.is_empty());
         let mut marks = empty_marks();
         marks.ids.insert(id);
         let commit = logged("record the parser change on the trunk", &message);
@@ -3434,6 +3710,42 @@ mod rule_tests {
             }
             _ => panic!("expected change-id drop"),
         }
+    }
+
+    #[test]
+    fn invalid_and_squashed_change_ids_do_not_abort_and_do_not_overdrop() {
+        let id_a = ChangeId::from_bytes([1u8; 16]);
+        let id_b = ChangeId::from_bytes([2u8; 16]);
+        let subject = "move the pair centre by half the hop";
+        let legacy_msg = format!("{subject}\n\nKitline-Change: divacancy-centre-hop\n");
+        let mut marks = empty_marks();
+        let legacy_commit = logged(subject, &legacy_msg);
+        assert_eq!(
+            commit_upstream(&legacy_commit, &marks).unwrap(),
+            Upstream::None
+        );
+        marks.subjects.insert(subject.to_string());
+        assert_eq!(
+            commit_upstream(&legacy_commit, &marks).unwrap(),
+            Upstream::Subject
+        );
+
+        let squash_msg = format!(
+            "squash two changes together\n\nfirst\n\nKitline-Change: {id_a}\n\nsecond\n\nKitline-Change: {id_b}\n"
+        );
+        let squash_commit = logged("squash two changes together", &squash_msg);
+        marks.ids.insert(id_a);
+        // Only one of two ids is on trunk: must not drop.
+        assert_eq!(
+            commit_upstream(&squash_commit, &marks).unwrap(),
+            Upstream::None
+        );
+        marks.ids.insert(id_b);
+        // Both ids are on trunk: safe to drop.
+        assert_eq!(
+            commit_upstream(&squash_commit, &marks).unwrap(),
+            Upstream::Change
+        );
     }
 
     #[test]
@@ -3482,7 +3794,10 @@ mod rule_tests {
             kind_of(true, "one two three four five six", true),
             Upstream::Change
         );
-        assert_eq!(message_change("style: fmt\n").unwrap(), None);
+        assert_eq!(
+            message_changes("style: fmt\n").unwrap(),
+            LenientTrailers::default()
+        );
     }
 
     #[test]
