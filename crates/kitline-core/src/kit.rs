@@ -315,16 +315,30 @@ fn verify_deed_members(kit_dir: &Path, store: &Path, deed_id: &DeedId) -> Result
     Ok(())
 }
 
-/// Check member addresses, the bundle, the mbox, and the rev.
+/// Check member addresses, the bundle, the mbox, and the rev, returning
+/// the verified deed id, revision, and tip.
 /// `git am` of `series.mbox` onto the prerequisite must reproduce the
 /// bundle tip's tree and rev.
-pub fn kit_verify(repo: &Path, kit_dir: &Path, store: &Path) -> Result<Revision> {
+pub fn kit_verify_made(repo: &Path, kit_dir: &Path, store: &Path) -> Result<Made> {
     let repo = abs(repo)?;
     let kit_dir = abs(kit_dir)?;
     let store = abs(store)?;
     let (manifest, deed_id) = read_manifest(&kit_dir)?;
     verify_deed_members(&kit_dir, &store, &deed_id)?;
-    verify_git_kit(&repo, &kit_dir, &manifest)
+    let checked = verify_git_kit(&repo, &kit_dir, &manifest)?;
+    let tip = ObjectId::parse(&manifest.tip)?;
+    Ok(Made {
+        deed_id,
+        revision: checked,
+        tip,
+    })
+}
+
+/// Check member addresses, the bundle, the mbox, and the rev.
+/// `git am` of `series.mbox` onto the prerequisite must reproduce the
+/// bundle tip's tree and rev.
+pub fn kit_verify(repo: &Path, kit_dir: &Path, store: &Path) -> Result<Revision> {
+    kit_verify_made(repo, kit_dir, store).map(|made| made.revision)
 }
 
 fn write_bundle(repo: &Path, base: &ObjectId, tip: &ObjectId, dest: &Path) -> Result<()> {

@@ -3,7 +3,9 @@ mod common;
 
 use std::path::Path;
 
-use kitline_core::{identical, kit_make, kit_verify, mint, revision, stamp, Error};
+use kitline_core::{
+    identical, kit_make, kit_verify, kit_verify_made, mint, revision, stamp, Error,
+};
 
 fn commit_with_id(repo: &Path, message: &str, author: &str, committer: &str) {
     let id = mint();
@@ -85,6 +87,10 @@ fn bundle_and_mbox_share_one_rev_and_verify_rejects_a_flipped_byte() {
 
     let checked = kit_verify(&repo.path, &out, &store).unwrap();
     assert!(identical(&made.revision, &checked));
+    let checked_made = kit_verify_made(&repo.path, &out, &store).unwrap();
+    assert_eq!(checked_made.deed_id, made.deed_id);
+    assert_eq!(checked_made.tip, made.tip);
+    assert!(identical(&made.revision, &checked_made.revision));
 
     let out_b = root.path().join("kit-other");
     let again = kit_make(&repo.path, &format!("{base}..{tip}"), &out_b, &store, None).unwrap();

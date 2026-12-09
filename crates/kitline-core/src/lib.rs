@@ -24,8 +24,8 @@ pub use error::{Error, Result};
 pub use forge::{LandedSha, ReviewHandle, ReviewedHead, SetId};
 pub use kit::{
     default_deedar_store, kit_check, kit_diff, kit_freeze, kit_make, kit_pack, kit_provenance,
-    kit_verify, parse_kit_patches, KitDiffItem, KitDiffReport, KitPatchEntry, Made, PatchStatus,
-    SeriesRelation,
+    kit_verify, kit_verify_made, parse_kit_patches, KitDiffItem, KitDiffReport, KitPatchEntry,
+    Made, PatchStatus, SeriesRelation,
 };
 pub use rev::{identical, patch_equal, revision, tree_equal, Revision};
 pub use trailer::{carry, mint, read, read_commit, stamp, Stamped};

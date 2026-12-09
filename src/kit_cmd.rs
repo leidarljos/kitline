@@ -4,7 +4,7 @@ use clap::{Parser, Subcommand};
 use kitline_core::wire::{encode_kit_summary, WireKitSummary};
 use kitline_core::{
     default_deedar_store, kit_check, kit_diff, kit_freeze, kit_make, kit_pack, kit_provenance,
-    kit_verify, DeedId,
+    kit_verify_made, DeedId,
 };
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -258,14 +258,13 @@ fn dispatch(cmd: Action) -> Result<(), String> {
                     capnp,
                 )?;
             } else {
-                let checked =
-                    kit_verify(&repo, &kit_dir, &store_path).map_err(|e| e.to_string())?;
-                let made = kit_check(&repo, &kit_dir).map_err(|e| e.to_string())?;
+                let made =
+                    kit_verify_made(&repo, &kit_dir, &store_path).map_err(|e| e.to_string())?;
                 emit_summary(
                     &made.deed_id,
-                    checked.base.as_str(),
+                    made.revision.base.as_str(),
                     made.tip.as_str(),
-                    &checked.rev.to_string(),
+                    &made.revision.rev.to_string(),
                     true,
                     &kit_dir,
                     capnp,
