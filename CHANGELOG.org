@@ -1,6 +1,19 @@
 #+title: Changelog
 #+options: toc:nil num:nil ^:{}
 
+* 0.2.1
+
+** Fixed
+
+- =kitline triage= no longer aborts a repository when a commit carries a legacy or malformed =Kitline-Change= trailer or multiple distinct ids from a squash commit: =kitline_core::read_lenient= collects valid ids and invalid values without failing, =triage= prints one deduplicated warning per invalid =(commit, value)= to stderr, matches change-ids only when every id on a branch commit is valid and present on trunk, and otherwise falls back to long-subject matching
+- =kitline track= warns on malformed =Kitline-Change= trailers and falls back to =patch-id:<hex>= unless =--strict= is set; =--strict= and conflicting header/trailer ids still exit 1
+- =kitline triage= scratch directories use =tempfile::TempDir= instead of predictable =/tmp/kitline-triage-<pid>-<n>= paths
+
+** Changed
+
+- =kitline triage= streams only uncached commits through =git log --stdin --no-walk=unsorted -p | git patch-id --stable= in =PatchCache= and memoizes lenient trailer parses across stacked branches, avoiding repeated diffs and =git interpret-trailers= calls on shared history
+- =kitline kit verify= in store mode calls =kitline_core::kit_verify_made= once instead of running both =kit_verify= and =kit_check=, eliminating duplicate =series.mbox= replay
+
 * 0.2.0
 
 ** Added
