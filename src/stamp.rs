@@ -130,36 +130,44 @@ pub fn run_track() -> i32 {
                 eprintln!("track: no Kitline-Change");
                 return 1;
             }
-            match stable_patch_id(&repo, &commit_sha) {
-                Ok(Some(hex)) => {
-                    let res = WireTrackResult {
-                        rev,
-                        commit_sha,
-                        id: format!("patch-id:{hex}"),
-                        source: WireTrackSource::PatchId,
-                        found: true,
-                    };
-                    emit_track(&res, cli.capnp)
-                }
-                Ok(None) => {
-                    eprintln!("track: warning: no Kitline-Change and no patch-id for {rev}");
-                    if cli.capnp {
-                        let res = WireTrackResult {
-                            rev,
-                            commit_sha,
-                            id: String::new(),
-                            source: WireTrackSource::None,
-                            found: false,
-                        };
-                        emit_track(&res, true)
-                    } else {
-                        0
-                    }
-                }
-                Err(err) => {
-                    eprintln!("track: {err}");
-                    1
-                }
+            fallback_patch_id(&repo, rev, commit_sha, cli.capnp)
+        }
+        Err(kitline_core::Error::Trailer(reason)) if !cli.strict => {
+            eprintln!("track: warning: ignoring invalid Kitline-Change on {commit_sha}: {reason}");
+            fallback_patch_id(&repo, rev, commit_sha, cli.capnp)
+        }
+        Err(err) => {
+            eprintln!("track: {err}");
+            1
+        }
+    }
+}
+
+fn fallback_patch_id(repo: &Path, rev: String, commit_sha: String, capnp: bool) -> i32 {
+    match stable_patch_id(repo, &commit_sha) {
+        Ok(Some(hex)) => {
+            let res = WireTrackResult {
+                rev,
+                commit_sha,
+                id: format!("patch-id:{hex}"),
+                source: WireTrackSource::PatchId,
+                found: true,
+            };
+            emit_track(&res, capnp)
+        }
+        Ok(None) => {
+            eprintln!("track: warning: no Kitline-Change and no patch-id for {rev}");
+            if capnp {
+                let res = WireTrackResult {
+                    rev,
+                    commit_sha,
+                    id: String::new(),
+                    source: WireTrackSource::None,
+                    found: false,
+                };
+                emit_track(&res, true)
+            } else {
+                0
             }
         }
         Err(err) => {

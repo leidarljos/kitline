@@ -4,8 +4,8 @@ mod common;
 use std::path::Path;
 
 use kitline_core::{
-    carry, mint, read, read_commit, stamp, work_id, ChangeId, Error, LandedSha, ReviewHandle,
-    ReviewedHead, SetId,
+    carry, mint, read, read_commit, read_lenient, stamp, work_id, ChangeId, Error, LandedSha,
+    LenientTrailers, ReviewHandle, ReviewedHead, SetId,
 };
 
 fn read_at(repo: &Path, spec: &str) -> ChangeId {
@@ -344,4 +344,73 @@ fn stamp_without_final_lf_is_read_back_from_the_commit() {
         ],
     );
     assert_eq!(read_at(&repo.path, "HEAD"), id);
+}
+
+#[test]
+fn read_lenient_collects_valid_ids_and_reports_legacy_values_without_aborting() {
+    let id1 = mint();
+    let id2 = mint();
+
+    let slug = "fix(divacancy): move pair centre\n\nKitline-Change: divacancy-centre-hop\n";
+    assert!(read(slug).is_err());
+    assert_eq!(
+        read_lenient(slug).unwrap(),
+        LenientTrailers {
+            ids: Vec::new(),
+            invalid: vec!["divacancy-centre-hop".to_string()],
+        }
+    );
+
+    let bad_hex = "docs: note potentials\n\nKitline-Change: rewwkjvovhoffwnzthsghxcmnemvtqoq\n";
+    assert!(read(bad_hex).is_err());
+    assert_eq!(
+        read_lenient(bad_hex).unwrap(),
+        LenientTrailers {
+            ids: Vec::new(),
+            invalid: vec!["rewwkjvovhoffwnzthsghxcmnemvtqoq".to_string()],
+        }
+    );
+
+    let squashed = format!(
+        "feat: combined PR (#42)\n\n* first change\n\nKitline-Change: {id1}\nSigned-off-by: Alice <a@b.c>\n\n* second change\n\nKitline-Change: {id2}\n"
+    );
+    assert_eq!(
+        read_lenient(&squashed).unwrap(),
+        LenientTrailers {
+            ids: vec![id1, id2],
+            invalid: Vec::new(),
+        }
+    );
+
+    let disagree = format!("feat: combined\n\nKitline-Change: {id1}\nKitline-Change: {id2}\n");
+    assert!(matches!(read(&disagree), Err(Error::Disagree { .. })));
+    assert_eq!(
+        read_lenient(&disagree).unwrap(),
+        LenientTrailers {
+            ids: vec![id1, id2],
+            invalid: Vec::new(),
+        }
+    );
+
+    let mixed = format!(
+        "feat: mixed squash\n\nlegacy\n\nKitline-Change: legacy-slug\n\nnew\n\nKitline-Change: {id1}\n"
+    );
+    assert_eq!(
+        read_lenient(&mixed).unwrap(),
+        LenientTrailers {
+            ids: vec![id1],
+            invalid: vec!["legacy-slug".to_string()],
+        }
+    );
+
+    let prose_and_divider = format!(
+        "docs: mention Kitline-Change: not-a-trailer in body\n\n  Kitline-Change: indented-quote\n\nKitline-Change: {id1}\n---\ndiff --git a/f b/f\n+Kitline-Change: diff-line\n"
+    );
+    assert_eq!(
+        read_lenient(&prose_and_divider).unwrap(),
+        LenientTrailers {
+            ids: vec![id1],
+            invalid: Vec::new(),
+        }
+    );
 }

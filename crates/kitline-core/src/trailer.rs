@@ -15,6 +15,16 @@ pub struct Stamped {
     pub added: bool,
 }
 
+/// Result of scanning a commit message for `Kitline-Change` trailers without
+/// aborting on malformed/legacy values or multiple distinct ids (e.g. squashes).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LenientTrailers {
+    /// All valid `ChangeId`s found, deduplicated in encounter order.
+    pub ids: Vec<ChangeId>,
+    /// Any `Kitline-Change` trailer values that failed `ChangeId::parse`.
+    pub invalid: Vec<String>,
+}
+
 /// 128 random bits from `/dev/urandom`.
 pub fn mint() -> ChangeId {
     let mut bytes = [0u8; 16];
@@ -26,6 +36,30 @@ pub fn mint() -> ChangeId {
 /// Read a `Kitline-Change` trailer from a commit message.
 pub fn read(text: &str) -> Result<Option<ChangeId>> {
     message_change_id(text)
+}
+
+/// Scan a commit message for all `Kitline-Change` trailers without failing on
+/// malformed/legacy values or multiple distinct ids (such as squash commits).
+///
+/// Valid ids are collected in [`LenientTrailers::ids`] (deduplicated in
+/// encounter order); malformed values are collected in
+/// [`LenientTrailers::invalid`] so callers can warn and continue. Returns `Err`
+/// only when `git interpret-trailers` itself fails to run.
+pub fn read_lenient(text: &str) -> Result<LenientTrailers> {
+    if !text.to_ascii_lowercase().contains("kitline-change:") {
+        return Ok(LenientTrailers::default());
+    }
+    let mut out = LenientTrailers::default();
+    for value in earlier_paragraph_kitline_values(text) {
+        record_lenient_value(value, &mut out);
+    }
+    for (key, value) in trailer_lines(text)? {
+        if !key.eq_ignore_ascii_case("Kitline-Change") {
+            continue;
+        }
+        record_lenient_value(&value, &mut out);
+    }
+    Ok(out)
 }
 
 /// Read a raw commit object. A jj `change-id` header and a `Kitline-Change`
@@ -215,6 +249,73 @@ fn ids_ending_earlier_paragraphs(message: &str) -> Result<Option<ChangeId>> {
         found = Some(id);
     }
     Ok(found)
+}
+
+fn record_lenient_value(value: &str, out: &mut LenientTrailers) {
+    match ChangeId::parse(value) {
+        Ok(id) => {
+            if !out.ids.contains(&id) {
+                out.ids.push(id);
+            }
+        }
+        Err(_) => {
+            let raw = value.trim().to_string();
+            if !out.invalid.contains(&raw) {
+                out.invalid.push(raw);
+            }
+        }
+    }
+}
+
+fn is_trailer_key(key: &str) -> bool {
+    !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+/// Non-indented `Kitline-Change:` values inside the trailing trailer block of
+/// paragraphs before the final paragraph (and before any `---` divider).
+fn earlier_paragraph_kitline_values(message: &str) -> Vec<&str> {
+    let mut paragraphs: Vec<Vec<&str>> = Vec::new();
+    let mut current: Vec<&str> = Vec::new();
+    for raw in message.split('\n') {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        if is_divider_line(line) {
+            break;
+        }
+        if line.is_empty() {
+            if !current.is_empty() {
+                paragraphs.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
+        current.push(line);
+    }
+    if !current.is_empty() {
+        paragraphs.push(current);
+    }
+    if paragraphs.len() < 2 {
+        return Vec::new();
+    }
+    let mut values = Vec::new();
+    for para in &paragraphs[..paragraphs.len() - 1] {
+        let mut para_vals = Vec::new();
+        for &line in para.iter().rev() {
+            if line.starts_with(char::is_whitespace) {
+                break;
+            }
+            let Some((key, value)) = line.split_once(':') else {
+                break;
+            };
+            if !is_trailer_key(key) {
+                break;
+            }
+            if key.eq_ignore_ascii_case("Kitline-Change") {
+                para_vals.push(value);
+            }
+        }
+        para_vals.reverse();
+        values.extend(para_vals);
+    }
+    values
 }
 
 fn kitline_ids(lines: &[(String, String)]) -> Result<Option<ChangeId>> {

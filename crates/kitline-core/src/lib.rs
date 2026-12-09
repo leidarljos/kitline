@@ -28,5 +28,5 @@ pub use kit::{
     Made, PatchStatus, SeriesRelation,
 };
 pub use rev::{identical, patch_equal, revision, tree_equal, Revision};
-pub use trailer::{carry, mint, read, read_commit, stamp, Stamped};
+pub use trailer::{carry, mint, read, read_commit, read_lenient, stamp, LenientTrailers, Stamped};
 pub use work::work_id;

@@ -418,6 +418,66 @@ fn stamp_then_track_round_trips_the_change_id() {
         .unwrap();
     assert_ne!(strict_empty.status.code(), Some(0));
     assert!(String::from_utf8_lossy(&strict_empty.stderr).contains("no Kitline-Change"));
+
+    // Legacy malformed Kitline-Change warns and falls back to patch-id unless --strict.
+    commit_file(
+        &repo,
+        "legacy.txt",
+        "legacy\n",
+        "fix(divacancy): legacy slug\n\nKitline-Change: divacancy-centre-hop",
+        "2020-01-03T00:00:00Z",
+    );
+    let legacy_track = Command::new(bin)
+        .args(["track", "HEAD", "--repo", repo.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(
+        legacy_track.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&legacy_track.stderr)
+    );
+    let legacy_id = String::from_utf8_lossy(&legacy_track.stdout)
+        .trim()
+        .to_string();
+    assert!(
+        legacy_id.starts_with("patch-id:") && legacy_id.len() == "patch-id:".len() + 40,
+        "{legacy_id}"
+    );
+    assert!(
+        String::from_utf8_lossy(&legacy_track.stderr).contains("warning:"),
+        "{}",
+        String::from_utf8_lossy(&legacy_track.stderr)
+    );
+    let legacy_capnp = Command::new(bin)
+        .args(["track", "HEAD", "--repo", repo.to_str().unwrap(), "--capnp"])
+        .output()
+        .unwrap();
+    assert_eq!(legacy_capnp.status.code(), Some(0));
+    let decoded_legacy = kitline_core::wire::decode_track_result(&legacy_capnp.stdout).unwrap();
+    assert_eq!(
+        decoded_legacy.source,
+        kitline_core::wire::WireTrackSource::PatchId
+    );
+    assert_eq!(decoded_legacy.id, legacy_id);
+    assert!(decoded_legacy.found);
+
+    let strict_legacy = Command::new(bin)
+        .args([
+            "track",
+            "HEAD",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--strict",
+        ])
+        .output()
+        .unwrap();
+    assert_ne!(strict_legacy.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&strict_legacy.stderr).contains("divacancy-centre-hop"),
+        "{}",
+        String::from_utf8_lossy(&strict_legacy.stderr)
+    );
 }
 
 fn section(text: &str, title: &str) -> String {
