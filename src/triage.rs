@@ -314,6 +314,10 @@ fn plan(cli: &TriageCli) -> Result<(), String> {
     };
     let trunk_ref = trunk_ref(&work_repo, &cli.trunk, &cli.remote)?;
     let trunk_sha = trunk_tip(&work_repo, &cli.trunk, &cli.remote)?;
+    if let Some(warning) = stale_trunk(&work_repo, &trunk_ref, &trunk_sha, &cli.trunk, &cli.remote)
+    {
+        eprintln!("triage: {warning}");
+    }
     let trunk_tree = git_ok(
         &work_repo,
         &[
@@ -2211,6 +2215,33 @@ fn trunk_ref(repo: &Path, trunk: &str, remote: &str) -> Result<Vec<u8>, String> 
         .find(|spec| verify_ref(repo, spec).is_some())
         .map(|spec| spec.clone().into_bytes())
         .ok_or_else(|| trunk_not_found(trunk, &tried))
+}
+
+/// A local trunk that the remote-tracking trunk has moved past. Ahead and
+/// behind are then counted against a tip that is no longer the trunk, so a
+/// branch already behind the remote reads as current.
+fn stale_trunk(
+    repo: &Path,
+    trunk_ref: &[u8],
+    trunk_sha: &str,
+    trunk: &str,
+    remote: &str,
+) -> Option<String> {
+    let local = format!("refs/heads/{trunk}");
+    if trunk_ref != local.as_bytes() {
+        return None;
+    }
+    let tracking = format!("refs/remotes/{remote}/{trunk}");
+    let remote_sha = verify_ref(repo, &tracking)?;
+    if remote_sha == trunk_sha {
+        return None;
+    }
+    let (missing, _) = gitutil::ahead_behind(repo, trunk_sha, &remote_sha)?;
+    (missing > 0).then(|| {
+        format!(
+            "local {trunk} is {missing} commits behind {remote}/{trunk}; ahead and behind count against the local tip (update {trunk} for a plan against the remote)"
+        )
+    })
 }
 
 fn trunk_tip(repo: &Path, trunk: &str, remote: &str) -> Result<String, String> {
