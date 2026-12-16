@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.3.3 - 2026-12-16
+
+### Added
+
+- `kitline triage prune --chunk` batches SHA-leased atomic remote branch deletions (default 50; `0` for one push).
+- `kitline triage prune --local-only` restricts local prunes to `refs/heads/*`, leaving `refs/remotes/*` untouched.
+- `kitline triage prune --skip-checked-out` skips branches checked out in the primary or linked worktrees with a stderr warning instead of aborting.
+
+### Changed
+
+- `--include` and `--exclude` globs starting with `refs/` match full ref names (`refs/heads/*`, `refs/remotes/origin/*`); other globs continue matching short branch names.
+- `kitline triage prune --remote <remote>` selects only `refs/remotes/<remote>/*` (falling back to `refs/heads/*` on mirror plans), deduplicates by short name, and leaves other remotes untouched.
+- Local `kitline triage prune` refuses to delete any branch checked out in a linked worktree before creating backups or modifying refs unless `--skip-checked-out` is passed.
+
 ## 0.3.2 - 2026-12-16
 
 ### Added
