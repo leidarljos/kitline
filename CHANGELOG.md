@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.1 - 2026-12-16
+
+### Fixed
+
+- `kitline triage` warns when the local trunk branch is behind its remote-tracking ref and reports how many commits the local trunk lacks.
+
 ## 0.3.0 - 2026-12-16
 
 ### Added
