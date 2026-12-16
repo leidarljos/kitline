@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.3.2 - 2026-12-16
+
+### Added
+
+- `kitline triage --jobs` probes independent merge-tree pairs in parallel.
+- `kitline triage --max-list` caps the `conflicts`, `dropped`, and patch-equal cells. Extra entries are written as `,+N more`.
+
+### Changed
+
+- `kitline triage` grades each distinct tip once and skips a merge-tree probe when that tip is not ahead of the trunk.
+- Read-only conflict probes use Git's built-in 3-way text merge, so a configured external merge driver is not started for every file.
+- `KITLINE_GIT`, when set to a non-empty path, is the git executable kitline runs.
+
 ## 0.3.1 - 2026-12-16
 
 ### Fixed
