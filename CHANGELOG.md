@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.4 - 2026-12-16
+
+### Changed
+
+- `toml` is 1.2.
+- GitHub Actions references are pinned to the current release SHAs.
+
 ## 0.3.3 - 2026-12-16
 
 ### Added
