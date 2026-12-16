@@ -2813,6 +2813,11 @@ fn range_patch(
     Ok(id)
 }
 
+struct TipDiff {
+    key: String,
+    id: Option<String>,
+}
+
 /// `git diff base tip | patch-id` for every head that shares history with trunk.
 /// Squash grading reads these back instead of diffing one tip at a time.
 fn prime_tip_diffs(
@@ -2839,7 +2844,8 @@ fn prime_tip_diffs(
         return Ok(());
     }
     let jobs = patch_jobs(pairs.len());
-    let mut loaded: Vec<Result<Vec<(String, Option<String>)>, String>> = Vec::new();
+    let mut loaded: Vec<TipDiff> = Vec::new();
+    let mut failed: Option<String> = None;
     std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(jobs);
         let mut start = 0;
@@ -2853,22 +2859,27 @@ fn prime_tip_diffs(
             handles.push(scope.spawn(move || {
                 let mut out = Vec::with_capacity(slice.len());
                 for (base, tip) in slice {
-                    out.push((range_key(base, tip), patch_id(repo, base, tip)?));
+                    out.push(TipDiff {
+                        key: range_key(base, tip),
+                        id: patch_id(repo, base, tip)?,
+                    });
                 }
                 Ok(out)
             }));
         }
         for handle in handles {
             match handle.join() {
-                Ok(result) => loaded.push(result),
-                Err(_) => loaded.push(Err("patch-id worker panicked".into())),
+                Ok(Ok(batch)) => loaded.extend(batch),
+                Ok(Err(err)) => failed = failed.or(Some(err)),
+                Err(_) => failed = failed.or(Some("patch-id worker panicked".into())),
             }
         }
     });
-    for batch in loaded {
-        for (key, id) in batch? {
-            patches.ranges.insert(key, id);
-        }
+    if let Some(err) = failed {
+        return Err(err);
+    }
+    for diff in loaded {
+        patches.ranges.insert(diff.key, diff.id);
     }
     Ok(())
 }
