@@ -1,6 +1,15 @@
 #+title: Changelog
 #+options: toc:nil num:nil ^:{}
 
+* 0.3.4
+
+** Performance & Reliability
+
+- Replace =Vec<bool>= with a compact =Vec<u64>= bitset in =store::ancestors= and compute =ahead_behind= with hardware =count_ones=
+- Deduplicate =prefetch_merges= with a =HashSet= and parallelize independent head classification in =triage::plan= with a bounded thread pool
+- Add configurable git subprocess timeouts (=KITLINE_GIT_TIMEOUT_SECS=, default 120s) with non-blocking pipe draining and exponential backoff across =kitline-core= and =triage=
+- Publish plans and scratch alternates atomically via temp file + =sync_all= + =rename= + parent-directory =fsync=
+
 * 0.3.2
 
 ** Added

@@ -12,7 +12,7 @@
 //! (a name outside the loaded graph, a reader that died, a batch git refused)
 //! comes back as None, and the caller asks git with the one-off command.
 use crate::gitutil::git_cmd;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Stdio};
@@ -39,10 +39,70 @@ struct Repo {
     reader_failed: bool,
     graph: Option<Option<Graph>>,
     names: HashMap<String, Option<String>>,
-    merges: HashMap<(String, String), Merge>,
+    merges: HashMap<(Option<PathBuf>, String, String), Merge>,
     counts: HashMap<(String, String), (u64, u64)>,
     ranges: HashMap<String, Vec<String>>,
     tree_hits: HashMap<(String, String), bool>,
+}
+
+struct BitSet {
+    words: Vec<u64>,
+}
+
+impl BitSet {
+    fn new(bits: usize) -> Self {
+        Self {
+            words: vec![0u64; bits.div_ceil(64)],
+        }
+    }
+
+    #[inline]
+    fn get(&self, idx: usize) -> bool {
+        (self.words[idx >> 6] & (1u64 << (idx & 63))) != 0
+    }
+
+    #[inline]
+    fn set(&mut self, idx: usize) {
+        self.words[idx >> 6] |= 1u64 << (idx & 63);
+    }
+
+    /// Number of bits set in `self` and cleared in `other`.
+    fn count_and_not(&self, other: &Self) -> u64 {
+        self.words
+            .iter()
+            .zip(&other.words)
+            .map(|(&a, &b)| u64::from((a & !b).count_ones()))
+            .sum()
+    }
+
+    fn iter_ones(&self) -> impl Iterator<Item = usize> + '_ {
+        self.words
+            .iter()
+            .enumerate()
+            .flat_map(|(wi, &word)| BitWordIter {
+                base: wi << 6,
+                word,
+            })
+    }
+}
+
+struct BitWordIter {
+    base: usize,
+    word: u64,
+}
+
+impl Iterator for BitWordIter {
+    type Item = usize;
+
+    #[inline]
+    fn next(&mut self) -> Option<usize> {
+        if self.word == 0 {
+            return None;
+        }
+        let tz = self.word.trailing_zeros() as usize;
+        self.word &= self.word - 1;
+        Some(self.base + tz)
+    }
 }
 
 static REPOS: LazyLock<Mutex<HashMap<PathBuf, Repo>>> = LazyLock::new(Default::default);
@@ -231,11 +291,20 @@ impl Repo {
 }
 
 fn load_graph(dir: &Path) -> Option<Graph> {
-    let out = git_cmd(dir)
+    let child = git_cmd(dir)
         .args(["rev-list", "--parents", "--all", "--format=%T"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .output()
+        .spawn()
         .ok()?;
+    let out = kitline_core::wait_output_with_timeout(
+        child,
+        None,
+        kitline_core::git_timeout(),
+        "rev-list",
+    )
+    .ok()?;
     if !out.status.success() {
         return None;
     }
@@ -279,19 +348,40 @@ fn load_graph(dir: &Path) -> Option<Graph> {
     })
 }
 
-fn ancestors(g: &Graph, from: u32) -> Vec<bool> {
-    let mut seen = vec![false; g.parents.len()];
+fn ancestors(g: &Graph, from: u32) -> BitSet {
+    let mut seen = BitSet::new(g.parents.len());
     let mut stack = vec![from];
-    seen[from as usize] = true;
+    seen.set(from as usize);
     while let Some(c) = stack.pop() {
         for &p in &g.parents[c as usize] {
-            if !seen[p as usize] {
-                seen[p as usize] = true;
+            if !seen.get(p as usize) {
+                seen.set(p as usize);
                 stack.push(p);
             }
         }
     }
     seen
+}
+
+fn shares_ancestor(g: &Graph, anc_a: &BitSet, b: u32) -> bool {
+    if anc_a.get(b as usize) {
+        return true;
+    }
+    let mut seen = BitSet::new(g.parents.len());
+    let mut stack = vec![b];
+    seen.set(b as usize);
+    while let Some(c) = stack.pop() {
+        for &p in &g.parents[c as usize] {
+            if anc_a.get(p as usize) {
+                return true;
+            }
+            if !seen.get(p as usize) {
+                seen.set(p as usize);
+                stack.push(p);
+            }
+        }
+    }
+    false
 }
 
 /// The full object name of `name`, as `git rev-parse --verify` gives it.
@@ -339,16 +429,16 @@ pub fn is_ancestor(dir: &Path, older: &str, newer: &str) -> Option<bool> {
         if ga >= g.gen[b as usize] {
             return Some(false);
         }
-        let mut seen = vec![false; g.parents.len()];
+        let mut seen = BitSet::new(g.parents.len());
         let mut stack = vec![b];
-        seen[b as usize] = true;
+        seen.set(b as usize);
         while let Some(c) = stack.pop() {
             for &p in &g.parents[c as usize] {
                 if p == a {
                     return Some(true);
                 }
-                if !seen[p as usize] && g.gen[p as usize] > ga {
-                    seen[p as usize] = true;
+                if !seen.get(p as usize) && g.gen[p as usize] > ga {
+                    seen.set(p as usize);
                     stack.push(p);
                 }
             }
@@ -369,36 +459,67 @@ pub fn ahead_behind(dir: &Path, target: &str, head: &str) -> Option<(u64, u64)> 
         let h = r.node(d, head)?;
         let g = r.graph(d)?;
         let (at, ah) = (ancestors(g, t), ancestors(g, h));
-        let ahead = ah.iter().zip(&at).filter(|(x, y)| **x && !**y).count() as u64;
-        let behind = at.iter().zip(&ah).filter(|(x, y)| **x && !**y).count() as u64;
+        let ahead = ah.count_and_not(&at);
+        let behind = at.count_and_not(&ah);
         r.counts.insert(key, (ahead, behind));
         Some((ahead, behind))
     })
 }
 
-/// A merge the store already holds.
-pub fn merge(dir: &Path, left: &str, right: &str) -> Option<Merge> {
+/// A merge the store already holds for a specific scratch object directory (or main objects).
+pub fn merge_in(
+    dir: &Path,
+    scratch_objects: Option<&Path>,
+    left: &str,
+    right: &str,
+) -> Option<Merge> {
+    let scratch = scratch_objects.map(Path::to_path_buf);
     with_repo(dir, |_, r| {
         r.merges
-            .get(&(left.to_string(), right.to_string()))
+            .get(&(scratch, left.to_string(), right.to_string()))
             .cloned()
     })
 }
 
-pub fn keep_merge(dir: &Path, left: &str, right: &str, m: &Merge) {
+pub fn keep_merge_in(
+    dir: &Path,
+    scratch_objects: Option<&Path>,
+    left: &str,
+    right: &str,
+    m: &Merge,
+) {
+    let scratch = scratch_objects.map(Path::to_path_buf);
     with_repo(dir, |_, r| {
         r.merges
-            .insert((left.to_string(), right.to_string()), m.clone());
+            .insert((scratch, left.to_string(), right.to_string()), m.clone());
+    })
+}
+
+/// Drop cached merges associated with a temporary scratch object directory.
+pub fn drop_scratch_merges(dir: &Path, scratch_objects: &Path) {
+    with_repo(dir, |_, r| {
+        r.merges
+            .retain(|(s, _, _), _| s.as_deref() != Some(scratch_objects));
     })
 }
 
 /// Runs every pair not yet held through one `git merge-tree --stdin`. If git
 /// refuses the batch, nothing is kept and each pair runs on its own later.
 pub fn prefetch_merges(dir: &Path, pairs: &[(String, String)]) {
+    prefetch_merges_in(dir, None, pairs);
+}
+
+/// Runs every pair not yet held through one `git merge-tree --stdin`, writing
+/// merge trees into `scratch_objects` when provided so the source repo is untouched.
+pub fn prefetch_merges_in(dir: &Path, scratch_objects: Option<&Path>, pairs: &[(String, String)]) {
+    let scratch = scratch_objects.map(Path::to_path_buf);
     let mut todo: Vec<(String, String)> = Vec::new();
-    with_repo(dir, |_, r| {
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    with_repo(dir, |d, r| {
+        let _ = r.graph(d);
+        let graph = r.graph.as_ref().and_then(|g| g.as_ref());
+        let mut anc_cache: HashMap<u32, BitSet> = HashMap::new();
         for (a, b) in pairs {
-            let key = (a.clone(), b.clone());
             if a.is_empty()
                 || b.is_empty()
                 || a.contains(char::is_whitespace)
@@ -406,55 +527,80 @@ pub fn prefetch_merges(dir: &Path, pairs: &[(String, String)]) {
             {
                 continue;
             }
-            if !r.merges.contains_key(&key) && !todo.contains(&key) {
-                todo.push(key);
+            if let Some(g) = graph {
+                if let (Some(&na), Some(&nb)) = (g.index.get(a), g.index.get(b)) {
+                    let anc_a = anc_cache.entry(na).or_insert_with(|| ancestors(g, na));
+                    if !shares_ancestor(g, anc_a, nb) {
+                        continue;
+                    }
+                }
+            }
+            let cache_key = (scratch.clone(), a.clone(), b.clone());
+            if r.merges.contains_key(&cache_key) {
+                continue;
+            }
+            let pair = (a.clone(), b.clone());
+            if seen.insert(pair.clone()) {
+                todo.push(pair);
             }
         }
     });
     if todo.is_empty() {
         return;
     }
-    let child = git_cmd(dir)
+    let mut cmd = git_cmd(dir);
+    if let Some(objects) = scratch_objects {
+        cmd.env("GIT_OBJECT_DIRECTORY", objects);
+    }
+    let child = cmd
         .args(["merge-tree", "--stdin", "--name-only", "--no-messages"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn();
-    let Ok(mut child) = child else { return };
+    let Ok(child) = child else { return };
     let input: String = todo.iter().map(|(a, b)| format!("{a} {b}\n")).collect();
-    let writer = child.stdin.take().map(|mut stdin| {
-        std::thread::spawn(move || {
-            let _ = stdin.write_all(input.as_bytes());
-        })
-    });
-    let Ok(out) = child.wait_with_output() else {
+    let Ok(out) = kitline_core::wait_output_with_timeout(
+        child,
+        Some(input.as_bytes()),
+        kitline_core::git_timeout(),
+        "merge-tree --stdin",
+    ) else {
         return;
     };
-    if let Some(w) = writer {
-        let _ = w.join();
-    }
     if !out.status.success() {
         return;
     }
+    let Some(got) = parse_merge_batch(&out.stdout, todo.len()) else {
+        return;
+    };
+    with_repo(dir, |_, r| {
+        for ((a, b), m) in todo.into_iter().zip(got) {
+            r.merges.insert((scratch.clone(), a, b), m);
+        }
+    });
+}
+
+fn parse_merge_batch(stdout: &[u8], expected: usize) -> Option<Vec<Merge>> {
     // Per merge: status NUL tree NUL (conflicted path NUL)* NUL.
-    let text = String::from_utf8_lossy(&out.stdout);
+    let text = String::from_utf8_lossy(stdout);
     let mut fields = text.split('\0');
-    let mut got: Vec<Merge> = Vec::new();
-    for _ in 0..todo.len() {
+    let mut got: Vec<Merge> = Vec::with_capacity(expected);
+    for _ in 0..expected {
         let (Some(status), Some(tree)) = (fields.next(), fields.next()) else {
-            return;
+            return None;
         };
         let clean = match status {
             "1" => true,
             "0" => false,
-            _ => return,
+            _ => return None,
         };
         let mut files = Vec::new();
         loop {
             match fields.next() {
                 Some("") => break,
                 Some(f) => files.push(f.to_string()),
-                None => return,
+                None => return None,
             }
         }
         got.push((
@@ -463,11 +609,7 @@ pub fn prefetch_merges(dir: &Path, pairs: &[(String, String)]) {
             if clean { Vec::new() } else { files },
         ));
     }
-    with_repo(dir, |_, r| {
-        for (key, m) in todo.into_iter().zip(got) {
-            r.merges.insert(key, m);
-        }
-    });
+    Some(got)
 }
 
 /// `git rev-list RANGE` once per range and run; the planner reads each
@@ -494,14 +636,16 @@ pub fn tree_on(dir: &Path, target: &str, tree: &str) -> Option<bool> {
         let t = r.node(d, target)?;
         let g = r.graph(d)?;
         let seen = ancestors(g, t);
-        if seen
-            .iter()
-            .zip(&g.trees)
-            .any(|(on, tr)| *on && tr.is_empty())
-        {
-            return None; // a commit without its tree: ask git
+        let mut hit = false;
+        for idx in seen.iter_ones() {
+            let tr = &g.trees[idx];
+            if tr.is_empty() {
+                return None; // a commit without its tree: ask git
+            }
+            if tr == tree {
+                hit = true;
+            }
         }
-        let hit = seen.iter().zip(&g.trees).any(|(on, tr)| *on && tr == tree);
         r.tree_hits.insert(key, hit);
         Some(hit)
     })
@@ -512,8 +656,9 @@ pub fn tree_on(dir: &Path, target: &str, tree: &str) -> Option<bool> {
 pub fn prefetch_ranges(dir: &Path, ranges: &[String], run: impl Fn(&str) -> Vec<String> + Sync) {
     let todo: Vec<String> = with_repo(dir, |_, r| {
         let mut v: Vec<String> = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::new();
         for x in ranges {
-            if !r.ranges.contains_key(x) && !v.contains(x) {
+            if !r.ranges.contains_key(x) && seen.insert(x.as_str()) {
                 v.push(x.clone());
             }
         }
@@ -647,5 +792,59 @@ fn check_graph(g: &Graph, git: Option<&Graph>) {
             a.len(),
             b.len()
         );
+    }
+}
+
+#[cfg(test)]
+mod bitset_tests {
+    use super::{parse_merge_batch, BitSet};
+
+    #[test]
+    fn bitset_handles_word_boundaries_and_and_not() {
+        let mut a = BitSet::new(130);
+        let mut b = BitSet::new(130);
+        for idx in [0, 1, 63, 64, 65, 127, 129] {
+            a.set(idx);
+        }
+        for idx in [1, 64, 129] {
+            b.set(idx);
+        }
+        assert!(a.get(0));
+        assert!(!a.get(2));
+        assert!(a.get(64));
+        assert_eq!(a.count_and_not(&b), 4);
+        assert_eq!(b.count_and_not(&a), 0);
+        assert_eq!(
+            a.iter_ones().collect::<Vec<_>>(),
+            vec![0, 1, 63, 64, 65, 127, 129]
+        );
+        let empty = BitSet::new(0);
+        assert_eq!(empty.iter_ones().count(), 0);
+        assert_eq!(empty.count_and_not(&empty), 0);
+    }
+
+    #[test]
+    fn parse_merge_batch_preserves_clean_and_leading_space_conflicts() {
+        let raw = b"1\0aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\0\0\
+0\0bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\0 foo.txt\0my file.txt\0\0";
+        let got = parse_merge_batch(raw, 2).expect("batch");
+        assert_eq!(got.len(), 2);
+        assert_eq!(
+            got[0],
+            (
+                true,
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+                Vec::new()
+            )
+        );
+        assert_eq!(
+            got[1],
+            (
+                false,
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+                vec![" foo.txt".to_string(), "my file.txt".to_string()]
+            )
+        );
+        assert!(parse_merge_batch(raw, 3).is_none());
     }
 }

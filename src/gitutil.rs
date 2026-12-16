@@ -1,7 +1,7 @@
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use crate::store;
 
@@ -24,7 +24,23 @@ pub(crate) fn git_cmd(dir: &Path) -> Command {
 }
 
 pub fn git_raw(dir: &Path, args: &[&OsStr]) -> GitRaw {
-    match git_cmd(dir).args(args).output() {
+    let mut cmd = git_cmd(dir);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            return GitRaw {
+                status: 1,
+                stdout: Vec::new(),
+                stderr: err.to_string().into_bytes(),
+            };
+        }
+    };
+    let label = args.first().and_then(|a| a.to_str()).unwrap_or("git");
+    match kitline_core::wait_output_with_timeout(child, None, kitline_core::git_timeout(), label) {
         Ok(out) => GitRaw {
             status: out.status.code().unwrap_or(1),
             stdout: out.stdout,
@@ -134,9 +150,6 @@ pub fn show_text(dir: &Path, rev: &str, path: &str) -> Option<String> {
 
 /// Fetch multiple blob texts from `rev` in one `git cat-file --batch` call.
 pub fn show_texts(dir: &Path, rev: &str, paths: &[String]) -> Vec<Option<String>> {
-    use std::io::Write;
-    use std::process::Stdio;
-
     if rev.is_empty() || paths.is_empty() {
         return vec![None; paths.len()];
     }
@@ -150,7 +163,7 @@ pub fn show_texts(dir: &Path, rev: &str, paths: &[String]) -> Vec<Option<String>
         input.extend_from_slice(p.as_bytes());
         input.push(b'\n');
     }
-    let mut child = match git_cmd(dir)
+    let child = match git_cmd(dir)
         .args(["cat-file", "--batch"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -160,13 +173,12 @@ pub fn show_texts(dir: &Path, rev: &str, paths: &[String]) -> Vec<Option<String>
         Ok(c) => c,
         Err(_) => return paths.iter().map(|p| show_text(dir, rev, p)).collect(),
     };
-    if let Some(mut stdin) = child.stdin.take() {
-        if stdin.write_all(&input).is_err() {
-            let _ = child.wait();
-            return paths.iter().map(|p| show_text(dir, rev, p)).collect();
-        }
-    }
-    let Ok(out) = child.wait_with_output() else {
+    let Ok(out) = kitline_core::wait_output_with_timeout(
+        child,
+        Some(&input),
+        kitline_core::git_timeout(),
+        "cat-file --batch",
+    ) else {
         return paths.iter().map(|p| show_text(dir, rev, p)).collect();
     };
     if !out.status.success() {
@@ -310,7 +322,7 @@ pub fn merge_tree_in(
     // Neutralized merges are a different result from ones that ran an external
     // driver. Keep them out of the process-wide cache, both ways.
     let cached = if clear_drivers.is_empty() {
-        store::merge(dir, left, right)
+        store::merge_in(dir, scratch_objects, left, right)
     } else {
         None
     };
@@ -318,8 +330,8 @@ pub fn merge_tree_in(
         return got;
     }
     let got = merge_tree_once(dir, scratch_objects, left, right, clear_drivers);
-    if clear_drivers.is_empty() {
-        store::keep_merge(dir, left, right, &got);
+    if clear_drivers.is_empty() && !got.1.is_empty() {
+        store::keep_merge_in(dir, scratch_objects, left, right, &got);
     }
     got
 }
@@ -382,8 +394,18 @@ fn merge_tree_once(
         "--end-of-options",
         left,
         right,
-    ]);
-    let out = match cmd.output() {
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    let out = match cmd.spawn().and_then(|child| {
+        kitline_core::wait_output_with_timeout(
+            child,
+            None,
+            kitline_core::git_timeout(),
+            "merge-tree",
+        )
+    }) {
         Ok(out) => GitOut {
             status: out.status.code().unwrap_or(1),
             stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
