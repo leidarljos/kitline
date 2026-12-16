@@ -2538,3 +2538,347 @@ fn triage_prune_backs_up_verifies_and_deletes_atomically_local_and_remote() {
         String::from_utf8_lossy(&local_check.stderr)
     );
 }
+
+fn same_grade(plan: &Plan, left: &str, right: &str, keys: &[&str]) {
+    let a = plan
+        .rows
+        .get(&format!("refs/heads/{left}"))
+        .unwrap_or_else(|| panic!("missing {left}"));
+    let b = plan
+        .rows
+        .get(&format!("refs/heads/{right}"))
+        .unwrap_or_else(|| panic!("missing {right}"));
+    for key in keys {
+        assert_eq!(
+            a.get(*key),
+            b.get(*key),
+            "{key} {left} vs {right}\n{a:?}\n{b:?}"
+        );
+    }
+}
+
+fn commit_dated(repo: &Path, name: &str, body: &str, message: &str, date: &str) {
+    fs::write(repo.join(name), body).unwrap();
+    git(repo, &["add", "--", name]);
+    let out = Command::new("git")
+        .args(["commit", "-q", "-m", message])
+        .current_dir(repo)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_DATE", date)
+        .env("GIT_COMMITTER_DATE", date)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "commit {message}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn commit_many_dated(repo: &Path, files: &[(&str, &str)], message: &str, date: &str) {
+    for (name, body) in files {
+        fs::write(repo.join(name), body).unwrap();
+        git(repo, &["add", "--", name]);
+    }
+    let out = Command::new("git")
+        .args(["commit", "-q", "-m", message])
+        .current_dir(repo)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_DATE", date)
+        .env("GIT_COMMITTER_DATE", date)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "commit {message}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// `--max-list` collapses long `dropped` and `conflicts` cells, `verify` accepts
+/// the trailing `+N more` summary, and two refs at one sha share a grade.
+#[test]
+fn bounded_lists_duplicate_tips_and_batched_verify() {
+    let root = tmp();
+    let repo = root.join("repo");
+    init_empty(&repo);
+    commit_dated(&repo, "base.txt", "base\n", "base", "2020-01-01T00:00:00Z");
+    let base = git(&repo, &["rev-parse", "HEAD"]);
+    git(&repo, &["branch", "old", &base]);
+    git(&repo, &["branch", "old-copy", &base]);
+
+    for i in 0..4 {
+        let name = format!("up{i}.txt");
+        commit_dated(
+            &repo,
+            &name,
+            &format!("u{i}\n"),
+            &format!("upstream file {i}"),
+            &format!("2020-01-02T00:00:0{i}Z"),
+        );
+    }
+
+    git(&repo, &["checkout", "-q", "-b", "partial", &base]);
+    for i in 0..4 {
+        let name = format!("up{i}.txt");
+        commit_dated(
+            &repo,
+            &name,
+            &format!("u{i}\n"),
+            &format!("upstream file {i}"),
+            &format!("2020-02-02T00:00:0{i}Z"),
+        );
+    }
+    commit_dated(
+        &repo,
+        "new.txt",
+        "new\n",
+        "add a unique tail commit",
+        "2020-02-03T00:00:00Z",
+    );
+    git(&repo, &["checkout", "-q", "main"]);
+
+    git(&repo, &["checkout", "-q", "-b", "conflict", "main"]);
+    let branch_files: Vec<(String, String)> = (0..5)
+        .map(|i| (format!("c{i}.txt"), "branch\n".to_string()))
+        .collect();
+    let branch_refs: Vec<(&str, &str)> = branch_files
+        .iter()
+        .map(|(name, body)| (name.as_str(), body.as_str()))
+        .collect();
+    commit_many_dated(
+        &repo,
+        &branch_refs,
+        "branch side conflicts",
+        "2020-03-01T00:00:00Z",
+    );
+    git(&repo, &["branch", "conflict-copy"]);
+    git(&repo, &["checkout", "-q", "main"]);
+    let main_files: Vec<(String, String)> = (0..5)
+        .map(|i| (format!("c{i}.txt"), "main\n".to_string()))
+        .collect();
+    let main_refs: Vec<(&str, &str)> = main_files
+        .iter()
+        .map(|(name, body)| (name.as_str(), body.as_str()))
+        .collect();
+    commit_many_dated(
+        &repo,
+        &main_refs,
+        "main side conflicts",
+        "2020-03-02T00:00:00Z",
+    );
+
+    let plan_path = root.join("plan.org");
+    let ran = Command::new(env!("CARGO_BIN_EXE_kitline"))
+        .args([
+            "triage",
+            repo.to_str().unwrap(),
+            "--trunk",
+            "main",
+            "--max-list",
+            "2",
+            "--jobs",
+            "2",
+            "--out",
+            plan_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        ran.status.code(),
+        Some(0),
+        "stdout {}\nstderr {}",
+        String::from_utf8_lossy(&ran.stdout),
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    let text = fs::read_to_string(&plan_path).unwrap();
+    let parsed = parse(&text);
+    let grade_keys = [
+        "sha",
+        "base",
+        "ahead",
+        "behind",
+        "author_old",
+        "author_new",
+        "grade",
+        "check",
+        "evidence",
+        "applies",
+        "conflicts",
+        "dropped",
+        "reason",
+    ];
+    same_grade(&parsed, "old", "old-copy", &grade_keys);
+    let old = parsed.rows.get("refs/heads/old").unwrap();
+    assert_eq!(old.get("ahead").map(String::as_str), Some("0"));
+    assert_eq!(old.get("grade").map(String::as_str), Some("ancestor"));
+    assert_eq!(
+        parsed.section.get("refs/heads/old").map(String::as_str),
+        Some("DROP")
+    );
+    assert_eq!(
+        parsed
+            .section
+            .get("refs/heads/old-copy")
+            .map(String::as_str),
+        Some("DROP")
+    );
+
+    let shared = [
+        "sha",
+        "base",
+        "ahead",
+        "behind",
+        "author_old",
+        "author_new",
+        "applies",
+        "conflicts",
+        "dropped",
+    ];
+    same_grade(&parsed, "conflict", "conflict-copy", &shared);
+    let conflict = parsed.rows.get("refs/heads/conflict").unwrap();
+    assert_eq!(
+        conflict.get("conflicts").map(String::as_str),
+        Some("c0.txt,c1.txt,+3 more")
+    );
+    let partial = parsed.rows.get("refs/heads/partial").unwrap();
+    let dropped = partial.get("dropped").unwrap();
+    assert!(dropped.ends_with(",+2 more"), "dropped {dropped}\n{text}");
+    assert_eq!(partial.get("grade").map(String::as_str), Some("partial"));
+    assert_verifies(&plan_path);
+
+    let bogus = set_cell(&text, "refs/heads/partial", "dropped", ABSENT_SHA);
+    assert_verify_names(
+        &plan_path,
+        &bogus,
+        &format!("dropped refs/heads/partial: plan {ABSENT_SHA} repo unresolved"),
+    );
+    let garbage = set_cell(&text, "refs/heads/partial", "dropped", "not-a-sha");
+    assert_verify_names(
+        &plan_path,
+        &garbage,
+        "dropped refs/heads/partial: plan not-a-sha repo unresolved",
+    );
+    let mid = format!("+1 more,{ABSENT_SHA}");
+    let misplaced = set_cell(&text, "refs/heads/partial", "dropped", &mid);
+    assert_verify_names(
+        &plan_path,
+        &misplaced,
+        "dropped refs/heads/partial: plan +1 more repo unresolved",
+    );
+}
+
+/// A custom merge driver that would fail must not run during triage. The
+/// built-in 3-way merge still reports a clean result for non-overlapping edits.
+#[test]
+fn triage_neutralizes_external_merge_drivers() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tmp();
+    let repo = root.join("repo");
+    init_empty(&repo);
+    let marker = root.join("driver-invoked");
+    let script = root.join("slow-driver.sh");
+    let marker_path = marker.to_str().unwrap();
+    let script_path = script.to_str().unwrap();
+    assert!(
+        !marker_path.contains('\'') && !script_path.contains('\''),
+        "temp path is not shell-safe"
+    );
+    fs::write(
+        &script,
+        format!("#!/bin/sh\nprintf '%s\\n' invoked >> '{marker_path}'\nexit 1\n"),
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&script, perms).unwrap();
+
+    fs::write(repo.join(".gitattributes"), "*.txt merge=slow\n").unwrap();
+    fs::write(repo.join("file.txt"), "alpha\nbeta\n").unwrap();
+    git(&repo, &["add", "--", ".gitattributes", "file.txt"]);
+    git(&repo, &["commit", "-qm", "base"]);
+    let base = git(&repo, &["rev-parse", "HEAD"]);
+
+    git(&repo, &["checkout", "-q", "-b", "topic-a", &base]);
+    fs::write(repo.join("file.txt"), "alpha\nbeta\ntopic-a\n").unwrap();
+    git(&repo, &["add", "--", "file.txt"]);
+    git(&repo, &["commit", "-qm", "topic a"]);
+
+    git(&repo, &["checkout", "-q", "-b", "topic-b", &base]);
+    fs::write(repo.join("file.txt"), "alpha\nbeta\ntopic-b\n").unwrap();
+    git(&repo, &["add", "--", "file.txt"]);
+    git(&repo, &["commit", "-qm", "topic b"]);
+
+    git(&repo, &["checkout", "-q", "main"]);
+    fs::write(repo.join("file.txt"), "trunk\nalpha\nbeta\n").unwrap();
+    git(&repo, &["add", "--", "file.txt"]);
+    git(&repo, &["commit", "-qm", "trunk side"]);
+    git(
+        &repo,
+        &[
+            "config",
+            "merge.slow.driver",
+            &format!("{script_path} %O %A %B"),
+        ],
+    );
+
+    let trunk = git(&repo, &["rev-parse", "HEAD"]);
+    let topic = git(&repo, &["rev-parse", "topic-a"]);
+    let probe = Command::new("git")
+        .args(["merge-tree", "--write-tree", &trunk, &topic])
+        .current_dir(&repo)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap();
+    assert!(
+        marker.is_file(),
+        "probe did not invoke the merge driver\nstatus {:?}\nstderr {}",
+        probe.status.code(),
+        String::from_utf8_lossy(&probe.stderr)
+    );
+    fs::remove_file(&marker).unwrap();
+
+    let plan_path = root.join("plan.org");
+    let ran = Command::new(env!("CARGO_BIN_EXE_kitline"))
+        .args([
+            "triage",
+            repo.to_str().unwrap(),
+            "--trunk",
+            "main",
+            "--jobs",
+            "2",
+            "--out",
+            plan_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!marker.exists(), "triage invoked the external merge driver");
+    assert_eq!(
+        ran.status.code(),
+        Some(0),
+        "stdout {}\nstderr {}",
+        String::from_utf8_lossy(&ran.stdout),
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    let parsed = parse(&fs::read_to_string(&plan_path).unwrap());
+    for branch in ["refs/heads/topic-a", "refs/heads/topic-b"] {
+        let row = parsed
+            .rows
+            .get(branch)
+            .unwrap_or_else(|| panic!("missing {branch}"));
+        assert_eq!(
+            row.get("applies").map(String::as_str),
+            Some("yes"),
+            "{branch} {row:?}"
+        );
+    }
+    let still = git(&repo, &["config", "--get", "merge.slow.driver"]);
+    assert!(
+        still.contains(script_path),
+        "triage rewrote the repo config: {still}"
+    );
+}

@@ -8,7 +8,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 #[derive(Parser)]
 #[command(
@@ -211,8 +211,7 @@ fn stable_patch_id(repo: &Path, sha: &str) -> Result<Option<String>, String> {
     if diff.stdout.is_empty() {
         return Ok(None);
     }
-    let mut cmd = Command::new("git");
-    kitline_core::gitenv::configure(&mut cmd);
+    let mut cmd = kitline_core::gitenv::command();
     cmd.arg("--no-pager")
         .args(["patch-id", "--stable"])
         .stdin(Stdio::piped())

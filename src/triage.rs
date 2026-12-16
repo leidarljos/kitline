@@ -46,6 +46,10 @@ struct PatchCache {
     primed: Vec<String>,
     /// Fast exact-hit set of merge bases already covered by `primed`.
     primed_set: HashSet<String>,
+    /// Cached upstream patch-id sets keyed by the single merge base of `base..trunk`.
+    upstream_by_base: HashMap<String, HashSet<String>>,
+    /// Oldest trunk commit (`rev-list --reverse`) per patch-id, keyed by that same base.
+    squash_by_base: HashMap<String, HashMap<String, String>>,
     /// Lazily populated set of all non-merge trunk patch ids (used only for
     /// branches with no merge base against trunk).
     all_trunk_patch_ids: Option<HashSet<String>>,
@@ -118,8 +122,21 @@ struct TriageCli {
     /// Write the TriagePlan as a Cap'n Proto message to this path.
     #[arg(long)]
     capnp_out: Option<PathBuf>,
+    /// Maximum comma-separated entries written to `conflicts`, `dropped`, and
+    /// `patch-equal` cherry cells (0 = unlimited). Excess entries collapse to `,+N more`.
+    #[arg(long = "max-list", default_value_t = 20)]
+    max_list: usize,
+    /// Parallel worker threads for independent `git merge-tree` probes (1 = serial).
+    #[arg(long = "jobs", default_value_t = default_jobs())]
+    jobs: usize,
     /// Local path or URL. Local repos are read in place without mutating objects or refs; remote URLs are cloned bare.
     repo: PathBuf,
+}
+
+fn default_jobs() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, 8))
+        .unwrap_or(4)
 }
 
 #[derive(Parser)]
@@ -200,6 +217,10 @@ struct Ctx<'a> {
     trunk_sha: &'a str,
     trunk_tree: &'a str,
     marks: &'a TrunkMarks,
+    max_list: usize,
+    merges: &'a HashMap<String, Merge>,
+    /// `merge.<name>.driver` keys cleared on read-only `merge-tree` probes.
+    merge_drivers: &'a [String],
 }
 
 /// Change ids, subjects, and tree OIDs reachable from the trunk. Built once per run.
@@ -209,9 +230,12 @@ struct TrunkMarks {
     /// Tree OID -> commit SHA on trunk (first seen in trunk log order).
     trees: HashMap<String, String>,
     warned: RefCell<HashSet<(String, String)>>,
-    /// Memoized lenient trailer parses by commit sha so stacked branches do not
+    /// Memoized lenient trailer parses by commit message so stacked branches do not
     /// re-invoke `git interpret-trailers` for shared commits.
     parsed: RefCell<HashMap<String, LenientTrailers>>,
+    /// Memoized upstream verdict per non-merge commit SHA so overlapping branches
+    /// do not re-log and re-parse shared history.
+    verdicts: RefCell<HashMap<String, Upstream>>,
 }
 
 impl TrunkMarks {
@@ -245,6 +269,7 @@ struct Cherry {
     sha: String,
 }
 
+#[derive(Clone)]
 struct Merge {
     clean: bool,
     tree: String,
@@ -404,6 +429,15 @@ fn plan(cli: &TriageCli) -> Result<(), String> {
     }
     let snap = snapshot(&heads);
     let marks = trunk_marks(&work_repo, &trunk_sha)?;
+    let merge_drivers = configured_merge_drivers(&work_repo)?;
+    let merges = precompute_merges(
+        &work_repo,
+        scratch_objects.as_deref(),
+        &trunk_sha,
+        &heads,
+        cli.jobs,
+        &merge_drivers,
+    )?;
     let ctx = Ctx {
         repo: &work_repo,
         scratch_objects: scratch_objects.as_deref(),
@@ -411,14 +445,19 @@ fn plan(cli: &TriageCli) -> Result<(), String> {
         trunk_sha: &trunk_sha,
         trunk_tree: &trunk_tree,
         marks: &marks,
+        max_list: cli.max_list,
+        merges: &merges,
+        merge_drivers: &merge_drivers,
     };
     let mut rows = Vec::with_capacity(heads.len());
     let mut patches = PatchCache::new();
     let mut partial = PartialPlan::create(&cli.out)?;
+    let dupes = duplicate_tips(&heads);
+    let mut memo = HashMap::new();
     for head in &heads {
         let short = short_of(&head.name);
         let kept = head.name == trunk_ref || cli.keep.iter().any(|pat| glob_match(pat, short));
-        let row = classify(&ctx, head, kept, &mut patches)?;
+        let row = classify_memo(&ctx, head, kept, &mut patches, &dupes, &mut memo)?;
         partial.push(&row)?;
         rows.push(row);
     }
@@ -573,6 +612,8 @@ fn verify(path: &Path) -> Result<(), String> {
         ],
     )?;
     let marks = trunk_marks(&work_repo, &trunk_sha)?;
+    let empty_merges = HashMap::new();
+    let merge_drivers = configured_merge_drivers(&work_repo)?;
     let ctx = Ctx {
         repo: &work_repo,
         scratch_objects: scratch_objects.as_deref(),
@@ -580,6 +621,9 @@ fn verify(path: &Path) -> Result<(), String> {
         trunk_sha: &trunk_sha,
         trunk_tree: &trunk_tree,
         marks: &marks,
+        max_list: 0,
+        merges: &empty_merges,
+        merge_drivers: &merge_drivers,
     };
     let mut failed = Vec::new();
     let mut patches = PatchCache::new();
@@ -640,6 +684,15 @@ fn check_policy(cli: &CheckCli) -> Result<(), String> {
         return Err(format!("trunk {} is not a head", cli.trunk));
     }
     let marks = trunk_marks(&work_repo, &trunk_sha)?;
+    let merge_drivers = configured_merge_drivers(&work_repo)?;
+    let merges = precompute_merges(
+        &work_repo,
+        scratch_objects.as_deref(),
+        &trunk_sha,
+        &heads,
+        default_jobs(),
+        &merge_drivers,
+    )?;
     let ctx = Ctx {
         repo: &work_repo,
         scratch_objects: scratch_objects.as_deref(),
@@ -647,13 +700,25 @@ fn check_policy(cli: &CheckCli) -> Result<(), String> {
         trunk_sha: &trunk_sha,
         trunk_tree: &trunk_tree,
         marks: &marks,
+        max_list: 0,
+        merges: &merges,
+        merge_drivers: &merge_drivers,
     };
     let mut rows = Vec::with_capacity(heads.len());
     let mut patches = PatchCache::new();
+    let dupes = duplicate_tips(&heads);
+    let mut memo = HashMap::new();
     for head in &heads {
         let short = short_of(&head.name);
         let kept = head.name == trunk_ref || cli.keep.iter().any(|pat| glob_match(pat, short));
-        rows.push(classify(&ctx, head, kept, &mut patches)?);
+        rows.push(classify_memo(
+            &ctx,
+            head,
+            kept,
+            &mut patches,
+            &dupes,
+            &mut memo,
+        )?);
     }
     drop_contained(&work_repo, &heads, &trunk_ref, cli.drop_held, &mut rows)?;
 
@@ -877,8 +942,7 @@ fn prune_drops(cli: &PruneCli) -> Result<(), String> {
             txn.push(0);
         }
         txn.extend_from_slice(b"prepare\0commit\0");
-        let mut cmd = Command::new("git");
-        kitline_core::gitenv::configure(&mut cmd);
+        let mut cmd = kitline_core::gitenv::command();
         cmd.arg("--no-pager")
             .arg("-C")
             .arg(&plan.repo)
@@ -1029,7 +1093,13 @@ fn check_holds(
         "change-id" | "subject" => return rewritten_holds(ctx, sha, check),
         _ => {}
     }
-    let merge = merge_outcome(ctx.repo, ctx.scratch_objects, ctx.trunk_sha, sha)?;
+    let merge = merge_outcome(
+        ctx.repo,
+        ctx.scratch_objects,
+        ctx.trunk_sha,
+        sha,
+        ctx.merge_drivers,
+    )?;
     let noop = merge.clean && merge.tree == ctx.trunk_tree;
     match check {
         "patch-equal" => {
@@ -1047,6 +1117,124 @@ fn check_holds(
         "no-op" => Ok(noop),
         _ => Ok(false),
     }
+}
+
+/// Fields of one tip that do not depend on the ref name. `open` is the grade
+/// with `--keep` left off, so a second ref at the same sha does not recompute it.
+struct ShaGrade {
+    base: String,
+    ahead: u64,
+    behind: u64,
+    author_old: String,
+    author_new: String,
+    author_new_epoch: i64,
+    applies: String,
+    conflicts: String,
+    grade: String,
+    bucket: Bucket,
+    check: String,
+    evidence: String,
+    dropped: String,
+    reason: String,
+}
+
+impl ShaGrade {
+    fn from_row(row: &Row) -> Self {
+        Self {
+            base: row.base.clone(),
+            ahead: row.ahead,
+            behind: row.behind,
+            author_old: row.author_old.clone(),
+            author_new: row.author_new.clone(),
+            author_new_epoch: row.author_new_epoch,
+            applies: row.applies.clone(),
+            conflicts: row.conflicts.clone(),
+            grade: row.grade.clone(),
+            bucket: row.bucket,
+            check: row.check.clone(),
+            evidence: row.evidence.clone(),
+            dropped: row.dropped.clone(),
+            reason: row.reason.clone(),
+        }
+    }
+
+    fn row_for(&self, head: &Head, ctx: &Ctx<'_>, kept: bool) -> Row {
+        let (grade, bucket, check, evidence, dropped, reason) = if kept {
+            let reason = if head.name == ctx.trunk_ref {
+                "trunk"
+            } else {
+                "keep"
+            };
+            (
+                "keep".to_string(),
+                Bucket::Keep,
+                String::new(),
+                String::new(),
+                String::new(),
+                reason.to_string(),
+            )
+        } else {
+            (
+                self.grade.clone(),
+                self.bucket,
+                self.check.clone(),
+                self.evidence.clone(),
+                self.dropped.clone(),
+                self.reason.clone(),
+            )
+        };
+        Row {
+            branch: head.name.clone(),
+            sha: head.sha.clone(),
+            base: self.base.clone(),
+            ahead: self.ahead,
+            behind: self.behind,
+            author_old: self.author_old.clone(),
+            author_new: self.author_new.clone(),
+            author_new_epoch: self.author_new_epoch,
+            grade,
+            bucket,
+            check,
+            evidence,
+            applies: self.applies.clone(),
+            conflicts: self.conflicts.clone(),
+            dropped,
+            reason,
+        }
+    }
+}
+
+fn duplicate_tips(heads: &[Head]) -> HashSet<String> {
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for head in heads {
+        *counts.entry(head.sha.as_str()).or_default() += 1;
+    }
+    counts
+        .into_iter()
+        .filter(|(_, n)| *n > 1)
+        .map(|(sha, _)| sha.to_string())
+        .collect()
+}
+
+fn classify_memo(
+    ctx: &Ctx<'_>,
+    head: &Head,
+    kept: bool,
+    patches: &mut PatchCache,
+    dupes: &HashSet<String>,
+    memo: &mut HashMap<String, ShaGrade>,
+) -> Result<Row, String> {
+    if !dupes.contains(&head.sha) {
+        return classify(ctx, head, kept, patches);
+    }
+    if let Some(grade) = memo.get(&head.sha) {
+        return Ok(grade.row_for(head, ctx, kept));
+    }
+    let open = classify(ctx, head, false, patches)?;
+    let grade = ShaGrade::from_row(&open);
+    let row = grade.row_for(head, ctx, kept);
+    memo.insert(head.sha.clone(), grade);
+    Ok(row)
 }
 
 fn classify(
@@ -1116,9 +1304,25 @@ fn classify(
             reason: decided.reason.to_string(),
         });
     };
-    let merge = merge_outcome(ctx.repo, ctx.scratch_objects, ctx.trunk_sha, &head.sha)?;
+    let merge = if ahead == 0 {
+        Merge {
+            clean: true,
+            tree: ctx.trunk_tree.to_string(),
+            conflicts: Vec::new(),
+        }
+    } else if let Some(cached) = ctx.merges.get(&head.sha) {
+        cached.clone()
+    } else {
+        merge_outcome(
+            ctx.repo,
+            ctx.scratch_objects,
+            ctx.trunk_sha,
+            &head.sha,
+            ctx.merge_drivers,
+        )?
+    };
     let applies = if merge.clean { "yes" } else { "no" };
-    let conflicts = join_list(&merge.conflicts);
+    let conflicts = join_list(&merge.conflicts, ctx.max_list);
     let noop = merge.clean && merge.tree == ctx.trunk_tree;
     let decided = decide(ctx, head, kept, &base, &merge, noop, patches)?;
 
@@ -1206,7 +1410,7 @@ fn decide(
             "patch-equal",
             format!(
                 "cherry {}; merge-tree {}",
-                sha_list(&cherries, true),
+                sha_list(&cherries, true, ctx.max_list),
                 merge.tree
             ),
             "patch-equal and no-op",
@@ -1249,7 +1453,7 @@ fn decide(
         }
     }
     Ok(with_note(
-        open_decision(noop, merge, some_up, some_new, &cherries),
+        open_decision(noop, merge, some_up, some_new, &cherries, ctx.max_list),
         note,
     ))
 }
@@ -1260,6 +1464,7 @@ fn open_decision(
     some_up: bool,
     some_new: bool,
     cherries: &[Cherry],
+    max_list: usize,
 ) -> Decision {
     if noop {
         return drop_of(
@@ -1274,7 +1479,7 @@ fn open_decision(
             bucket: Bucket::Rebase,
             check: String::new(),
             evidence: String::new(),
-            dropped: sha_list(cherries, true),
+            dropped: sha_list(cherries, true, max_list),
             reason: "partial upstream",
         };
     }
@@ -1291,20 +1496,35 @@ fn with_note(mut decision: Decision, note: Option<String>) -> Decision {
     decision
 }
 
-fn sha_list(cherries: &[Cherry], upstream: bool) -> String {
-    cherries
-        .iter()
-        .filter(|c| c.upstream == upstream)
-        .map(|c| c.sha.as_str())
-        .collect::<Vec<_>>()
-        .join(",")
+fn bound_list(items: &[String], max_list: usize) -> String {
+    if max_list == 0 || items.len() <= max_list {
+        items.join(",")
+    } else {
+        let rest = items.len() - max_list;
+        format!("{},+{rest} more", items[..max_list].join(","))
+    }
 }
 
-fn join_list(items: &[String]) -> String {
+fn is_more_summary(part: &str) -> bool {
+    part.strip_prefix('+')
+        .and_then(|s| s.strip_suffix(" more"))
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn sha_list(cherries: &[Cherry], upstream: bool, max_list: usize) -> String {
+    let shas: Vec<String> = cherries
+        .iter()
+        .filter(|c| c.upstream == upstream)
+        .map(|c| c.sha.clone())
+        .collect();
+    bound_list(&shas, max_list)
+}
+
+fn join_list(items: &[String], max_list: usize) -> String {
     let mut items = items.to_vec();
     items.sort();
     items.dedup();
-    items.join(",")
+    bound_list(&items, max_list)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1572,34 +1792,6 @@ fn same_count(plan: &str, repo: u64) -> bool {
     plan.parse::<u64>().ok() == Some(repo)
 }
 
-/// A full hex string passes `rev-parse --verify` on its own.
-/// `^{commit}` requires the object to peel to a commit.
-fn commit_oid(repo: &Path, sha: &str) -> Option<String> {
-    if sha.is_empty() || sha.bytes().any(|b| b == b'\n' || b == b'\r') {
-        return None;
-    }
-    let spec = format!("{sha}^{{commit}}");
-    let out = gitutil::git(
-        repo,
-        &[
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            "--end-of-options",
-            &spec,
-        ],
-    );
-    if out.status != 0 {
-        return None;
-    }
-    let got = out.stdout.trim();
-    if got == sha {
-        Some(got.to_string())
-    } else {
-        None
-    }
-}
-
 fn repo_holds(
     repo: &Path,
     trunk_ref: &[u8],
@@ -1607,9 +1799,10 @@ fn repo_holds(
     plan: &Parsed,
     failed: &mut Vec<String>,
 ) -> Result<(), String> {
+    let verified = commit_oids(repo, &cited_commits(plan))?;
     if plan.trunk_sha != trunk_sha {
         failed.push(plan_repo("trunk_sha", "", &plan.trunk_sha, trunk_sha));
-    } else if !plan.trunk_sha.is_empty() && commit_oid(repo, &plan.trunk_sha).is_none() {
+    } else if !plan.trunk_sha.is_empty() && !verified.contains(&plan.trunk_sha) {
         failed.push(plan_repo("trunk_sha", "", &plan.trunk_sha, "unresolved"));
     }
     // The globs stored on `#+include` and `#+exclude`. Empty lists select every head.
@@ -1625,7 +1818,7 @@ fn repo_holds(
             let tip = live_sha(repo, &full)?;
             if row.sha != tip {
                 failed.push(plan_repo("sha", &branch, &row.sha, &tip));
-            } else if commit_oid(repo, &row.sha).is_none() {
+            } else if !verified.contains(&row.sha) {
                 failed.push(plan_repo("sha", &branch, &row.sha, "unresolved"));
             }
             match gitutil::ahead_behind(repo, trunk_sha, &tip) {
@@ -1652,19 +1845,100 @@ fn repo_holds(
             failed.push(plan_repo("ahead", &branch, &row.ahead, "unresolved"));
             failed.push(plan_repo("behind", &branch, &row.behind, "unresolved"));
         }
-        if !row.base.is_empty() && commit_oid(repo, &row.base).is_none() {
+        if !row.base.is_empty() && !verified.contains(&row.base) {
             failed.push(plan_repo("base", &branch, &row.base, "unresolved"));
         }
-        for part in row.dropped.split(',') {
-            if part.is_empty() {
-                continue;
-            }
-            if commit_oid(repo, part).is_none() {
-                failed.push(plan_repo("dropped", &branch, part, "unresolved"));
-            }
-        }
+        check_dropped(&branch, &row.dropped, &verified, failed);
     }
     Ok(())
+}
+
+fn cited_commits(plan: &Parsed) -> Vec<String> {
+    let mut shas = Vec::new();
+    if !plan.trunk_sha.is_empty() {
+        shas.push(plan.trunk_sha.clone());
+    }
+    for row in &plan.rows {
+        if !row.sha.is_empty() {
+            shas.push(row.sha.clone());
+        }
+        if !row.base.is_empty() {
+            shas.push(row.base.clone());
+        }
+        let parts = dropped_parts(&row.dropped);
+        let last = parts.len().saturating_sub(1);
+        for (i, part) in parts.iter().enumerate() {
+            if is_more_summary(part) && i == last {
+                continue;
+            }
+            shas.push((*part).to_string());
+        }
+    }
+    shas
+}
+
+fn dropped_parts(dropped: &str) -> Vec<&str> {
+    dropped.split(',').filter(|part| !part.is_empty()).collect()
+}
+
+fn check_dropped(
+    branch: &str,
+    dropped: &str,
+    verified: &HashSet<String>,
+    failed: &mut Vec<String>,
+) {
+    let parts = dropped_parts(dropped);
+    let last = parts.len().saturating_sub(1);
+    for (i, part) in parts.iter().enumerate() {
+        if is_more_summary(part) {
+            if i != last {
+                failed.push(plan_repo("dropped", branch, part, "unresolved"));
+            }
+            continue;
+        }
+        if !verified.contains(*part) {
+            failed.push(plan_repo("dropped", branch, part, "unresolved"));
+        }
+    }
+}
+
+/// One `git cat-file --batch-check` for every cited commit. A line of
+/// `commit <sha>` means `{sha}^{commit}` peeled to that commit.
+fn commit_oids(repo: &Path, shas: &[String]) -> Result<HashSet<String>, String> {
+    let mut unique: Vec<&str> = shas
+        .iter()
+        .map(String::as_str)
+        .filter(|sha| is_hex_oid(sha))
+        .collect();
+    unique.sort_unstable();
+    unique.dedup();
+    if unique.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let mut body = String::new();
+    for sha in &unique {
+        body.push_str(sha);
+        body.push_str("^{commit}\n");
+    }
+    let out = git_feed(
+        repo,
+        &["cat-file", "--batch-check=%(objecttype) %(objectname)"],
+        &body,
+    )?;
+    if out.status != 0 {
+        return Err(format!(
+            "cat-file: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut ok = HashSet::with_capacity(unique.len());
+    for (sha, line) in unique.iter().zip(text.lines()) {
+        if line.trim() == format!("commit {sha}") {
+            ok.insert((*sha).to_string());
+        }
+    }
+    Ok(ok)
 }
 
 fn parse_order(text: &str) -> Result<Vec<Vec<u8>>, String> {
@@ -2067,6 +2341,37 @@ fn merge_base(repo: &Path, left: &str, right: &str) -> Result<Option<String>, St
     Err(format!("merge-base {left} {right}: {}", out.stderr.trim()))
 }
 
+fn merge_bases(repo: &Path, left: &str, right: &str) -> Result<Vec<String>, String> {
+    let out = gitutil::git(
+        repo,
+        &["merge-base", "--all", "--end-of-options", left, right],
+    );
+    if out.status == 1 && out.stderr.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    if out.status != 0 {
+        return Err(format!(
+            "merge-base --all {left} {right}: {}",
+            out.stderr.trim()
+        ));
+    }
+    let mut shas = Vec::new();
+    for line in out.stdout.lines() {
+        let sha = line.trim();
+        if sha.is_empty() {
+            continue;
+        }
+        if sha.len() == 40 && sha.chars().all(|c| c.is_ascii_hexdigit()) {
+            shas.push(sha.to_string());
+        } else {
+            return Err(format!("merge-base --all {left} {right}: {sha}"));
+        }
+    }
+    shas.sort();
+    shas.dedup();
+    Ok(shas)
+}
+
 fn author_range(repo: &Path, trunk: &str, branch: &str) -> Result<(String, String, i64), String> {
     let range = format!("{trunk}..{branch}");
     let text = git_ok(
@@ -2139,21 +2444,20 @@ fn cherry(
     branch: &str,
     patches: &mut PatchCache,
 ) -> Result<Vec<Cherry>, String> {
-    let Some(base) = merge_base(repo, trunk, branch)? else {
+    let bases = merge_bases(repo, trunk, branch)?;
+    if bases.is_empty() {
         return git_cherry(repo, trunk, branch);
-    };
-    let range = format!("{trunk}..{branch}");
-    let branch_commits = rev_list(repo, &["--reverse", "--no-merges"], &range)?;
+    }
+    let branch_commits = rev_list(
+        repo,
+        &["--reverse", "--no-merges"],
+        &format!("{trunk}..{branch}"),
+    )?;
     if branch_commits.is_empty() {
         return Ok(Vec::new());
     }
-    prime_trunk(repo, &base, trunk, patches)?;
-    let upstream_ids: HashSet<String> =
-        rev_list(repo, &["--no-merges"], &format!("{branch}..{trunk}"))?
-            .iter()
-            .filter_map(|commit| patches.get(commit).cloned().flatten())
-            .collect();
-    bulk_patches(repo, &range, patches)?;
+    let upstream_ids = upstream_patch_ids(repo, trunk, branch, &bases, patches)?;
+    bulk_patches_for_commits(repo, &branch_commits, patches)?;
     let mut rows = Vec::with_capacity(branch_commits.len());
     for sha in branch_commits {
         let id = match patches.get(&sha) {
@@ -2164,6 +2468,54 @@ fn cherry(
         rows.push(Cherry { upstream, sha });
     }
     Ok(rows)
+}
+
+fn upstream_patch_ids(
+    repo: &Path,
+    trunk: &str,
+    branch: &str,
+    bases: &[String],
+    patches: &mut PatchCache,
+) -> Result<HashSet<String>, String> {
+    if bases.len() == 1 {
+        return upstream_ids_for_base(repo, &bases[0], trunk, patches);
+    }
+    // Criss-cross histories have several merge bases, so `{branch}..{trunk}`
+    // is not `{base}..{trunk}` for any one base. Compute that range directly.
+    patch_ids_of(repo, &format!("{branch}..{trunk}"), patches, true)
+}
+
+fn upstream_ids_for_base(
+    repo: &Path,
+    base: &str,
+    trunk: &str,
+    patches: &mut PatchCache,
+) -> Result<HashSet<String>, String> {
+    if let Some(cached) = patches.upstream_by_base.get(base) {
+        return Ok(cached.clone());
+    }
+    prime_trunk(repo, base, trunk, patches)?;
+    let ids = patch_ids_of(repo, &format!("{base}..{trunk}"), patches, false)?;
+    patches
+        .upstream_by_base
+        .insert(base.to_string(), ids.clone());
+    Ok(ids)
+}
+
+fn patch_ids_of(
+    repo: &Path,
+    range: &str,
+    patches: &mut PatchCache,
+    load_missing: bool,
+) -> Result<HashSet<String>, String> {
+    let commits = rev_list(repo, &["--no-merges"], range)?;
+    if load_missing {
+        bulk_patches_for_commits(repo, &commits, patches)?;
+    }
+    Ok(commits
+        .iter()
+        .filter_map(|commit| patches.get(commit).cloned().flatten())
+        .collect())
 }
 
 fn rev_list(repo: &Path, flags: &[&str], range: &str) -> Result<Vec<String>, String> {
@@ -2227,15 +2579,27 @@ fn is_hex_oid(s: &str) -> bool {
 /// configurations produce identical patch ids while diffing each commit at most once.
 fn bulk_patches(repo: &Path, range: &str, patches: &mut PatchCache) -> Result<(), String> {
     let commits = rev_list(repo, &[], range)?;
+    bulk_patches_for_commits(repo, &commits, patches)
+}
+
+fn bulk_patches_for_commits(
+    repo: &Path,
+    commits: &[String],
+    patches: &mut PatchCache,
+) -> Result<(), String> {
     let missing: Vec<String> = commits
-        .into_iter()
-        .filter(|commit| !patches.contains(commit))
+        .iter()
+        .filter(|commit| !patches.contains(commit.as_str()))
+        .cloned()
         .collect();
     if missing.is_empty() {
         return Ok(());
     }
-    let mut log_cmd = Command::new("git");
-    kitline_core::gitenv::configure(&mut log_cmd);
+    let label = match missing.as_slice() {
+        [one] => one.clone(),
+        _ => format!("{} commits", missing.len()),
+    };
+    let mut log_cmd = kitline_core::gitenv::command();
     log_cmd
         .arg("--no-pager")
         .arg("-C")
@@ -2262,8 +2626,7 @@ fn bulk_patches(repo: &Path, range: &str, patches: &mut PatchCache) -> Result<()
     let mut log = log_cmd.spawn().map_err(|e| format!("git log: {e}"))?;
     let log_in = log.stdin.take().ok_or("git log stdin was not piped")?;
     let diff = log.stdout.take().ok_or("git log stdout was not piped")?;
-    let mut ids_cmd = Command::new("git");
-    kitline_core::gitenv::configure(&mut ids_cmd);
+    let mut ids_cmd = kitline_core::gitenv::command();
     ids_cmd
         .arg("--no-pager")
         .arg("-C")
@@ -2303,18 +2666,18 @@ fn bulk_patches(repo: &Path, range: &str, patches: &mut PatchCache) -> Result<()
     let logged = logged?;
     if !logged.status.success() {
         return Err(format!(
-            "log {range}: {}",
+            "log {label}: {}",
             String::from_utf8_lossy(&logged.stderr).trim()
         ));
     }
     if !out.status.success() {
         return Err(format!(
-            "patch-id {range}: {}",
+            "patch-id {label}: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
     if let Some(err) = write_err {
-        return Err(format!("log {range}: stdin: {err}"));
+        return Err(format!("log {label}: stdin: {err}"));
     }
     let mut found: HashMap<String, String> = HashMap::new();
     for line in String::from_utf8_lossy(&out.stdout).lines() {
@@ -2374,19 +2737,61 @@ fn squash_hit(
     let Some(want) = patch_id(repo, base, branch)? else {
         return Ok(None);
     };
+    let bases = merge_bases(repo, trunk, branch)?;
+    if bases.len() == 1 && bases[0] == base {
+        return squash_cached(repo, base, trunk, &want, patches);
+    }
+    squash_walk(repo, base, trunk, &want, patches)
+}
+
+fn squash_cached(
+    repo: &Path,
+    base: &str,
+    trunk: &str,
+    want: &str,
+    patches: &mut PatchCache,
+) -> Result<Option<(String, String)>, String> {
+    if !patches.squash_by_base.contains_key(base) {
+        let map = squash_index(repo, base, trunk, patches)?;
+        patches.squash_by_base.insert(base.to_string(), map);
+    }
+    let hit = patches
+        .squash_by_base
+        .get(base)
+        .and_then(|map| map.get(want))
+        .cloned();
+    Ok(hit.map(|commit| (want.to_string(), commit)))
+}
+
+fn squash_index(
+    repo: &Path,
+    base: &str,
+    trunk: &str,
+    patches: &mut PatchCache,
+) -> Result<HashMap<String, String>, String> {
     prime_trunk(repo, base, trunk, patches)?;
-    let listed = git_ok(
-        repo,
-        &[
-            "rev-list",
-            "--reverse",
-            "--end-of-options",
-            &format!("{base}..{trunk}"),
-        ],
-    )?;
-    for commit in listed.lines().filter(|l| !l.is_empty()) {
-        if commit_patch(repo, commit, patches)? == Some(want.clone()) {
-            return Ok(Some((want, commit.to_string())));
+    let listed = rev_list(repo, &["--reverse"], &format!("{base}..{trunk}"))?;
+    let mut map = HashMap::new();
+    for commit in listed {
+        if let Some(pid) = commit_patch(repo, &commit, patches)? {
+            map.entry(pid).or_insert(commit);
+        }
+    }
+    Ok(map)
+}
+
+fn squash_walk(
+    repo: &Path,
+    base: &str,
+    trunk: &str,
+    want: &str,
+    patches: &mut PatchCache,
+) -> Result<Option<(String, String)>, String> {
+    prime_trunk(repo, base, trunk, patches)?;
+    let listed = rev_list(repo, &["--reverse"], &format!("{base}..{trunk}"))?;
+    for commit in listed {
+        if commit_patch(repo, &commit, patches)?.as_deref() == Some(want) {
+            return Ok(Some((want.to_string(), commit)));
         }
     }
     Ok(None)
@@ -2455,21 +2860,219 @@ fn patch_id(repo: &Path, from: &str, to: &str) -> Result<Option<String>, String>
     Ok(Some(hex.to_string()))
 }
 
+/// `merge.<name>.driver` keys visible to Git in this repo.
+///
+/// Status 1 means none are configured. Triage omits each key from the private
+/// repository used for read-only `merge-tree`, so a speculative conflict probe
+/// uses Git's built-in text merge instead of spawning an external driver.
+fn configured_merge_drivers(repo: &Path) -> Result<Vec<String>, String> {
+    let out = gitutil::git(
+        repo,
+        &[
+            "config",
+            "--name-only",
+            "--get-regexp",
+            r"^merge\..*\.driver$",
+        ],
+    );
+    if out.status == 1 {
+        return Ok(Vec::new());
+    }
+    if out.status != 0 {
+        return Err(format!("config merge drivers: {}", out.stderr.trim()));
+    }
+    let mut keys = Vec::new();
+    for line in out.stdout.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Some(key) = merge_driver_key(line) else {
+            return Err(format!("refusing merge driver key {}", line.trim()));
+        };
+        keys.push(key);
+    }
+    keys.sort();
+    keys.dedup();
+    Ok(keys)
+}
+
+fn merge_driver_key(line: &str) -> Option<String> {
+    let key = line.split_whitespace().next()?;
+    let name = key.strip_prefix("merge.")?.strip_suffix(".driver")?;
+    if name.is_empty()
+        || name.starts_with('.')
+        || name.ends_with('.')
+        || name.contains("..")
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    {
+        return None;
+    }
+    Some(key.to_string())
+}
+
 fn merge_outcome(
     repo: &Path,
     scratch_objects: Option<&Path>,
     trunk: &str,
     branch: &str,
+    merge_drivers: &[String],
 ) -> Result<Merge, String> {
-    let (clean, tree, conflicts) = gitutil::merge_tree_in(repo, scratch_objects, trunk, branch);
+    let (clean, tree, conflicts) =
+        gitutil::merge_tree_in(repo, scratch_objects, trunk, branch, merge_drivers);
     if clean && tree.len() != 40 {
-        return Err(format!("merge-tree {branch}"));
+        let detail = conflicts.join("; ");
+        if detail.is_empty() {
+            return Err(format!("merge-tree {branch}"));
+        }
+        return Err(format!("merge-tree {branch}: {detail}"));
     }
     Ok(Merge {
         clean,
         tree,
         conflicts,
     })
+}
+
+/// Trial-merge every tip that is not already on `trunk_sha`.
+///
+/// Tips that share a sha are merged once. Each worker writes loose objects
+/// into its own directory (same alternates as the run scratch). `store::merge`
+/// and `store::keep_merge` take the process-wide repo mutex, so concurrent
+/// inserts do not race.
+fn precompute_merges(
+    repo: &Path,
+    scratch_objects: Option<&Path>,
+    trunk_sha: &str,
+    heads: &[Head],
+    jobs: usize,
+    merge_drivers: &[String],
+) -> Result<HashMap<String, Merge>, String> {
+    let wanted = merge_candidates(repo, trunk_sha, heads)?;
+    if wanted.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let jobs = jobs.max(1).min(wanted.len());
+    if jobs == 1 {
+        return merge_serial(repo, scratch_objects, trunk_sha, &wanted, merge_drivers);
+    }
+    merge_parallel(
+        repo,
+        scratch_objects,
+        trunk_sha,
+        &wanted,
+        jobs,
+        merge_drivers,
+    )
+}
+
+fn merge_candidates(repo: &Path, trunk_sha: &str, heads: &[Head]) -> Result<Vec<String>, String> {
+    let mut seen = HashSet::new();
+    let mut wanted = Vec::new();
+    for head in heads {
+        if head.sha == trunk_sha || !seen.insert(head.sha.clone()) {
+            continue;
+        }
+        if gitutil::is_ancestor(repo, &head.sha, trunk_sha) {
+            continue;
+        }
+        if merge_base(repo, trunk_sha, &head.sha)?.is_none() {
+            continue;
+        }
+        wanted.push(head.sha.clone());
+    }
+    wanted.sort();
+    Ok(wanted)
+}
+
+fn merge_serial(
+    repo: &Path,
+    scratch_objects: Option<&Path>,
+    trunk_sha: &str,
+    wanted: &[String],
+    merge_drivers: &[String],
+) -> Result<HashMap<String, Merge>, String> {
+    let mut out = HashMap::with_capacity(wanted.len());
+    for sha in wanted {
+        out.insert(
+            sha.clone(),
+            merge_outcome(repo, scratch_objects, trunk_sha, sha, merge_drivers)?,
+        );
+    }
+    Ok(out)
+}
+
+struct WorkerObjects {
+    _hold: Option<Scratch>,
+    dirs: Vec<PathBuf>,
+}
+
+fn worker_object_dirs(
+    repo: &Path,
+    scratch_objects: Option<&Path>,
+    jobs: usize,
+) -> Result<WorkerObjects, String> {
+    let mut hold = None;
+    let root = match scratch_objects.and_then(|path| path.parent()) {
+        Some(parent) => parent.to_path_buf(),
+        None => {
+            let scratch = scratch_dir()?;
+            let root = scratch.path().to_path_buf();
+            hold = Some(scratch);
+            root
+        }
+    };
+    let mut dirs = Vec::with_capacity(jobs);
+    for slot in 0..jobs {
+        let slot_root = root.join(format!("merge-{slot}"));
+        dirs.push(prepare_scratch_objects(repo, &slot_root)?);
+    }
+    Ok(WorkerObjects { _hold: hold, dirs })
+}
+
+fn merge_parallel(
+    repo: &Path,
+    scratch_objects: Option<&Path>,
+    trunk_sha: &str,
+    wanted: &[String],
+    jobs: usize,
+    merge_drivers: &[String],
+) -> Result<HashMap<String, Merge>, String> {
+    let slots = worker_object_dirs(repo, scratch_objects, jobs)?;
+    let mut chunks: Vec<Vec<&str>> = vec![Vec::new(); jobs];
+    for (i, sha) in wanted.iter().enumerate() {
+        chunks[i % jobs].push(sha.as_str());
+    }
+    let mut paired: Vec<(String, Result<Merge, String>)> = Vec::with_capacity(wanted.len());
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(jobs);
+        for (slot, chunk) in chunks.into_iter().enumerate() {
+            let objects = slots.dirs[slot].as_path();
+            handles.push(scope.spawn(move || {
+                let mut local = Vec::with_capacity(chunk.len());
+                for sha in chunk {
+                    local.push((
+                        sha.to_string(),
+                        merge_outcome(repo, Some(objects), trunk_sha, sha, merge_drivers),
+                    ));
+                }
+                local
+            }));
+        }
+        for handle in handles {
+            match handle.join() {
+                Ok(local) => paired.extend(local),
+                Err(_) => paired.push((String::new(), Err("merge worker panicked".into()))),
+            }
+        }
+    });
+    paired.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut out = HashMap::with_capacity(paired.len());
+    for (sha, got) in paired {
+        out.insert(sha, got?);
+    }
+    Ok(out)
 }
 
 /// Create a private scratch object directory backed by `repo`'s objects via
@@ -2736,9 +3339,45 @@ fn git_stdin(args: &[&str], stdin: &[u8]) -> Result<Out, String> {
     spawn(cmd, Some(stdin))
 }
 
+/// Run git with `-C repo` while a second thread feeds stdin, so a full stdout
+/// pipe cannot deadlock the writer.
+fn git_feed(repo: &Path, args: &[&str], stdin_text: &str) -> Result<Out, String> {
+    let mut cmd = command();
+    cmd.arg("--no-pager")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .stdin(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| format!("git: {e}"))?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "git stdin was not piped".to_string())?;
+    let payload = stdin_text.to_string();
+    let (waited, wrote) = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || {
+            let result = stdin.write_all(payload.as_bytes());
+            drop(stdin);
+            result
+        });
+        let waited = child.wait_with_output();
+        (waited, writer.join())
+    });
+    let out = waited.map_err(|e| format!("git: {e}"))?;
+    match wrote {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => return Err(format!("git stdin: {err}")),
+        Err(_) => return Err("git stdin panicked".into()),
+    }
+    Ok(Out {
+        status: out.status.code().unwrap_or(1),
+        stdout: out.stdout,
+        stderr: out.stderr,
+    })
+}
+
 fn command() -> Command {
-    let mut cmd = Command::new("git");
-    kitline_core::gitenv::configure(&mut cmd);
+    let mut cmd = kitline_core::gitenv::command();
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -3679,20 +4318,81 @@ fn rewritten_holds(ctx: &Ctx<'_>, sha: &str, check: &str) -> Result<bool, String
     }
 }
 
-/// Change-id first, then a long subject. One log of `base..tip`, merges omitted.
+/// Change-id first, then a long subject. Merges omitted.
+///
+/// Verdicts are memoized per commit sha. Only shas missing from the memo are
+/// read, in one `git log --stdin --no-walk=unsorted` batch.
 fn rewritten_for(ctx: &Ctx<'_>, base: &str, sha: &str) -> Result<Rewritten, String> {
-    let range = format!("{base}..{sha}");
-    let logged = git_log(ctx.repo, true, &range)?;
+    let shas = rev_list(ctx.repo, &["--no-merges"], &format!("{base}..{sha}"))?;
+    remember_verdicts(ctx, &shas)?;
+    let verdicts = ctx.marks.verdicts.borrow();
     let mut by_change = 0usize;
     let mut by_subject = 0usize;
-    for commit in &logged {
-        match commit_upstream(commit, ctx.marks)? {
+    for sha in &shas {
+        match verdicts.get(sha).copied().unwrap_or(Upstream::None) {
             Upstream::Change => by_change += 1,
             Upstream::Subject => by_subject += 1,
             Upstream::None => {}
         }
     }
-    Ok(verdict(by_change, by_subject, logged.len()))
+    Ok(verdict(by_change, by_subject, shas.len()))
+}
+
+fn remember_verdicts(ctx: &Ctx<'_>, shas: &[String]) -> Result<(), String> {
+    let missing: Vec<String> = {
+        let verdicts = ctx.marks.verdicts.borrow();
+        shas.iter()
+            .filter(|sha| !verdicts.contains_key(sha.as_str()))
+            .cloned()
+            .collect()
+    };
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let logged = log_commits(ctx.repo, &missing)?;
+    let mut found = HashMap::with_capacity(logged.len());
+    for commit in &logged {
+        if commit.broken || commit.sha.is_empty() {
+            continue;
+        }
+        found.insert(commit.sha.clone(), commit_upstream(commit, ctx.marks)?);
+    }
+    let mut verdicts = ctx.marks.verdicts.borrow_mut();
+    for sha in missing {
+        let up = found.remove(&sha).unwrap_or(Upstream::None);
+        verdicts.insert(sha, up);
+    }
+    Ok(())
+}
+
+fn log_commits(repo: &Path, shas: &[String]) -> Result<Vec<Logged>, String> {
+    if shas.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut body = String::new();
+    for sha in shas {
+        body.push_str(sha);
+        body.push('\n');
+    }
+    let out = git_feed(
+        repo,
+        &[
+            "log",
+            "-z",
+            "--stdin",
+            "--no-walk=unsorted",
+            "--format=%H%n%T%n%s%n%B",
+            "--end-of-options",
+        ],
+        &body,
+    )?;
+    if out.status != 0 {
+        return Err(format!(
+            "log commits: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    parse_log(&out.stdout)
 }
 
 fn verdict(by_change: usize, by_subject: usize, n: usize) -> Rewritten {
@@ -3758,6 +4458,7 @@ fn trunk_marks(repo: &Path, trunk: &str) -> Result<TrunkMarks, String> {
         trees: HashMap::new(),
         warned: RefCell::new(HashSet::new()),
         parsed: RefCell::new(HashMap::new()),
+        verdicts: RefCell::new(HashMap::new()),
     };
     let mut ids = HashSet::new();
     let mut subjects = HashSet::new();
@@ -3786,6 +4487,7 @@ fn trunk_marks(repo: &Path, trunk: &str) -> Result<TrunkMarks, String> {
         trees,
         warned: marks.warned,
         parsed: marks.parsed,
+        verdicts: marks.verdicts,
     })
 }
 
@@ -4197,6 +4899,20 @@ mod rule_tests {
     use std::os::unix::fs::symlink;
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    #[test]
+    fn bound_list_keeps_a_short_list_and_collapses_the_tail() {
+        let items: Vec<String> = (0..4).map(|n| format!("c{n}")).collect();
+        assert_eq!(bound_list(&items, 0), "c0,c1,c2,c3");
+        assert_eq!(bound_list(&items, 4), "c0,c1,c2,c3");
+        assert_eq!(bound_list(&items, 2), "c0,c1,+2 more");
+        assert!(is_more_summary("+2 more"));
+        assert!(is_more_summary("+10 more"));
+        assert!(!is_more_summary("c0"));
+        assert!(!is_more_summary("+ more"));
+        assert!(!is_more_summary("+2 more extra"));
+        assert!(!is_more_summary("2 more"));
+    }
+
     static N: AtomicU64 = AtomicU64::new(0);
 
     fn empty_marks() -> TrunkMarks {
@@ -4206,6 +4922,7 @@ mod rule_tests {
             trees: HashMap::new(),
             warned: RefCell::new(HashSet::new()),
             parsed: RefCell::new(HashMap::new()),
+            verdicts: RefCell::new(HashMap::new()),
         }
     }
 

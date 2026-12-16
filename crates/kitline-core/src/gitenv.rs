@@ -25,6 +25,24 @@ use std::sync::OnceLock;
 /// The environment variable that forces a mode.
 pub const MODE_ENV: &str = "KITLINE_GIT_CONFIG";
 
+/// Optional environment variable overriding the `git` executable path.
+pub const GIT_ENV: &str = "KITLINE_GIT";
+
+/// Resolve the `git` executable to invoke (`KITLINE_GIT` when non-empty, else `"git"`).
+pub fn git_program() -> OsString {
+    match std::env::var_os(GIT_ENV) {
+        Some(path) if !path.is_empty() => path,
+        _ => OsString::from("git"),
+    }
+}
+
+/// Build a configured `Command` targeting [`git_program`].
+pub fn command() -> Command {
+    let mut cmd = Command::new(git_program());
+    configure(&mut cmd);
+    cmd
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     /// Global and system config replaced by `/dev/null`.
@@ -87,7 +105,8 @@ fn apply_mode_with_keys(cmd: &mut Command, mode: Mode, keys: impl IntoIterator<I
 
 /// With no repository and no configuration files in effect, Git reports no keys.
 fn operator_config_needed() -> bool {
-    let mut probe = Command::new("git");
+    let program = git_program();
+    let mut probe = Command::new(&program);
     apply_mode(&mut probe, Mode::Hermetic);
     let result = probe
         .current_dir("/")
@@ -100,7 +119,7 @@ fn operator_config_needed() -> bool {
         Err(_) => return false,
         _ => {}
     }
-    let mut ordinary = Command::new("git");
+    let mut ordinary = Command::new(&program);
     apply_mode(&mut ordinary, Mode::Operator);
     ordinary
         .current_dir("/")
@@ -202,6 +221,32 @@ mod tests {
             let mut cmd = Command::new("git");
             apply_mode_with_keys(&mut cmd, mode, [OsString::from("GIT_DIR")]);
             assert!(envs(&cmd).contains(&("GIT_DIR".into(), None)), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn kitline_git_selects_the_program() {
+        let prior = std::env::var_os(GIT_ENV);
+        // SAFETY: this test is the only writer of KITLINE_GIT here, and it
+        // restores the previous value before returning. The override is a
+        // real git binary, so a concurrent mode probe still succeeds.
+        unsafe {
+            std::env::set_var(GIT_ENV, "/usr/bin/git");
+        }
+        assert_eq!(git_program(), OsString::from("/usr/bin/git"));
+        assert_eq!(
+            command().get_program(),
+            std::ffi::OsStr::new("/usr/bin/git")
+        );
+        unsafe {
+            std::env::set_var(GIT_ENV, "");
+        }
+        assert_eq!(git_program(), OsString::from("git"));
+        unsafe {
+            match &prior {
+                Some(value) => std::env::set_var(GIT_ENV, value),
+                None => std::env::remove_var(GIT_ENV),
+            }
         }
     }
 }

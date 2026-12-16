@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use crate::error::{Error, Result};
 
@@ -8,8 +8,7 @@ pub fn git(repo: Option<&Path>, args: &[&str]) -> Result<Vec<u8>> {
 }
 
 pub fn git_stdin(repo: Option<&Path>, args: &[&str], stdin: Option<&[u8]>) -> Result<Vec<u8>> {
-    let mut cmd = Command::new("git");
-    crate::gitenv::configure(&mut cmd);
+    let mut cmd = crate::gitenv::command();
     cmd.arg("--no-pager");
     if let Some(repo) = repo {
         cmd.arg("-C").arg(repo);
@@ -258,8 +257,7 @@ impl DiffRepo {
     /// Pipe `args` (typically `diff-tree`) straight into `git patch-id --verbatim`
     /// without buffering the full patch bytes in memory.
     pub fn pipe_patch_id(&self, args: &[&str]) -> Result<Vec<u8>> {
-        let mut diff_cmd = Command::new("git");
-        crate::gitenv::configure(&mut diff_cmd);
+        let mut diff_cmd = crate::gitenv::command();
         diff_cmd
             .arg("--no-pager")
             .arg("-C")
@@ -275,8 +273,7 @@ impl DiffRepo {
             .take()
             .ok_or_else(|| Error::Git("diff stdout was not piped".into()))?;
 
-        let mut pid_cmd = Command::new("git");
-        crate::gitenv::configure(&mut pid_cmd);
+        let mut pid_cmd = crate::gitenv::command();
         pid_cmd
             .arg("--no-pager")
             .current_dir("/")

@@ -1,5 +1,6 @@
 use std::ffi::OsStr;
-use std::path::Path;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::store;
@@ -17,8 +18,7 @@ pub struct GitRaw {
 }
 
 pub(crate) fn git_cmd(dir: &Path) -> Command {
-    let mut cmd = Command::new("git");
-    kitline_core::gitenv::configure(&mut cmd);
+    let mut cmd = kitline_core::gitenv::command();
     cmd.arg("--no-pager").current_dir(dir);
     cmd
 }
@@ -294,7 +294,7 @@ pub fn diff_names(dir: &Path, base: &str, head: &str) -> Vec<String> {
 }
 
 pub fn merge_tree(dir: &Path, left: &str, right: &str) -> (bool, String, Vec<String>) {
-    merge_tree_in(dir, None, left, right)
+    merge_tree_in(dir, None, left, right, &[])
 }
 
 pub fn merge_tree_in(
@@ -302,19 +302,26 @@ pub fn merge_tree_in(
     scratch_objects: Option<&Path>,
     left: &str,
     right: &str,
+    clear_drivers: &[String],
 ) -> (bool, String, Vec<String>) {
     if left.is_empty() || right.is_empty() {
         return (true, String::new(), Vec::new());
     }
-    if scratch_objects.is_none() {
-        if let Some(got) = store::merge(dir, left, right) {
-            return got;
-        }
-        let got = merge_tree_once(dir, None, left, right);
-        store::keep_merge(dir, left, right, &got);
+    // Neutralized merges are a different result from ones that ran an external
+    // driver. Keep them out of the process-wide cache, both ways.
+    let cached = if clear_drivers.is_empty() {
+        store::merge(dir, left, right)
+    } else {
+        None
+    };
+    if let Some(got) = cached {
         return got;
     }
-    merge_tree_once(dir, scratch_objects, left, right)
+    let got = merge_tree_once(dir, scratch_objects, left, right, clear_drivers);
+    if clear_drivers.is_empty() {
+        store::keep_merge(dir, left, right, &got);
+    }
+    got
 }
 
 /// Trial merges of many pairs in one git process; merge_tree then answers
@@ -328,10 +335,44 @@ fn merge_tree_once(
     scratch_objects: Option<&Path>,
     left: &str,
     right: &str,
+    clear_drivers: &[String],
 ) -> (bool, String, Vec<String>) {
+    let mut hold: Option<tempfile::TempDir> = None;
+    let isolated = if clear_drivers.is_empty() {
+        None
+    } else {
+        let git_dir = match scratch_objects.and_then(|path| path.parent().map(Path::to_path_buf)) {
+            Some(dir) => dir,
+            None => match tempfile::Builder::new().prefix("kitline-merge-").tempdir() {
+                Ok(tmp) => {
+                    let path = tmp.path().to_path_buf();
+                    hold = Some(tmp);
+                    path
+                }
+                Err(err) => {
+                    return (
+                        true,
+                        String::new(),
+                        vec![format!("isolated git dir: {err}")],
+                    );
+                }
+            },
+        };
+        if let Err(err) = prepare_isolated_git(dir, &git_dir, clear_drivers) {
+            return (true, String::new(), vec![err]);
+        }
+        Some(git_dir)
+    };
     let mut cmd = git_cmd(dir);
-    if let Some(objects) = scratch_objects {
+    if let Some(git_dir) = &isolated {
+        // Read objects through alternates and write the result tree here, not
+        // into `dir`.
+        cmd.current_dir(git_dir);
+        cmd.arg("--bare").arg("--git-dir").arg(git_dir);
+        cmd.args(["-c", "core.fsync=none"]);
+    } else if let Some(objects) = scratch_objects {
         cmd.env("GIT_OBJECT_DIRECTORY", objects);
+        cmd.args(["-c", "core.fsync=none"]);
     }
     cmd.args([
         "merge-tree",
@@ -354,6 +395,7 @@ fn merge_tree_once(
             stderr: err.to_string(),
         },
     };
+    drop(hold);
     let mut parts = out.stdout.split('\0');
     let tree = parts.next().unwrap_or("").trim().to_string();
     if out.status == 0 {
@@ -367,6 +409,97 @@ fn merge_tree_once(
         files.push(part.to_string());
     }
     (false, tree, files)
+}
+
+/// Bare repository whose objects alternate to `repo` and whose config is
+/// `repo`'s local config with external merge drivers removed.
+///
+/// `git -c merge.<name>.driver=` stores an empty command. Git then tries to
+/// execute that command and reports a conflict even when its built-in 3-way
+/// merge would be clean. A missing driver key is the case Git treats as "no
+/// custom driver", so the built-in text merge runs in-process. Nothing here
+/// is written into `repo`.
+fn prepare_isolated_git(repo: &Path, git_dir: &Path, drivers: &[String]) -> Result<(), String> {
+    let stamp = git_dir.join("kitline-isolated-drivers");
+    let body = drivers.join("\n");
+    if std::fs::read_to_string(&stamp).ok().as_deref() == Some(body.as_str()) {
+        return Ok(());
+    }
+    std::fs::create_dir_all(git_dir).map_err(|e| format!("isolated git dir: {e}"))?;
+    let init = git(git_dir, &["init", "--bare", "--quiet"]);
+    if init.status != 0 {
+        return Err(format!("init isolated: {}", init.stderr.trim()));
+    }
+    let objects = git_path(repo, "objects")?;
+    let bytes = objects.as_os_str().as_bytes();
+    if bytes.contains(&b'\n') || bytes.contains(&b'\r') {
+        return Err("objects path contains a newline".into());
+    }
+    let info = git_dir.join("objects/info");
+    std::fs::create_dir_all(&info).map_err(|e| format!("isolated alternates: {e}"))?;
+    let mut alt = bytes.to_vec();
+    alt.push(b'\n');
+    std::fs::write(info.join("alternates"), &alt)
+        .map_err(|e| format!("isolated alternates: {e}"))?;
+    let src_config = git_path(repo, "config")?;
+    if src_config.is_file() {
+        std::fs::copy(&src_config, git_dir.join("config"))
+            .map_err(|e| format!("isolated config: {e}"))?;
+    }
+    for key in drivers {
+        let out = git(git_dir, &["config", "--unset-all", key]);
+        if out.status != 0 && out.status != 5 {
+            return Err(format!("unset {key}: {}", out.stderr.trim()));
+        }
+    }
+    for (args, label) in [
+        (["config", "core.bare", "true"], "core.bare"),
+        (["config", "rerere.enabled", "false"], "rerere.enabled"),
+    ] {
+        let out = git(git_dir, &args);
+        if out.status != 0 {
+            return Err(format!("{label}: {}", out.stderr.trim()));
+        }
+    }
+    let worktree = git(git_dir, &["config", "--unset-all", "core.worktree"]);
+    if worktree.status != 0 && worktree.status != 5 {
+        return Err(format!("unset core.worktree: {}", worktree.stderr.trim()));
+    }
+    std::fs::write(&stamp, body).map_err(|e| format!("isolated stamp: {e}"))?;
+    Ok(())
+}
+
+fn git_path(dir: &Path, name: &str) -> Result<PathBuf, String> {
+    let args = [
+        OsStr::new("-c"),
+        OsStr::new("core.quotePath=false"),
+        OsStr::new("rev-parse"),
+        OsStr::new("--path-format=absolute"),
+        OsStr::new("--git-path"),
+        OsStr::new(name),
+    ];
+    let out = git_raw(dir, &args);
+    if out.status != 0 {
+        let detail = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("git-path {name}: {}", detail.trim()));
+    }
+    let path = trim_bytes(&out.stdout);
+    if path.is_empty() {
+        return Err(format!("git-path {name} is empty"));
+    }
+    Ok(PathBuf::from(OsStr::from_bytes(path)))
+}
+
+fn trim_bytes(bytes: &[u8]) -> &[u8] {
+    let mut start = 0;
+    let mut end = bytes.len();
+    while start < end && matches!(bytes[start], b' ' | b'\t' | b'\n' | b'\r') {
+        start += 1;
+    }
+    while end > start && matches!(bytes[end - 1], b' ' | b'\t' | b'\n' | b'\r') {
+        end -= 1;
+    }
+    &bytes[start..end]
 }
 
 fn range_of(base: &str, tip: &str) -> String {
