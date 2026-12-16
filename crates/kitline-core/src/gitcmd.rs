@@ -1,7 +1,286 @@
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Child, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
+
+/// Environment variable configuring the git subprocess timeout in seconds.
+pub const GIT_TIMEOUT_ENV: &str = "KITLINE_GIT_TIMEOUT_SECS";
+/// Default timeout for a single git subprocess or pipeline.
+pub const DEFAULT_GIT_TIMEOUT_SECS: u64 = 120;
+const WAIT_BACKOFF_MS: &[u64] = &[1, 2, 4, 8, 20];
+
+pub struct TimedOutput {
+    pub status: ExitStatus,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+pub struct PipelineOutput {
+    pub left: TimedOutput,
+    pub right: TimedOutput,
+    pub stdin_err: Option<std::io::Error>,
+}
+
+pub fn git_timeout() -> Duration {
+    match std::env::var(GIT_TIMEOUT_ENV) {
+        Ok(val) => match val.trim().parse::<u64>() {
+            Ok(secs) if secs > 0 => Duration::from_secs(secs),
+            _ => Duration::from_secs(DEFAULT_GIT_TIMEOUT_SECS),
+        },
+        Err(_) => Duration::from_secs(DEFAULT_GIT_TIMEOUT_SECS),
+    }
+}
+
+fn spawn_drain<'scope, 'env, R: Read + Send + 'static>(
+    scope: &'scope std::thread::Scope<'scope, 'env>,
+    pipe: Option<R>,
+) -> Option<std::thread::ScopedJoinHandle<'scope, std::io::Result<Vec<u8>>>> {
+    pipe.map(|mut p| {
+        scope.spawn(move || {
+            let mut buf = Vec::new();
+            p.read_to_end(&mut buf)?;
+            Ok(buf)
+        })
+    })
+}
+
+fn join_drain(
+    handle: Option<std::thread::ScopedJoinHandle<'_, std::io::Result<Vec<u8>>>>,
+) -> std::io::Result<Vec<u8>> {
+    match handle {
+        Some(h) => h
+            .join()
+            .unwrap_or_else(|_| Err(std::io::Error::other("pipe reader thread panicked"))),
+        None => Ok(Vec::new()),
+    }
+}
+
+fn join_feeder(
+    handle: Option<std::thread::ScopedJoinHandle<'_, std::io::Result<()>>>,
+) -> Option<std::io::Error> {
+    match handle {
+        Some(h) => match h.join() {
+            Ok(Ok(())) => None,
+            Ok(Err(err)) => Some(err),
+            Err(_) => Some(std::io::Error::other("stdin writer thread panicked")),
+        },
+        None => None,
+    }
+}
+
+fn poll_child_until(
+    child: &mut Child,
+    timeout: Duration,
+    label: &str,
+) -> std::io::Result<ExitStatus> {
+    let deadline = Instant::now() + timeout;
+    let mut step = 0usize;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {}
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err);
+            }
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!(
+                    "git subprocess timed out after {}s ({label})",
+                    timeout.as_secs()
+                ),
+            ));
+        }
+        let wait = Duration::from_millis(WAIT_BACKOFF_MS[step.min(WAIT_BACKOFF_MS.len() - 1)]);
+        step = step.saturating_add(1);
+        let remaining = deadline.saturating_duration_since(now);
+        std::thread::sleep(wait.min(remaining));
+    }
+}
+
+fn kill_and_reap(child: &mut Child, status: &mut Option<ExitStatus>) {
+    if status.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+fn poll_pair_until(
+    left: &mut Child,
+    right: &mut Child,
+    timeout: Duration,
+    label: &str,
+) -> std::io::Result<(ExitStatus, ExitStatus)> {
+    let deadline = Instant::now() + timeout;
+    let mut step = 0usize;
+    let mut left_status: Option<ExitStatus> = None;
+    let mut right_status: Option<ExitStatus> = None;
+    loop {
+        if left_status.is_none() {
+            match left.try_wait() {
+                Ok(Some(s)) => left_status = Some(s),
+                Ok(None) => {}
+                Err(err) => {
+                    kill_and_reap(right, &mut right_status);
+                    kill_and_reap(left, &mut left_status);
+                    return Err(err);
+                }
+            }
+        }
+        if right_status.is_none() {
+            match right.try_wait() {
+                Ok(Some(s)) => right_status = Some(s),
+                Ok(None) => {}
+                Err(err) => {
+                    kill_and_reap(right, &mut right_status);
+                    kill_and_reap(left, &mut left_status);
+                    return Err(err);
+                }
+            }
+        }
+        if let (Some(ls), Some(rs)) = (left_status, right_status) {
+            return Ok((ls, rs));
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            kill_and_reap(right, &mut right_status);
+            kill_and_reap(left, &mut left_status);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!(
+                    "git pipeline timed out after {}s ({label})",
+                    timeout.as_secs()
+                ),
+            ));
+        }
+        let wait = Duration::from_millis(WAIT_BACKOFF_MS[step.min(WAIT_BACKOFF_MS.len() - 1)]);
+        step = step.saturating_add(1);
+        let remaining = deadline.saturating_duration_since(now);
+        std::thread::sleep(wait.min(remaining));
+    }
+}
+
+/// Wait for a spawned child with concurrent stdin feeding and stdout/stderr draining.
+/// Kills and reaps the child if `timeout` elapses.
+pub fn wait_output_with_timeout(
+    mut child: Child,
+    stdin: Option<&[u8]>,
+    timeout: Duration,
+    label: &str,
+) -> std::io::Result<TimedOutput> {
+    let stdin_pipe = child.stdin.take();
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let mut stdin_err: Option<std::io::Error> = None;
+    let mut stdout_res: std::io::Result<Vec<u8>> = Ok(Vec::new());
+    let mut stderr_res: std::io::Result<Vec<u8>> = Ok(Vec::new());
+
+    let status_res = std::thread::scope(|scope| {
+        let feeder = match (stdin, stdin_pipe) {
+            (Some(bytes), Some(mut pipe)) => Some(scope.spawn(move || {
+                let res = pipe.write_all(bytes);
+                drop(pipe);
+                res
+            })),
+            (_, pipe) => {
+                drop(pipe);
+                None
+            }
+        };
+        let out_reader = spawn_drain(scope, stdout_pipe);
+        let err_reader = spawn_drain(scope, stderr_pipe);
+
+        let status = poll_child_until(&mut child, timeout, label);
+
+        stdin_err = join_feeder(feeder);
+        stdout_res = join_drain(out_reader);
+        stderr_res = join_drain(err_reader);
+        status
+    });
+
+    let status = status_res?;
+    let stdout = stdout_res?;
+    let stderr = stderr_res?;
+    if status.success() {
+        if let Some(err) = stdin_err.filter(|e| e.kind() != std::io::ErrorKind::BrokenPipe) {
+            return Err(err);
+        }
+    }
+    Ok(TimedOutput {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+/// Wait for a two-child pipeline (`left | right`) with concurrent pipe draining and a shared timeout.
+/// Kills and reaps both children if `timeout` elapses.
+pub fn wait_pipeline_with_timeout(
+    mut left: Child,
+    mut right: Child,
+    left_stdin: Option<&[u8]>,
+    timeout: Duration,
+    label: &str,
+) -> std::io::Result<PipelineOutput> {
+    let left_in = left.stdin.take();
+    let left_err_pipe = left.stderr.take();
+    let right_out_pipe = right.stdout.take();
+    let right_err_pipe = right.stderr.take();
+
+    let mut stdin_err: Option<std::io::Error> = None;
+    let mut left_err_res: std::io::Result<Vec<u8>> = Ok(Vec::new());
+    let mut right_out_res: std::io::Result<Vec<u8>> = Ok(Vec::new());
+    let mut right_err_res: std::io::Result<Vec<u8>> = Ok(Vec::new());
+
+    let pair_res = std::thread::scope(|scope| {
+        let feeder = match (left_stdin, left_in) {
+            (Some(bytes), Some(mut pipe)) => Some(scope.spawn(move || {
+                let res = pipe.write_all(bytes);
+                drop(pipe);
+                res
+            })),
+            (_, pipe) => {
+                drop(pipe);
+                None
+            }
+        };
+        let l_err_reader = spawn_drain(scope, left_err_pipe);
+        let r_out_reader = spawn_drain(scope, right_out_pipe);
+        let r_err_reader = spawn_drain(scope, right_err_pipe);
+
+        let pair = poll_pair_until(&mut left, &mut right, timeout, label);
+
+        stdin_err = join_feeder(feeder);
+        left_err_res = join_drain(l_err_reader);
+        right_out_res = join_drain(r_out_reader);
+        right_err_res = join_drain(r_err_reader);
+        pair
+    });
+
+    let (left_status, right_status) = pair_res?;
+    Ok(PipelineOutput {
+        left: TimedOutput {
+            status: left_status,
+            stdout: Vec::new(),
+            stderr: left_err_res?,
+        },
+        right: TimedOutput {
+            status: right_status,
+            stdout: right_out_res?,
+            stderr: right_err_res?,
+        },
+        stdin_err,
+    })
+}
 
 pub fn git(repo: Option<&Path>, args: &[&str]) -> Result<Vec<u8>> {
     git_stdin(repo, args, None)
@@ -24,16 +303,9 @@ pub fn git_stdin(repo: Option<&Path>, args: &[&str], stdin: Option<&[u8]>) -> Re
         cmd.stdin(Stdio::null());
     }
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|e| Error::Git(e.to_string()))?;
-    if let Some(bytes) = stdin {
-        let mut pipe = child
-            .stdin
-            .take()
-            .ok_or_else(|| Error::Git("stdin was not piped".into()))?;
-        std::io::Write::write_all(&mut pipe, bytes).map_err(|e| Error::Git(e.to_string()))?;
-    }
-    let out = child
-        .wait_with_output()
+    let child = cmd.spawn().map_err(|e| Error::Git(e.to_string()))?;
+    let label = args.first().copied().unwrap_or("git");
+    let out = wait_output_with_timeout(child, stdin, git_timeout(), label)
         .map_err(|e| Error::Git(e.to_string()))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
@@ -291,21 +563,18 @@ impl DiffRepo {
             }
         };
 
-        let pid_out = pid_child
-            .wait_with_output()
+        let label = format!("{} | patch-id", args.first().copied().unwrap_or("diff"));
+        let piped = wait_pipeline_with_timeout(diff_child, pid_child, None, git_timeout(), &label)
             .map_err(|e| Error::Git(e.to_string()))?;
-        let diff_out = diff_child
-            .wait_with_output()
-            .map_err(|e| Error::Git(e.to_string()))?;
-        if !diff_out.status.success() {
-            let err = String::from_utf8_lossy(&diff_out.stderr);
+        if !piped.left.status.success() {
+            let err = String::from_utf8_lossy(&piped.left.stderr);
             return Err(Error::Git(format!("{}: {}", args.join(" "), err.trim())));
         }
-        if !pid_out.status.success() {
-            let err = String::from_utf8_lossy(&pid_out.stderr);
+        if !piped.right.status.success() {
+            let err = String::from_utf8_lossy(&piped.right.stderr);
             return Err(Error::Git(format!("patch-id --verbatim: {}", err.trim())));
         }
-        Ok(pid_out.stdout)
+        Ok(piped.right.stdout)
     }
 }
 
@@ -370,5 +639,27 @@ fn remove_checkout_guard(info: &Path) -> Result<()> {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(Error::Git(e.to_string())),
+    }
+}
+
+#[cfg(test)]
+mod timeout_tests {
+    use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn wait_output_kills_hung_subprocess_on_timeout() {
+        let child = Command::new("sleep")
+            .arg("5")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn sleep");
+        let err = wait_output_with_timeout(child, None, Duration::from_millis(50), "sleep")
+            .err()
+            .expect("expected timeout");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(err.to_string().contains("timed out"), "{err}");
     }
 }

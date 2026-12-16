@@ -28,7 +28,6 @@ use crate::gitutil;
 use clap::Parser;
 use kitline_core::{ChangeId, LenientTrailers};
 use sha2::{Digest, Sha256};
-use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
@@ -36,6 +35,8 @@ use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::Mutex;
 
 /// Patch ids by commit (against first parent; `None` for a root or empty diff)
 /// plus the trunk ranges already primed in bulk so each commit is diffed once.
@@ -72,6 +73,266 @@ impl PatchCache {
 
     fn insert(&mut self, commit: String, id: Option<String>) {
         self.ids.insert(commit, id);
+    }
+}
+
+/// Thread-safe wrapper around [`PatchCache`] for bounded parallel head classification.
+/// Mutexes are never held across git subprocesses; `trunk_lock` serializes trunk range
+/// priming so workers do not redundantly diff the same `base..trunk` slice.
+struct PatchStore {
+    inner: Mutex<PatchCache>,
+    trunk_lock: Mutex<()>,
+}
+
+impl PatchStore {
+    fn new() -> Self {
+        Self::from_cache(PatchCache::new())
+    }
+
+    fn from_cache(cache: PatchCache) -> Self {
+        Self {
+            inner: Mutex::new(cache),
+            trunk_lock: Mutex::new(()),
+        }
+    }
+
+    fn into_inner(self) -> PatchCache {
+        self.inner.into_inner().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn get(&self, commit: &str) -> Option<Option<String>> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(commit)
+            .cloned()
+    }
+
+    fn insert(&self, commit: String, id: Option<String>) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(commit, id);
+    }
+
+    fn bulk_patches(&self, repo: &Path, range: &str) -> Result<(), String> {
+        let commits = rev_list(repo, &[], range)?;
+        self.bulk_patches_for_commits(repo, &commits)
+    }
+
+    fn bulk_patches_for_commits(&self, repo: &Path, commits: &[String]) -> Result<(), String> {
+        let missing: Vec<String> = {
+            let cache = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            commits
+                .iter()
+                .filter(|commit| !cache.contains(commit.as_str()))
+                .cloned()
+                .collect()
+        };
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let mut found = load_patch_ids_parallel(repo, &missing)?;
+        let mut cache = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for commit in missing {
+            let id = found.remove(&commit);
+            cache.insert(commit, id);
+        }
+        Ok(())
+    }
+
+    fn range_patch(&self, repo: &Path, from: &str, to: &str) -> Result<Option<String>, String> {
+        let key = range_key(from, to);
+        if let Some(hit) = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .ranges
+            .get(&key)
+            .cloned()
+        {
+            return Ok(hit);
+        }
+        let id = patch_id(repo, from, to)?;
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .ranges
+            .insert(key, id.clone());
+        Ok(id)
+    }
+
+    fn upstream_patch_ids(
+        &self,
+        repo: &Path,
+        trunk: &str,
+        branch: &str,
+        bases: &[String],
+    ) -> Result<HashSet<String>, String> {
+        if bases.len() == 1 {
+            let base = &bases[0];
+            if let Some(cached) = self
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .upstream_by_base
+                .get(base)
+                .cloned()
+            {
+                return Ok(cached);
+            }
+            self.prime_trunk(repo, base, trunk)?;
+            let ids = self.patch_ids_of(repo, &format!("{base}..{trunk}"), false)?;
+            self.inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .upstream_by_base
+                .insert(base.to_string(), ids.clone());
+            return Ok(ids);
+        }
+        self.patch_ids_of(repo, &format!("{branch}..{trunk}"), true)
+    }
+
+    fn patch_ids_of(
+        &self,
+        repo: &Path,
+        range: &str,
+        load_missing: bool,
+    ) -> Result<HashSet<String>, String> {
+        let commits = rev_list(repo, &["--no-merges"], range)?;
+        if load_missing {
+            self.bulk_patches_for_commits(repo, &commits)?;
+        }
+        let cache = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(commits
+            .iter()
+            .filter_map(|commit| cache.get(commit).cloned().flatten())
+            .collect())
+    }
+
+    fn squash_cached(
+        &self,
+        repo: &Path,
+        base: &str,
+        trunk: &str,
+        want: &str,
+    ) -> Result<Option<(String, String)>, String> {
+        if let Some(hit) = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .squash_by_base
+            .get(base)
+            .map(|map| map.get(want).cloned())
+        {
+            return Ok(hit.map(|commit| (want.to_string(), commit)));
+        }
+        self.prime_trunk(repo, base, trunk)?;
+        let listed = rev_list(repo, &["--reverse"], &format!("{base}..{trunk}"))?;
+        let mut map = HashMap::new();
+        for commit in listed {
+            if let Some(pid) = self.commit_patch(repo, &commit)? {
+                map.entry(pid).or_insert(commit);
+            }
+        }
+        let hit = map.get(want).cloned();
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .squash_by_base
+            .entry(base.to_string())
+            .or_insert(map);
+        Ok(hit.map(|commit| (want.to_string(), commit)))
+    }
+
+    /// Ensure every commit in `base..trunk` is loaded in the cache.
+    fn prime_trunk(&self, repo: &Path, base: &str, trunk: &str) -> Result<(), String> {
+        if self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .primed_set
+            .contains(base)
+        {
+            return Ok(());
+        }
+        let _guard = self.trunk_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let primed_snapshot: Vec<String> = {
+            let cache = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if cache.primed_set.contains(base) {
+                return Ok(());
+            }
+            cache.primed.clone()
+        };
+        if primed_snapshot
+            .iter()
+            .any(|done| gitutil::is_ancestor(repo, done, base))
+        {
+            self.inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .primed_set
+                .insert(base.to_string());
+            return Ok(());
+        }
+        if let Some(pos) = primed_snapshot
+            .iter()
+            .position(|done| gitutil::is_ancestor(repo, base, done))
+        {
+            let older_top = primed_snapshot[pos].clone();
+            self.bulk_patches(repo, &format!("{base}..{older_top}"))?;
+            let mut cache = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            cache.primed[pos] = base.to_string();
+            cache.primed_set.insert(base.to_string());
+            return Ok(());
+        }
+        self.bulk_patches(repo, &format!("{base}..{trunk}"))?;
+        let mut cache = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        cache.primed.push(base.to_string());
+        cache.primed_set.insert(base.to_string());
+        Ok(())
+    }
+
+    fn prime_all_trunk(&self, repo: &Path, trunk: &str) -> Result<HashSet<String>, String> {
+        if let Some(ids) = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .all_trunk_patch_ids
+            .as_ref()
+            .cloned()
+        {
+            return Ok(ids);
+        }
+        let _guard = self.trunk_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ids) = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .all_trunk_patch_ids
+            .as_ref()
+            .cloned()
+        {
+            return Ok(ids);
+        }
+        self.bulk_patches(repo, trunk)?;
+        let commits = rev_list(repo, &["--no-merges"], trunk)?;
+        let mut cache = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let ids: HashSet<String> = commits
+            .iter()
+            .filter_map(|commit| cache.get(commit).cloned().flatten())
+            .collect();
+        cache.all_trunk_patch_ids = Some(ids.clone());
+        Ok(ids)
+    }
+
+    fn commit_patch(&self, repo: &Path, commit: &str) -> Result<Option<String>, String> {
+        if let Some(id) = self.get(commit) {
+            return Ok(id);
+        }
+        let id = compute_commit_patch(repo, commit)?;
+        self.insert(commit.to_string(), id.clone());
+        Ok(id)
     }
 }
 
@@ -230,11 +491,24 @@ struct Out {
 
 struct Scratch {
     dir: tempfile::TempDir,
+    cleanup: Option<(PathBuf, PathBuf)>,
 }
 
 impl Scratch {
     fn path(&self) -> &Path {
         self.dir.path()
+    }
+
+    fn track_objects(&mut self, repo: &Path, objects: &Path) {
+        self.cleanup = Some((repo.to_path_buf(), objects.to_path_buf()));
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if let Some((repo, objects)) = &self.cleanup {
+            crate::store::drop_scratch_merges(repo, objects);
+        }
     }
 }
 
@@ -262,20 +536,21 @@ struct TrunkMarks {
     subjects: HashSet<String>,
     /// Tree OID -> commit SHA on trunk (first seen in trunk log order).
     trees: HashMap<String, String>,
-    warned: RefCell<HashSet<(String, String)>>,
+    warned: Mutex<HashSet<(String, String)>>,
     /// Memoized lenient trailer parses by commit message so stacked branches do not
     /// re-invoke `git interpret-trailers` for shared commits.
-    parsed: RefCell<HashMap<String, LenientTrailers>>,
+    parsed: Mutex<HashMap<String, LenientTrailers>>,
     /// Memoized upstream verdict per non-merge commit SHA so overlapping branches
     /// do not re-log and re-parse shared history.
-    verdicts: RefCell<HashMap<String, Upstream>>,
+    verdicts: Mutex<HashMap<String, Upstream>>,
 }
 
 impl TrunkMarks {
     fn warn_invalid(&self, sha: &str, bad: &str) {
         if self
             .warned
-            .borrow_mut()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .insert((sha.to_string(), bad.to_string()))
         {
             eprintln!("triage: warning: ignoring invalid Kitline-Change '{bad}' on {sha}");
@@ -286,12 +561,19 @@ impl TrunkMarks {
         if !message.to_ascii_lowercase().contains("kitline-change:") {
             return Ok(LenientTrailers::default());
         }
-        if let Some(cached) = self.parsed.borrow().get(message) {
-            return Ok(cached.clone());
+        if let Some(cached) = self
+            .parsed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(message)
+            .cloned()
+        {
+            return Ok(cached);
         }
         let found = message_changes(message)?;
         self.parsed
-            .borrow_mut()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .insert(message.to_string(), found.clone());
         Ok(found)
     }
@@ -430,10 +712,11 @@ fn finish(result: Result<(), String>) -> i32 {
 
 fn plan(cli: &TriageCli) -> Result<(), String> {
     let repo = locate(&cli.repo)?;
-    let scratch = scratch_dir()?;
+    let mut scratch = scratch_dir()?;
     let (work_repo, scratch_objects) = if repo.exists() {
         require_full_history(&repo)?;
         let objs = prepare_scratch_objects(&repo, scratch.path())?;
+        scratch.track_objects(&repo, &objs);
         (repo.clone(), Some(objs))
     } else {
         let bare = scratch.path().join("bare.git");
@@ -492,7 +775,7 @@ fn plan(cli: &TriageCli) -> Result<(), String> {
         };
         (patches, merges)
     });
-    let mut patches = patch_ready?;
+    let patches = PatchStore::from_cache(patch_ready?);
     let merges = merge_ready?;
     let ctx = Ctx {
         repo: &work_repo,
@@ -505,18 +788,10 @@ fn plan(cli: &TriageCli) -> Result<(), String> {
         merges: &merges,
         merge_drivers: &merge_drivers,
     };
-    let mut rows = Vec::with_capacity(heads.len());
     let mut partial = PartialPlan::create(&cli.out)?;
-    let dupes = duplicate_tips(&heads);
-    let mut memo = HashMap::new();
-    for head in &heads {
-        let short = short_of(&head.name);
-        let kept = head.name == trunk_ref || cli.keep.iter().any(|pat| glob_match(pat, short));
-        let row = classify_memo(&ctx, head, kept, &mut patches, &dupes, &mut memo)?;
-        partial.push(&row)?;
-        rows.push(row);
-    }
+    let mut rows = classify_heads(&ctx, &heads, &cli.keep, &patches, Some(&mut partial))?;
     drop_contained(&work_repo, &heads, &trunk_ref, cli.drop_held, &mut rows)?;
+    let mut patches = patches.into_inner();
     let land = land_plan(&work_repo, &rows, &mut patches)?;
     let mut text = render(
         &repo,
@@ -545,12 +820,7 @@ fn plan(cli: &TriageCli) -> Result<(), String> {
         )?;
         let bytes = kitline_core::wire::encode_triage_plan(&wire);
         if let Some(out_path) = &cli.capnp_out {
-            if let Some(parent) = out_path.parent() {
-                if !parent.as_os_str().is_empty() {
-                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-                }
-            }
-            fs::write(out_path, &bytes).map_err(|e| e.to_string())?;
+            write_atomic(out_path, &bytes).map_err(|e| e.to_string())?;
         }
         if cli.capnp {
             std::io::stdout()
@@ -644,10 +914,11 @@ fn wire_triage_plan(
 fn verify(path: &Path) -> Result<(), String> {
     let text = fs::read_to_string(path).map_err(|e| format!("bad plan: {e}"))?;
     let plan = parse_plan(&text)?;
-    let scratch = scratch_dir()?;
+    let mut scratch = scratch_dir()?;
     let (work_repo, scratch_objects) = if plan.repo.exists() {
         require_full_history(&plan.repo)?;
         let objs = prepare_scratch_objects(&plan.repo, scratch.path())?;
+        scratch.track_objects(&plan.repo, &objs);
         (plan.repo.clone(), Some(objs))
     } else {
         let bare = scratch.path().join("bare.git");
@@ -681,7 +952,7 @@ fn verify(path: &Path) -> Result<(), String> {
         merge_drivers: &merge_drivers,
     };
     let mut failed = Vec::new();
-    let mut patches = PatchCache::new();
+    let patches = PatchStore::new();
     let heads = selected_heads(&work_repo, &trunk_ref, &plan.include, &plan.exclude)?;
     for row in &plan.drops {
         if row.grade != row.check || row.check.is_empty() {
@@ -698,12 +969,13 @@ fn verify(path: &Path) -> Result<(), String> {
         let holds = if row.check == "contained" {
             contained_by(&work_repo, &heads, &trunk_ref, &full, &live)?.is_some()
         } else {
-            check_holds(&ctx, &live, &row.check, &mut patches)?
+            check_holds(&ctx, &live, &row.check, &patches)?
         };
         if !holds {
             failed.push(format!("drop does not hold: {}", escape_cell(&row.branch)));
         }
     }
+    let mut patches = patches.into_inner();
     order_holds(&work_repo, &text, &mut failed)?;
     runs_hold(&work_repo, &trunk_sha, &text, &mut patches, &mut failed)?;
     repo_holds(&work_repo, &trunk_ref, &trunk_sha, &plan, &mut failed)?;
@@ -720,10 +992,11 @@ fn is_literal_keep(pattern: &str) -> bool {
 
 fn check_policy(cli: &CheckCli) -> Result<(), String> {
     let repo = locate(&cli.repo)?;
-    let scratch = scratch_dir()?;
+    let mut scratch = scratch_dir()?;
     let (work_repo, scratch_objects) = if repo.exists() {
         require_full_history(&repo)?;
         let objs = prepare_scratch_objects(&repo, scratch.path())?;
+        scratch.track_objects(&repo, &objs);
         (repo.clone(), Some(objs))
     } else {
         let bare = scratch.path().join("bare.git");
@@ -759,22 +1032,8 @@ fn check_policy(cli: &CheckCli) -> Result<(), String> {
         merges: &merges,
         merge_drivers: &merge_drivers,
     };
-    let mut rows = Vec::with_capacity(heads.len());
-    let mut patches = PatchCache::new();
-    let dupes = duplicate_tips(&heads);
-    let mut memo = HashMap::new();
-    for head in &heads {
-        let short = short_of(&head.name);
-        let kept = head.name == trunk_ref || cli.keep.iter().any(|pat| glob_match(pat, short));
-        rows.push(classify_memo(
-            &ctx,
-            head,
-            kept,
-            &mut patches,
-            &dupes,
-            &mut memo,
-        )?);
-    }
+    let patches = PatchStore::new();
+    let mut rows = classify_heads(&ctx, &heads, &cli.keep, &patches, None)?;
     drop_contained(&work_repo, &heads, &trunk_ref, cli.drop_held, &mut rows)?;
 
     let mut violations = Vec::new();
@@ -1130,17 +1389,16 @@ fn delete_local_refs(repo: &Path, picks: &[PrunePick<'_>]) -> Result<(), String>
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = cmd
+    let child = cmd
         .spawn()
         .map_err(|e| format!("spawn git update-ref: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(&txn)
-            .map_err(|e| format!("write git update-ref stdin: {e}"))?;
-    }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("wait git update-ref: {e}"))?;
+    let out = kitline_core::wait_output_with_timeout(
+        child,
+        Some(&txn),
+        kitline_core::git_timeout(),
+        "update-ref",
+    )
+    .map_err(|e| format!("wait git update-ref: {e}"))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         return Err(format!("atomic local prune failed: {}", err.trim()));
@@ -1303,11 +1561,140 @@ fn commit_tree(repo: &Path, sha: &str) -> Result<String, String> {
     )
 }
 
+fn worker_count(tasks: usize) -> usize {
+    let avail = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    avail.min(8).min(tasks.max(1))
+}
+
+fn is_kept(head: &Head, trunk_ref: &[u8], keep: &[String]) -> bool {
+    let short = short_of(&head.name);
+    head.name == trunk_ref || keep.iter().any(|pat| glob_match(pat, short))
+}
+
+fn classify_heads_seq(
+    ctx: &Ctx<'_>,
+    heads: &[Head],
+    keep: &[String],
+    patches: &PatchStore,
+    mut partial: Option<&mut PartialPlan>,
+) -> Result<Vec<Row>, String> {
+    let dupes = duplicate_tips(heads);
+    let mut memo = HashMap::new();
+    let mut rows = Vec::with_capacity(heads.len());
+    for head in heads {
+        let kept = is_kept(head, ctx.trunk_ref, keep);
+        let row = classify_memo(ctx, head, kept, patches, &dupes, &mut memo)?;
+        if let Some(p) = partial.as_deref_mut() {
+            p.push(&row)?;
+        }
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
+fn classify_heads(
+    ctx: &Ctx<'_>,
+    heads: &[Head],
+    keep: &[String],
+    patches: &PatchStore,
+    mut partial: Option<&mut PartialPlan>,
+) -> Result<Vec<Row>, String> {
+    let dupes = duplicate_tips(heads);
+    // Classify each duplicate tip SHA once (with kept=false to obtain ShaGrade)
+    // and each unique tip head directly, all across a bounded worker pool.
+    let mut unique_indices: Vec<usize> = Vec::with_capacity(heads.len());
+    let mut dupe_rep: HashMap<&str, usize> = HashMap::new();
+    for (idx, head) in heads.iter().enumerate() {
+        if dupes.contains(&head.sha) {
+            if !dupe_rep.contains_key(head.sha.as_str()) {
+                dupe_rep.insert(head.sha.as_str(), idx);
+                unique_indices.push(idx);
+            }
+        } else {
+            unique_indices.push(idx);
+        }
+    }
+    let workers = worker_count(unique_indices.len());
+    if workers <= 1 || unique_indices.len() <= 1 {
+        return classify_heads_seq(ctx, heads, keep, patches, partial);
+    }
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let collected: Vec<Vec<(usize, Result<Row, String>)>> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let next = &next;
+            let failed = &failed;
+            let unique_indices = &unique_indices;
+            let dupes = &dupes;
+            handles.push(scope.spawn(move || {
+                let mut local = Vec::new();
+                while !failed.load(std::sync::atomic::Ordering::Relaxed) {
+                    let pos = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if pos >= unique_indices.len() {
+                        break;
+                    }
+                    let idx = unique_indices[pos];
+                    let head = &heads[idx];
+                    let kept = if dupes.contains(&head.sha) {
+                        false
+                    } else {
+                        is_kept(head, ctx.trunk_ref, keep)
+                    };
+                    let res = classify(ctx, head, kept, patches);
+                    if res.is_err() {
+                        failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    local.push((idx, res));
+                }
+                local
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_default())
+            .collect()
+    });
+    let mut per_head: Vec<Option<Result<Row, String>>> = (0..heads.len()).map(|_| None).collect();
+    for batch in collected {
+        for (idx, res) in batch {
+            per_head[idx] = Some(res);
+        }
+    }
+    let mut grades: HashMap<String, ShaGrade> = HashMap::with_capacity(dupes.len());
+    for &idx in &unique_indices {
+        if dupes.contains(&heads[idx].sha) {
+            let open = per_head[idx]
+                .take()
+                .ok_or_else(|| "head classification aborted".to_string())??;
+            grades.insert(heads[idx].sha.clone(), ShaGrade::from_row(&open));
+        }
+    }
+    let mut rows = Vec::with_capacity(heads.len());
+    for (idx, head) in heads.iter().enumerate() {
+        let row = if let Some(grade) = grades.get(&head.sha) {
+            let kept = is_kept(head, ctx.trunk_ref, keep);
+            grade.row_for(head, ctx, kept)
+        } else {
+            per_head[idx]
+                .take()
+                .ok_or_else(|| "head classification aborted".to_string())??
+        };
+        if let Some(p) = partial.as_deref_mut() {
+            p.push(&row)?;
+        }
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
 fn check_holds(
     ctx: &Ctx<'_>,
     sha: &str,
     check: &str,
-    patches: &mut PatchCache,
+    patches: &PatchStore,
 ) -> Result<bool, String> {
     match check {
         "ancestor" => return Ok(gitutil::is_ancestor(ctx.repo, sha, ctx.trunk_sha)),
@@ -1451,7 +1838,7 @@ fn classify_memo(
     ctx: &Ctx<'_>,
     head: &Head,
     kept: bool,
-    patches: &mut PatchCache,
+    patches: &PatchStore,
     dupes: &HashSet<String>,
     memo: &mut HashMap<String, ShaGrade>,
 ) -> Result<Row, String> {
@@ -1468,12 +1855,7 @@ fn classify_memo(
     Ok(row)
 }
 
-fn classify(
-    ctx: &Ctx<'_>,
-    head: &Head,
-    kept: bool,
-    patches: &mut PatchCache,
-) -> Result<Row, String> {
+fn classify(ctx: &Ctx<'_>, head: &Head, kept: bool, patches: &PatchStore) -> Result<Row, String> {
     let short = short_of(&head.name);
     if !name_ok(short) {
         return Err(format!(
@@ -1615,7 +1997,7 @@ fn decide(
     base: &str,
     merge: &Merge,
     noop: bool,
-    patches: &mut PatchCache,
+    patches: &PatchStore,
 ) -> Result<Decision, String> {
     if kept {
         let reason = if head.name == ctx.trunk_ref {
@@ -2681,7 +3063,7 @@ fn cherry(
     repo: &Path,
     trunk: &str,
     branch: &str,
-    patches: &mut PatchCache,
+    patches: &PatchStore,
 ) -> Result<Vec<Cherry>, String> {
     let bases = merge_bases(repo, trunk, branch)?;
     if bases.is_empty() {
@@ -2695,66 +3077,18 @@ fn cherry(
     if branch_commits.is_empty() {
         return Ok(Vec::new());
     }
-    let upstream_ids = upstream_patch_ids(repo, trunk, branch, &bases, patches)?;
-    bulk_patches_for_commits(repo, &branch_commits, patches)?;
+    let upstream_ids = patches.upstream_patch_ids(repo, trunk, branch, &bases)?;
+    patches.bulk_patches_for_commits(repo, &branch_commits)?;
     let mut rows = Vec::with_capacity(branch_commits.len());
     for sha in branch_commits {
         let id = match patches.get(&sha) {
-            Some(id) => id.clone(),
-            None => commit_patch(repo, &sha, patches)?,
+            Some(id) => id,
+            None => patches.commit_patch(repo, &sha)?,
         };
         let upstream = id.is_some_and(|id| upstream_ids.contains(&id));
         rows.push(Cherry { upstream, sha });
     }
     Ok(rows)
-}
-
-fn upstream_patch_ids(
-    repo: &Path,
-    trunk: &str,
-    branch: &str,
-    bases: &[String],
-    patches: &mut PatchCache,
-) -> Result<HashSet<String>, String> {
-    if bases.len() == 1 {
-        return upstream_ids_for_base(repo, &bases[0], trunk, patches);
-    }
-    // Criss-cross histories have several merge bases, so `{branch}..{trunk}`
-    // is not `{base}..{trunk}` for any one base. Compute that range directly.
-    patch_ids_of(repo, &format!("{branch}..{trunk}"), patches, true)
-}
-
-fn upstream_ids_for_base(
-    repo: &Path,
-    base: &str,
-    trunk: &str,
-    patches: &mut PatchCache,
-) -> Result<HashSet<String>, String> {
-    if let Some(cached) = patches.upstream_by_base.get(base) {
-        return Ok(cached.clone());
-    }
-    prime_trunk(repo, base, trunk, patches)?;
-    let ids = patch_ids_of(repo, &format!("{base}..{trunk}"), patches, false)?;
-    patches
-        .upstream_by_base
-        .insert(base.to_string(), ids.clone());
-    Ok(ids)
-}
-
-fn patch_ids_of(
-    repo: &Path,
-    range: &str,
-    patches: &mut PatchCache,
-    load_missing: bool,
-) -> Result<HashSet<String>, String> {
-    let commits = rev_list(repo, &["--no-merges"], range)?;
-    if load_missing {
-        bulk_patches_for_commits(repo, &commits, patches)?;
-    }
-    Ok(commits
-        .iter()
-        .filter_map(|commit| patches.get(commit).cloned().flatten())
-        .collect())
 }
 
 fn rev_list(repo: &Path, flags: &[&str], range: &str) -> Result<Vec<String>, String> {
@@ -2769,53 +3103,15 @@ fn rev_list(repo: &Path, flags: &[&str], range: &str) -> Result<Vec<String>, Str
         .collect())
 }
 
-/// Ensure every commit in `base..trunk` is loaded in `patches`.
-///
-/// If an earlier `done` is an ancestor of `base`, `done..trunk` already covers
-/// `base..trunk`. If `base` is an ancestor of `done`, only the newly exposed
-/// slice `base..done` needs streaming because `done` is an ancestor of `trunk`.
-fn prime_trunk(
-    repo: &Path,
-    base: &str,
-    trunk: &str,
-    patches: &mut PatchCache,
-) -> Result<(), String> {
-    if patches.primed_set.contains(base) {
-        return Ok(());
-    }
-    if patches
-        .primed
-        .iter()
-        .any(|done| gitutil::is_ancestor(repo, done, base))
-    {
-        patches.primed_set.insert(base.to_string());
-        return Ok(());
-    }
-    if let Some(pos) = patches
-        .primed
-        .iter()
-        .position(|done| gitutil::is_ancestor(repo, base, done))
-    {
-        let older_top = patches.primed[pos].clone();
-        bulk_patches(repo, &format!("{base}..{older_top}"), patches)?;
-        patches.primed[pos] = base.to_string();
-        patches.primed_set.insert(base.to_string());
-        return Ok(());
-    }
-    bulk_patches(repo, &format!("{base}..{trunk}"), patches)?;
-    patches.primed.push(base.to_string());
-    patches.primed_set.insert(base.to_string());
-    Ok(())
-}
-
 fn is_hex_oid(s: &str) -> bool {
     (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Stream patch ids for every uncached commit in `range` via one
+/// Stream patch ids for `missing` commits via one
 /// `git log --stdin --no-walk=unsorted -p | git patch-id --stable` pipeline,
 /// using the same diff flags as [`patch_id`] so hermetic and operator git
 /// configurations produce identical patch ids while diffing each commit at most once.
+#[cfg(test)]
 fn bulk_patches(repo: &Path, range: &str, patches: &mut PatchCache) -> Result<(), String> {
     let commits = rev_list(repo, &[], range)?;
     bulk_patches_for_commits(repo, &commits, patches)
@@ -2834,40 +3130,47 @@ fn bulk_patches_for_commits(
     if missing.is_empty() {
         return Ok(());
     }
-    let jobs = patch_jobs(missing.len());
-    let mut found: HashMap<String, String> = HashMap::with_capacity(missing.len());
-    if jobs == 1 {
-        found = load_patch_ids(repo, &missing)?;
-    } else {
-        let mut parts: Vec<Result<HashMap<String, String>, String>> = Vec::with_capacity(jobs);
-        std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(jobs);
-            let mut start = 0;
-            for i in 0..jobs {
-                let end = missing.len() * (i + 1) / jobs;
-                let slice = &missing[start..end];
-                start = end;
-                if slice.is_empty() {
-                    continue;
-                }
-                handles.push(scope.spawn(move || load_patch_ids(repo, slice)));
-            }
-            for handle in handles {
-                match handle.join() {
-                    Ok(result) => parts.push(result),
-                    Err(_) => parts.push(Err("patch-id worker panicked".into())),
-                }
-            }
-        });
-        for part in parts {
-            found.extend(part?);
-        }
-    }
+    let mut found = load_patch_ids_parallel(repo, &missing)?;
     for commit in missing {
         let id = found.remove(&commit);
         patches.insert(commit, id);
     }
     Ok(())
+}
+
+fn load_patch_ids_parallel(
+    repo: &Path,
+    missing: &[String],
+) -> Result<HashMap<String, String>, String> {
+    let jobs = patch_jobs(missing.len());
+    if jobs == 1 {
+        return load_patch_ids(repo, missing);
+    }
+    let mut found: HashMap<String, String> = HashMap::with_capacity(missing.len());
+    let mut parts: Vec<Result<HashMap<String, String>, String>> = Vec::with_capacity(jobs);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(jobs);
+        let mut start = 0;
+        for i in 0..jobs {
+            let end = missing.len() * (i + 1) / jobs;
+            let slice = &missing[start..end];
+            start = end;
+            if slice.is_empty() {
+                continue;
+            }
+            handles.push(scope.spawn(move || load_patch_ids(repo, slice)));
+        }
+        for handle in handles {
+            match handle.join() {
+                Ok(result) => parts.push(result),
+                Err(_) => parts.push(Err("patch-id worker panicked".into())),
+            }
+        }
+    });
+    for part in parts {
+        found.extend(part?);
+    }
+    Ok(found)
 }
 
 fn load_patch_ids(repo: &Path, commits: &[String]) -> Result<HashMap<String, String>, String> {
@@ -2900,7 +3203,6 @@ fn load_patch_ids(repo: &Path, commits: &[String]) -> Result<HashMap<String, Str
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut log = log_cmd.spawn().map_err(|e| format!("git log: {e}"))?;
-    let log_in = log.stdin.take().ok_or("git log stdin was not piped")?;
     let diff = log.stdout.take().ok_or("git log stdout was not piped")?;
     let mut ids_cmd = kitline_core::gitenv::command();
     ids_cmd
@@ -2914,49 +3216,41 @@ fn load_patch_ids(repo: &Path, commits: &[String]) -> Result<HashMap<String, Str
     let ids = match ids_cmd.spawn() {
         Ok(child) => child,
         Err(e) => {
-            drop(log_in);
             let _ = log.kill();
             let _ = log.wait();
             return Err(format!("git patch-id: {e}"));
         }
     };
-    let mut write_err: Option<std::io::Error> = None;
-    let (out, logged) = std::thread::scope(|scope| {
-        let feeder = scope.spawn(|| {
-            let mut writer = std::io::BufWriter::new(log_in);
-            for commit in commits {
-                writeln!(writer, "{commit}")?;
-            }
-            writer.flush()
-        });
-        let out = ids
-            .wait_with_output()
-            .map_err(|e| format!("git patch-id: {e}"));
-        if let Ok(Err(err)) = feeder.join() {
-            write_err = Some(err);
-        }
-        let logged = log.wait_with_output().map_err(|e| format!("git log: {e}"));
-        (out, logged)
-    });
-    let out = out?;
-    let logged = logged?;
-    if !logged.status.success() {
+    let mut input = Vec::with_capacity(commits.len() * 41);
+    for commit in commits {
+        input.extend_from_slice(commit.as_bytes());
+        input.push(b'\n');
+    }
+    let piped = kitline_core::wait_pipeline_with_timeout(
+        log,
+        ids,
+        Some(&input),
+        kitline_core::git_timeout(),
+        "log | patch-id",
+    )
+    .map_err(|e| format!("git log | patch-id: {e}"))?;
+    if !piped.left.status.success() {
         return Err(format!(
             "log {label}: {}",
-            String::from_utf8_lossy(&logged.stderr).trim()
+            String::from_utf8_lossy(&piped.left.stderr).trim()
         ));
     }
-    if !out.status.success() {
+    if !piped.right.status.success() {
         return Err(format!(
             "patch-id {label}: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
+            String::from_utf8_lossy(&piped.right.stderr).trim()
         ));
     }
-    if let Some(err) = write_err {
+    if let Some(err) = piped.stdin_err {
         return Err(format!("log {label}: stdin: {err}"));
     }
     let mut found: HashMap<String, String> = HashMap::new();
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
+    for line in String::from_utf8_lossy(&piped.right.stdout).lines() {
         let mut parts = line.split_whitespace();
         let (Some(id), Some(commit)) = (parts.next(), parts.next()) else {
             continue;
@@ -2998,21 +3292,6 @@ fn prime_reachable(
 
 fn range_key(from: &str, to: &str) -> String {
     format!("{from}\0{to}")
-}
-
-fn range_patch(
-    repo: &Path,
-    from: &str,
-    to: &str,
-    patches: &mut PatchCache,
-) -> Result<Option<String>, String> {
-    let key = range_key(from, to);
-    if let Some(hit) = patches.ranges.get(&key) {
-        return Ok(hit.clone());
-    }
-    let id = patch_id(repo, from, to)?;
-    patches.ranges.insert(key, id.clone());
-    Ok(id)
 }
 
 struct TipDiff {
@@ -3130,69 +3409,38 @@ fn squash_hit(
     base: &str,
     trunk: &str,
     branch: &str,
-    patches: &mut PatchCache,
+    patches: &PatchStore,
 ) -> Result<Option<(String, String)>, String> {
-    let Some(want) = range_patch(repo, base, branch, patches)? else {
+    let Some(want) = patches.range_patch(repo, base, branch)? else {
         return Ok(None);
     };
     let bases = merge_bases(repo, trunk, branch)?;
     if bases.len() == 1 && bases[0] == base {
-        return squash_cached(repo, base, trunk, &want, patches);
+        return patches.squash_cached(repo, base, trunk, &want);
     }
-    squash_walk(repo, base, trunk, &want, patches)
-}
-
-fn squash_cached(
-    repo: &Path,
-    base: &str,
-    trunk: &str,
-    want: &str,
-    patches: &mut PatchCache,
-) -> Result<Option<(String, String)>, String> {
-    if !patches.squash_by_base.contains_key(base) {
-        let map = squash_index(repo, base, trunk, patches)?;
-        patches.squash_by_base.insert(base.to_string(), map);
-    }
-    let hit = patches
-        .squash_by_base
-        .get(base)
-        .and_then(|map| map.get(want))
-        .cloned();
-    Ok(hit.map(|commit| (want.to_string(), commit)))
-}
-
-fn squash_index(
-    repo: &Path,
-    base: &str,
-    trunk: &str,
-    patches: &mut PatchCache,
-) -> Result<HashMap<String, String>, String> {
-    prime_trunk(repo, base, trunk, patches)?;
-    let listed = rev_list(repo, &["--reverse"], &format!("{base}..{trunk}"))?;
-    let mut map = HashMap::new();
-    for commit in listed {
-        if let Some(pid) = commit_patch(repo, &commit, patches)? {
-            map.entry(pid).or_insert(commit);
-        }
-    }
-    Ok(map)
-}
-
-fn squash_walk(
-    repo: &Path,
-    base: &str,
-    trunk: &str,
-    want: &str,
-    patches: &mut PatchCache,
-) -> Result<Option<(String, String)>, String> {
-    prime_trunk(repo, base, trunk, patches)?;
+    patches.prime_trunk(repo, base, trunk)?;
     let listed = rev_list(repo, &["--reverse"], &format!("{base}..{trunk}"))?;
     for commit in listed {
-        if commit_patch(repo, &commit, patches)?.as_deref() == Some(want) {
-            return Ok(Some((want.to_string(), commit)));
+        if patches.commit_patch(repo, &commit)?.as_deref() == Some(want.as_str()) {
+            return Ok(Some((want, commit)));
         }
     }
     Ok(None)
+}
+
+fn compute_commit_patch(repo: &Path, commit: &str) -> Result<Option<String>, String> {
+    match git_ok(
+        repo,
+        &[
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{commit}^"),
+        ],
+    ) {
+        Ok(parent) => patch_id(repo, &parent, commit),
+        Err(_) => Ok(None),
+    }
 }
 
 fn commit_patch(
@@ -3203,18 +3451,7 @@ fn commit_patch(
     if let Some(id) = patches.get(commit) {
         return Ok(id.clone());
     }
-    let id = match git_ok(
-        repo,
-        &[
-            "rev-parse",
-            "--verify",
-            "--end-of-options",
-            &format!("{commit}^"),
-        ],
-    ) {
-        Ok(parent) => patch_id(repo, &parent, commit)?,
-        Err(_) => None,
-    };
+    let id = compute_commit_patch(repo, commit)?;
     patches.insert(commit.to_string(), id.clone());
     Ok(id)
 }
@@ -3486,7 +3723,7 @@ fn prepare_scratch_objects(repo: &Path, scratch_root: &Path) -> Result<PathBuf, 
     fs::create_dir_all(&info).map_err(|e| format!("scratch objects: {e}"))?;
     let mut alt = bytes.to_vec();
     alt.push(b'\n');
-    fs::write(info.join("alternates"), alt).map_err(|e| format!("scratch alternates: {e}"))?;
+    write_atomic(&info.join("alternates"), &alt).map_err(|e| format!("scratch alternates: {e}"))?;
     Ok(dir)
 }
 
@@ -3705,22 +3942,43 @@ fn scratch_dir() -> Result<Scratch, String> {
         .prefix("kitline-triage-")
         .tempdir()
         .map_err(|e| e.to_string())?;
-    Ok(Scratch { dir })
+    Ok(Scratch { dir, cleanup: None })
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let dir = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => {
+            fs::create_dir_all(parent)?;
+            parent
+        }
+        _ => Path::new("."),
+    };
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".kitline-tmp-")
+        .tempfile_in(dir)?;
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    let (file, tmp_path) = tmp.keep().map_err(|err| err.error)?;
+    drop(file);
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Ok(parent_dir) = fs::File::open(dir) {
+        let _ = parent_dir.sync_all();
+    }
+    Ok(())
 }
 
 fn write_text(path: &Path, text: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-    }
-    fs::write(path, text).map_err(|e| e.to_string())
+    write_atomic(path, text.as_bytes()).map_err(|e| e.to_string())
 }
 
 fn git_bytes(repo: &Path, args: &[&str]) -> Result<Out, String> {
     let mut cmd = command();
     cmd.arg("--no-pager").arg("-C").arg(repo).args(args);
-    spawn(cmd, None)
+    let label = args.first().copied().unwrap_or("git");
+    spawn(cmd, None, label)
 }
 
 fn git_ok(repo: &Path, args: &[&str]) -> Result<String, String> {
@@ -3734,7 +3992,8 @@ fn git_ok(repo: &Path, args: &[&str]) -> Result<String, String> {
 fn git_stdin(args: &[&str], stdin: &[u8]) -> Result<Out, String> {
     let mut cmd = command();
     cmd.arg("--no-pager").args(args);
-    spawn(cmd, Some(stdin))
+    let label = args.first().copied().unwrap_or("git");
+    spawn(cmd, Some(stdin), label)
 }
 
 /// Run git with `-C repo` while a second thread feeds stdin, so a full stdout
@@ -3782,19 +4041,14 @@ fn command() -> Command {
     cmd
 }
 
-fn spawn(mut cmd: Command, stdin: Option<&[u8]>) -> Result<Out, String> {
+fn spawn(mut cmd: Command, stdin: Option<&[u8]>, label: &str) -> Result<Out, String> {
     if stdin.is_some() {
         cmd.stdin(Stdio::piped());
     }
-    let mut child = cmd.spawn().map_err(|e| format!("git: {e}"))?;
-    if let Some(bytes) = stdin {
-        let mut pipe = child
-            .stdin
-            .take()
-            .ok_or_else(|| "git stdin was not piped".to_string())?;
-        pipe.write_all(bytes).map_err(|e| e.to_string())?;
-    }
-    let out = child.wait_with_output().map_err(|e| format!("git: {e}"))?;
+    let child = cmd.spawn().map_err(|e| format!("git: {e}"))?;
+    let out =
+        kitline_core::wait_output_with_timeout(child, stdin, kitline_core::git_timeout(), label)
+            .map_err(|e| format!("git: {e}"))?;
     Ok(Out {
         status: out.status.code().unwrap_or(1),
         stdout: out.stdout,
@@ -4639,27 +4893,6 @@ struct Logged {
     broken: bool,
 }
 
-fn prime_all_trunk(
-    repo: &Path,
-    trunk: &str,
-    patches: &mut PatchCache,
-) -> Result<HashSet<String>, String> {
-    if patches.all_trunk_patch_ids.is_none() {
-        bulk_patches(repo, trunk, patches)?;
-        let commits = rev_list(repo, &["--no-merges"], trunk)?;
-        let ids: HashSet<String> = commits
-            .iter()
-            .filter_map(|commit| patches.get(commit).cloned().flatten())
-            .collect();
-        patches.all_trunk_patch_ids = Some(ids);
-    }
-    Ok(patches
-        .all_trunk_patch_ids
-        .as_ref()
-        .cloned()
-        .unwrap_or_default())
-}
-
 /// Grade an unrelated branch (no merge base with trunk) by testing whether
 /// every non-merge commit reachable from `sha` is already represented on trunk
 /// via `Kitline-Change`, long exact subject (>= 6 words), stable patch-id, or
@@ -4667,14 +4900,14 @@ fn prime_all_trunk(
 fn unrelated_rewritten_for(
     ctx: &Ctx<'_>,
     sha: &str,
-    patches: &mut PatchCache,
+    patches: &PatchStore,
 ) -> Result<Rewritten, String> {
     let logged = git_log(ctx.repo, true, sha)?;
     if logged.is_empty() {
         return Ok(Rewritten::None);
     }
-    bulk_patches(ctx.repo, sha, patches)?;
-    let trunk_pids = prime_all_trunk(ctx.repo, ctx.trunk_sha, patches)?;
+    patches.bulk_patches(ctx.repo, sha)?;
+    let trunk_pids = patches.prime_all_trunk(ctx.repo, ctx.trunk_sha)?;
     let mut matched = 0usize;
     for commit in &logged {
         if commit.broken {
@@ -4684,8 +4917,8 @@ fn unrelated_rewritten_for(
         let by_tree = !commit.tree.is_empty() && ctx.marks.trees.contains_key(&commit.tree);
         let by_patch = patches
             .get(&commit.sha)
-            .and_then(|opt| opt.as_deref())
-            .is_some_and(|pid| trunk_pids.contains(pid));
+            .flatten()
+            .is_some_and(|pid| trunk_pids.contains(&pid));
         if by_mark || by_tree || by_patch {
             matched += 1;
         }
@@ -4723,7 +4956,7 @@ fn rewritten_holds(ctx: &Ctx<'_>, sha: &str, check: &str) -> Result<bool, String
 fn rewritten_for(ctx: &Ctx<'_>, base: &str, sha: &str) -> Result<Rewritten, String> {
     let shas = rev_list(ctx.repo, &["--no-merges"], &format!("{base}..{sha}"))?;
     remember_verdicts(ctx, &shas)?;
-    let verdicts = ctx.marks.verdicts.borrow();
+    let verdicts = ctx.marks.verdicts.lock().unwrap_or_else(|e| e.into_inner());
     let mut by_change = 0usize;
     let mut by_subject = 0usize;
     for sha in &shas {
@@ -4738,7 +4971,7 @@ fn rewritten_for(ctx: &Ctx<'_>, base: &str, sha: &str) -> Result<Rewritten, Stri
 
 fn remember_verdicts(ctx: &Ctx<'_>, shas: &[String]) -> Result<(), String> {
     let missing: Vec<String> = {
-        let verdicts = ctx.marks.verdicts.borrow();
+        let verdicts = ctx.marks.verdicts.lock().unwrap_or_else(|e| e.into_inner());
         shas.iter()
             .filter(|sha| !verdicts.contains_key(sha.as_str()))
             .cloned()
@@ -4755,7 +4988,7 @@ fn remember_verdicts(ctx: &Ctx<'_>, shas: &[String]) -> Result<(), String> {
         }
         found.insert(commit.sha.clone(), commit_upstream(commit, ctx.marks)?);
     }
-    let mut verdicts = ctx.marks.verdicts.borrow_mut();
+    let mut verdicts = ctx.marks.verdicts.lock().unwrap_or_else(|e| e.into_inner());
     for sha in missing {
         let up = found.remove(&sha).unwrap_or(Upstream::None);
         verdicts.insert(sha, up);
@@ -4854,9 +5087,9 @@ fn trunk_marks(repo: &Path, trunk: &str) -> Result<TrunkMarks, String> {
         ids: HashSet::new(),
         subjects: HashSet::new(),
         trees: HashMap::new(),
-        warned: RefCell::new(HashSet::new()),
-        parsed: RefCell::new(HashMap::new()),
-        verdicts: RefCell::new(HashMap::new()),
+        warned: Mutex::new(HashSet::new()),
+        parsed: Mutex::new(HashMap::new()),
+        verdicts: Mutex::new(HashMap::new()),
     };
     let mut ids = HashSet::new();
     let mut subjects = HashSet::new();
@@ -5318,9 +5551,9 @@ mod rule_tests {
             ids: HashSet::new(),
             subjects: HashSet::new(),
             trees: HashMap::new(),
-            warned: RefCell::new(HashSet::new()),
-            parsed: RefCell::new(HashMap::new()),
-            verdicts: RefCell::new(HashMap::new()),
+            warned: Mutex::new(HashSet::new()),
+            parsed: Mutex::new(HashMap::new()),
+            verdicts: Mutex::new(HashMap::new()),
         }
     }
 
@@ -5554,6 +5787,27 @@ mod rule_tests {
         assert!(lines[1].contains("refs/heads/two"), "{text}");
         partial.finish().unwrap();
         assert!(!path.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_atomic_publishes_and_leaves_no_temp_files() {
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("kitline-atomic-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let target = dir.join("nested/plan.org");
+        write_text(&target, "first\n").unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "first\n");
+        write_text(&target, "second\n").unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "second\n");
+        let entries: Vec<_> = fs::read_dir(target.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("plan.org")]);
+        assert!(worker_count(0) >= 1);
+        assert_eq!(worker_count(1), 1);
+        assert!(worker_count(100) <= 8);
         let _ = fs::remove_dir_all(&dir);
     }
 
