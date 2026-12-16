@@ -1,6 +1,20 @@
 #+title: Changelog
 #+options: toc:nil num:nil ^:{}
 
+* 0.3.0
+
+** Added
+
+- =kitline triage= grades an unrelated head whose tip tree matches a trunk commit as =tree-equal=, and grades a rewritten root whose every commit is already on trunk (change id, long subject, stable patch-id, or identical tree) as =rewritten-root=
+- =kitline triage check= fails when any inventoried head is outside KEEP, or when a literal =--keep= name is missing
+- =kitline triage prune= verifies a plan, writes a git bundle and TSV manifest of DROP heads, and deletes those heads in one SHA-leased step (=--apply=; a remote uses =git push --atomic --force-with-lease=)
+
+** Changed
+
+- GitHub Actions =uses:= lines pin external actions to a 40-character commit SHA, including =dtolnay/rust-toolchain= at 1.89.0
+- =deny.toml= denies yanked crates, unknown registries, and unknown git sources, and allows the workspace license set plus the =claimdag= and =deedar= git dependencies
+- Repository hygiene adds EditorConfig, =SECURITY.md= (supported =0.3.x=), =CONTRIBUTING.md=, cocogitto config, rustfmt and clippy settings, weekly Dependabot updates, =scripts/check_workflow_pins.py=, and =CITATION.cff=
+
 * 0.2.1
 
 ** Fixed

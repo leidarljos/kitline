@@ -15,7 +15,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: EESSI compat loader table
         run: bash .github/scripts/eessi-link-check.sh --self-test
-      - uses: dtolnay/rust-toolchain@1.89.0
+      - uses: dtolnay/rust-toolchain@e7034d06f556bc56f6786eea364de027532b4da5 # 1.89.0
         with:
           components: rustfmt, clippy
       - run: cargo fmt --all --check

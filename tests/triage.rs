@@ -2119,3 +2119,422 @@ fn triage_tolerates_legacy_malformed_and_squashed_change_ids() {
 
     assert_verifies(&plan);
 }
+
+#[test]
+fn unrelated_history_grades_tree_equal_rewritten_root_and_partial() {
+    let root = tmp();
+    let repo = root.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["config", "user.email", "rgoswami@ieee.org"]);
+    git(&repo, &["config", "user.name", "Rohit Goswami"]);
+    git(&repo, &["config", "commit.gpgsign", "false"]);
+
+    // Build trunk history: root -> mid -> tip.
+    fs::write(repo.join("a.txt"), "root\n").unwrap();
+    git(&repo, &["add", "a.txt"]);
+    git(
+        &repo,
+        &["commit", "-qm", "initial snapshot of project files"],
+    );
+    let trunk_root_tree = git(&repo, &["rev-parse", "HEAD^{tree}"]);
+
+    fs::write(repo.join("b.txt"), "feature one\n").unwrap();
+    git(&repo, &["add", "b.txt"]);
+    git(
+        &repo,
+        &["commit", "-qm", "add feature one onto rewritten trunk"],
+    );
+    let trunk_mid_tree = git(&repo, &["rev-parse", "HEAD^{tree}"]);
+
+    fs::write(repo.join("c.txt"), "feature two\n").unwrap();
+    git(&repo, &["add", "c.txt"]);
+    git(
+        &repo,
+        &["commit", "-qm", "add feature two onto rewritten trunk"],
+    );
+
+    // 1. Orphan branch whose tip tree equals historical trunk_mid_tree -> DROP (tree-equal).
+    let tree_eq_sha = git(
+        &repo,
+        &[
+            "commit-tree",
+            &trunk_mid_tree,
+            "-m",
+            "old pre-rewrite snapshot",
+        ],
+    );
+    git(
+        &repo,
+        &["update-ref", "refs/heads/old-tree-equal", &tree_eq_sha],
+    );
+
+    // 2. Orphan branch with rewritten root (same root tree) + one commit whose patch-id matches trunk -> DROP (rewritten-root).
+    let rw_root = git(&repo, &["commit-tree", &trunk_root_tree, "-m", "old root"]);
+    git(
+        &repo,
+        &["checkout", "-q", "-b", "old-rewritten-root", &rw_root],
+    );
+    fs::write(repo.join("b.txt"), "feature one\n").unwrap();
+    git(&repo, &["add", "b.txt"]);
+    git(&repo, &["commit", "-qm", "short msg"]);
+    // Also add a commit whose tree does not equal trunk_mid_tree? No, b.txt matches trunk_mid_tree,
+    // so change a harmless second commit? Wait: if tip tree == trunk_mid_tree, tree-equal fires first!
+    // To specifically test rewritten-root (where tip tree differs from any trunk commit),
+    // apply feature two directly on top of rw_root (skipping b.txt): root matches tree, second matches patch-id!
+    git(
+        &repo,
+        &["checkout", "-q", "-B", "old-rewritten-root", &rw_root],
+    );
+    fs::write(repo.join("c.txt"), "feature two\n").unwrap();
+    git(&repo, &["add", "c.txt"]);
+    git(&repo, &["commit", "-qm", "short msg"]);
+
+    // 3. Orphan branch with rewritten root + unlanded unique commit -> UNSORTED (unrelated-partial).
+    git(&repo, &["checkout", "-q", "-b", "old-partial", &rw_root]);
+    fs::write(repo.join("unlanded.txt"), "still needed\n").unwrap();
+    git(&repo, &["add", "unlanded.txt"]);
+    git(
+        &repo,
+        &["commit", "-qm", "unique unlanded work on old history"],
+    );
+
+    // 4. Orphan branch explicitly kept via --keep -> KEEP.
+    git(&repo, &["checkout", "-q", "--orphan", "gh-pages"]);
+    git(&repo, &["rm", "-rfq", "."]);
+    fs::write(repo.join("index.html"), "<h1>docs</h1>\n").unwrap();
+    git(&repo, &["add", "index.html"]);
+    git(&repo, &["commit", "-qm", "publish static docs"]);
+
+    git(&repo, &["checkout", "-q", "main"]);
+
+    let plan = root.join("plan.org");
+    let ran = Command::new(env!("CARGO_BIN_EXE_kitline"))
+        .args([
+            "triage",
+            repo.to_str().unwrap(),
+            "--trunk",
+            "main",
+            "--keep",
+            "gh-pages",
+            "--out",
+            plan.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        ran.status.code(),
+        Some(0),
+        "stdout {}\nstderr {}",
+        String::from_utf8_lossy(&ran.stdout),
+        String::from_utf8_lossy(&ran.stderr)
+    );
+
+    let text = fs::read_to_string(&plan).unwrap();
+    let parsed = parse(&text);
+    let section = |name: &str| {
+        parsed
+            .section
+            .get(&format!("refs/heads/{name}"))
+            .cloned()
+            .unwrap_or_default()
+    };
+    let grade = |name: &str| {
+        parsed.rows[&format!("refs/heads/{name}")]
+            .get("grade")
+            .cloned()
+            .unwrap_or_default()
+    };
+
+    assert_eq!(section("gh-pages"), "KEEP", "{text}");
+    assert_eq!(section("old-tree-equal"), "DROP", "{text}");
+    assert_eq!(grade("old-tree-equal"), "tree-equal", "{text}");
+    assert_eq!(section("old-rewritten-root"), "DROP", "{text}");
+    assert_eq!(grade("old-rewritten-root"), "rewritten-root", "{text}");
+    assert_eq!(section("old-partial"), "UNSORTED", "{text}");
+    assert_eq!(grade("old-partial"), "unrelated-partial", "{text}");
+
+    assert_verifies(&plan);
+}
+
+#[test]
+fn triage_check_enforces_literal_keeps_and_zero_non_kept_heads() {
+    let root = tmp();
+    let repo = root.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["config", "user.email", "rgoswami@ieee.org"]);
+    git(&repo, &["config", "user.name", "Rohit Goswami"]);
+    git(&repo, &["config", "commit.gpgsign", "false"]);
+    fs::write(repo.join("f.txt"), "v1\n").unwrap();
+    git(&repo, &["add", "f.txt"]);
+    git(&repo, &["commit", "-qm", "root"]);
+
+    // Missing required literal `--keep develop` must fail.
+    let miss = Command::new(env!("CARGO_BIN_EXE_kitline"))
+        .args([
+            "triage",
+            "check",
+            repo.to_str().unwrap(),
+            "--trunk",
+            "main",
+            "--keep",
+            "develop",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(miss.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&miss.stderr).contains("missing required keep head: develop"),
+        "{}",
+        String::from_utf8_lossy(&miss.stderr)
+    );
+
+    // Add `develop` plus a stray branch `stale` -> must fail on stray branch.
+    git(&repo, &["branch", "develop", "main"]);
+    git(&repo, &["branch", "stale", "main"]);
+    let stray = Command::new(env!("CARGO_BIN_EXE_kitline"))
+        .args([
+            "triage",
+            "check",
+            repo.to_str().unwrap(),
+            "--trunk",
+            "main",
+            "--keep",
+            "develop",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(stray.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&stray.stderr).contains("refs/heads/stale"),
+        "{}",
+        String::from_utf8_lossy(&stray.stderr)
+    );
+
+    // Delete `stale` -> strictly `main` + `develop` -> must exit 0!
+    git(&repo, &["branch", "-D", "stale"]);
+    let ok = Command::new(env!("CARGO_BIN_EXE_kitline"))
+        .args([
+            "triage",
+            "check",
+            repo.to_str().unwrap(),
+            "--trunk",
+            "main",
+            "--keep",
+            "develop",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        ok.status.code(),
+        Some(0),
+        "stdout {}\nstderr {}",
+        String::from_utf8_lossy(&ok.stdout),
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&ok.stdout).contains("ok: 2 kept (develop, main), 0 non-kept"),
+        "{}",
+        String::from_utf8_lossy(&ok.stdout)
+    );
+}
+
+#[test]
+fn triage_prune_backs_up_verifies_and_deletes_atomically_local_and_remote() {
+    let root = tmp();
+    let origin = root.join("origin.git");
+    let work = root.join("work");
+    fs::create_dir_all(&origin).unwrap();
+    fs::create_dir_all(&work).unwrap();
+    git(&origin, &["init", "--bare", "-q", "-b", "main"]);
+
+    git(&work, &["init", "-q", "-b", "main"]);
+    git(&work, &["config", "user.email", "rgoswami@ieee.org"]);
+    git(&work, &["config", "user.name", "Rohit Goswami"]);
+    git(&work, &["config", "commit.gpgsign", "false"]);
+    git(
+        &work,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    fs::write(work.join("a.txt"), "one\n").unwrap();
+    git(&work, &["add", "a.txt"]);
+    git(&work, &["commit", "-qm", "root commit"]);
+    git(&work, &["branch", "old-merged", "HEAD"]);
+    fs::write(work.join("b.txt"), "two\n").unwrap();
+    git(&work, &["add", "b.txt"]);
+    git(&work, &["commit", "-qm", "second commit"]);
+    git(&work, &["branch", "develop", "HEAD"]);
+    git(
+        &work,
+        &["push", "-q", "origin", "main", "develop", "old-merged"],
+    );
+
+    // Clone bare mirror of origin, triage it, dry-run prune, then --apply --remote origin.
+    let mirror = root.join("mirror.git");
+    git(
+        &root,
+        &[
+            "clone",
+            "--mirror",
+            "-q",
+            origin.to_str().unwrap(),
+            mirror.to_str().unwrap(),
+        ],
+    );
+    let plan = root.join("mirror-plan.org");
+    let ran = Command::new(env!("CARGO_BIN_EXE_kitline"))
+        .args([
+            "triage",
+            mirror.to_str().unwrap(),
+            "--trunk",
+            "main",
+            "--keep",
+            "develop",
+            "--out",
+            plan.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(ran.status.code(), Some(0));
+
+    let bundle = root.join("backup.bundle");
+    let manifest = root.join("backup.tsv");
+
+    // Dry-run must NOT mutate origin or create bundle yet.
+    let dry = Command::new(env!("CARGO_BIN_EXE_kitline"))
+        .args([
+            "triage",
+            "prune",
+            plan.to_str().unwrap(),
+            "--remote",
+            "origin",
+            "--bundle",
+            bundle.to_str().unwrap(),
+            "--manifest",
+            manifest.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(dry.status.code(), Some(0));
+    assert!(!bundle.exists());
+    assert!(
+        git(&origin, &["for-each-ref", "--format=%(refname)"]).contains("refs/heads/old-merged")
+    );
+
+    // --apply creates verified bundle + manifest and atomically deletes on origin!
+    let applied = Command::new(env!("CARGO_BIN_EXE_kitline"))
+        .args([
+            "triage",
+            "prune",
+            plan.to_str().unwrap(),
+            "--remote",
+            "origin",
+            "--bundle",
+            bundle.to_str().unwrap(),
+            "--manifest",
+            manifest.to_str().unwrap(),
+            "--apply",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        applied.status.code(),
+        Some(0),
+        "stdout {}\nstderr {}",
+        String::from_utf8_lossy(&applied.stdout),
+        String::from_utf8_lossy(&applied.stderr)
+    );
+    assert!(bundle.exists());
+    assert!(manifest.exists());
+    let manifest_text = fs::read_to_string(&manifest).unwrap();
+    assert!(manifest_text.contains("# bundle_sha256:"));
+    assert!(manifest_text.contains("refs/heads/old-merged"));
+
+    // Verify origin now has ONLY develop and main and passes `triage check`!
+    let check = Command::new(env!("CARGO_BIN_EXE_kitline"))
+        .args([
+            "triage",
+            "check",
+            origin.to_str().unwrap(),
+            "--trunk",
+            "main",
+            "--keep",
+            "develop",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        check.status.code(),
+        Some(0),
+        "stdout {}\nstderr {}",
+        String::from_utf8_lossy(&check.stdout),
+        String::from_utf8_lossy(&check.stderr)
+    );
+
+    // Re-running prune with the stale plan must be refused by the verify gate.
+    let stale = Command::new(env!("CARGO_BIN_EXE_kitline"))
+        .args(["triage", "prune", plan.to_str().unwrap(), "--apply"])
+        .output()
+        .unwrap();
+    assert_eq!(stale.status.code(), Some(1));
+
+    // Also test local atomic prune directly on `work` (which still has local `old-merged`).
+    let work_plan = root.join("work-plan.org");
+    let work_triage = Command::new(env!("CARGO_BIN_EXE_kitline"))
+        .args([
+            "triage",
+            work.to_str().unwrap(),
+            "--trunk",
+            "main",
+            "--keep",
+            "develop",
+            "--out",
+            work_plan.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(work_triage.status.code(), Some(0));
+    let local_bundle = root.join("local.bundle");
+    let local_manifest = root.join("local.tsv");
+    let local_applied = Command::new(env!("CARGO_BIN_EXE_kitline"))
+        .args([
+            "triage",
+            "prune",
+            work_plan.to_str().unwrap(),
+            "--bundle",
+            local_bundle.to_str().unwrap(),
+            "--manifest",
+            local_manifest.to_str().unwrap(),
+            "--apply",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        local_applied.status.code(),
+        Some(0),
+        "stdout {}\nstderr {}",
+        String::from_utf8_lossy(&local_applied.stdout),
+        String::from_utf8_lossy(&local_applied.stderr)
+    );
+    assert!(local_bundle.exists());
+    let local_check = Command::new(env!("CARGO_BIN_EXE_kitline"))
+        .args([
+            "triage",
+            "check",
+            work.to_str().unwrap(),
+            "--trunk",
+            "main",
+            "--keep",
+            "develop",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        local_check.status.code(),
+        Some(0),
+        "stdout {}\nstderr {}",
+        String::from_utf8_lossy(&local_check.stdout),
+        String::from_utf8_lossy(&local_check.stderr)
+    );
+}

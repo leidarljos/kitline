@@ -14,6 +14,8 @@ kitline grades a pile of branches, stamps a change, and packs or verifies a kit.
 
   kitline triage <repo> [--trunk main] [--out plan.org] [--keep GLOB] [--capnp | --capnp-out FILE]
   kitline triage verify <plan.org>
+  kitline triage check <repo> [--trunk main] [--keep GLOB]...
+  kitline triage prune <plan.org> [--remote NAME] [--bundle FILE] [--manifest FILE] [--apply]
   kitline kit make <base..tip> --out <dir> [--repo PATH] [--store PATH | --no-deed] [--capnp]
   kitline kit verify <kit-dir> [--repo PATH] [--store PATH | --no-deed] [--freeze] [--capnp]
   kitline kit diff <kit-a> <kit-b> [--json]

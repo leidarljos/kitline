@@ -46,6 +46,9 @@ struct PatchCache {
     primed: Vec<String>,
     /// Fast exact-hit set of merge bases already covered by `primed`.
     primed_set: HashSet<String>,
+    /// Lazily populated set of all non-merge trunk patch ids (used only for
+    /// branches with no merge base against trunk).
+    all_trunk_patch_ids: Option<HashSet<String>>,
 }
 
 impl PatchCache {
@@ -119,6 +122,56 @@ struct TriageCli {
     repo: PathBuf,
 }
 
+#[derive(Parser)]
+#[command(
+    name = "kitline triage check",
+    about = "Fail if any non-KEEP head exists or any required literal --keep head is missing"
+)]
+struct CheckCli {
+    /// Trunk head to grade against.
+    #[arg(long, default_value = "main")]
+    trunk: String,
+    /// Remote used when the trunk is not a local head.
+    #[arg(long, default_value = "origin")]
+    remote: String,
+    /// Heads matching a glob stay in KEEP; literal names without glob wildcards must exist.
+    #[arg(long = "keep")]
+    keep: Vec<String>,
+    /// When set, only heads matching one of these globs are inventoried.
+    #[arg(long = "include")]
+    include: Vec<String>,
+    /// Heads matching a glob are left out of the check. The trunk stays.
+    #[arg(long = "exclude")]
+    exclude: Vec<String>,
+    /// Also drop a head whose tip another head contains.
+    #[arg(long = "drop-held")]
+    drop_held: bool,
+    /// Local path or URL.
+    repo: PathBuf,
+}
+
+#[derive(Parser)]
+#[command(
+    name = "kitline triage prune",
+    about = "Verify a triage plan, back up DROP heads to a git bundle + manifest, and prune them atomically"
+)]
+struct PruneCli {
+    /// Delete DROP heads on this remote via `git push --atomic --force-with-lease` instead of local refs.
+    #[arg(long)]
+    remote: Option<String>,
+    /// Path to write the backup git bundle (defaults to `<plan>.prune-backup.bundle` when applying).
+    #[arg(long)]
+    bundle: Option<PathBuf>,
+    /// Path to write the backup TSV manifest (defaults to `<plan>.prune-backup.tsv` when applying).
+    #[arg(long)]
+    manifest: Option<PathBuf>,
+    /// Actually execute the atomic SHA-leased deletion (without --apply, dry-run only).
+    #[arg(long)]
+    apply: bool,
+    /// Org plan written by `kitline triage`.
+    plan: PathBuf,
+}
+
 struct Out {
     status: i32,
     stdout: Vec<u8>,
@@ -149,10 +202,12 @@ struct Ctx<'a> {
     marks: &'a TrunkMarks,
 }
 
-/// Change ids and subjects reachable from the trunk. Built once per run.
+/// Change ids, subjects, and tree OIDs reachable from the trunk. Built once per run.
 struct TrunkMarks {
     ids: HashSet<ChangeId>,
     subjects: HashSet<String>,
+    /// Tree OID -> commit SHA on trunk (first seen in trunk log order).
+    trees: HashMap<String, String>,
     warned: RefCell<HashSet<(String, String)>>,
     /// Memoized lenient trailer parses by commit sha so stacked branches do not
     /// re-invoke `git interpret-trailers` for shared commits.
@@ -248,6 +303,7 @@ struct Row {
 
 struct DropRow {
     branch: Vec<u8>,
+    sha: String,
     grade: String,
     check: String,
 }
@@ -265,12 +321,27 @@ pub fn run() -> i32 {
     } else {
         &args
     };
-    if rest.first().map(String::as_str) == Some("verify") {
-        if rest.len() != 2 {
-            eprintln!("usage: kitline triage verify <plan.org>");
-            return 2;
+    match rest.first().map(String::as_str) {
+        Some("verify") => {
+            if rest.len() != 2 {
+                eprintln!("usage: kitline triage verify <plan.org>");
+                return 2;
+            }
+            return finish(verify(Path::new(&rest[1])));
         }
-        return finish(verify(Path::new(&rest[1])));
+        Some("check") => {
+            let mut argv = vec!["kitline triage check".to_string()];
+            argv.extend(rest[1..].iter().cloned());
+            let cli = CheckCli::parse_from(argv);
+            return finish(check_policy(&cli));
+        }
+        Some("prune") => {
+            let mut argv = vec!["kitline triage prune".to_string()];
+            argv.extend(rest[1..].iter().cloned());
+            let cli = PruneCli::parse_from(argv);
+            return finish(prune_drops(&cli));
+        }
+        _ => {}
     }
     let mut argv = vec!["kitline".to_string()];
     argv.extend(rest.iter().cloned());
@@ -540,6 +611,303 @@ fn verify(path: &Path) -> Result<(), String> {
     }
 }
 
+fn is_literal_keep(pattern: &str) -> bool {
+    !pattern.contains(['*', '?', '['])
+}
+
+fn check_policy(cli: &CheckCli) -> Result<(), String> {
+    let repo = locate(&cli.repo)?;
+    let scratch = scratch_dir()?;
+    let (work_repo, scratch_objects) = if repo.exists() {
+        require_full_history(&repo)?;
+        let objs = prepare_scratch_objects(&repo, scratch.path())?;
+        (repo.clone(), Some(objs))
+    } else {
+        let bare = scratch.path().join("bare.git");
+        clone_bare(&repo, &bare)?;
+        require_full_history(&bare)?;
+        (bare, None)
+    };
+    let trunk_ref = trunk_ref(&work_repo, &cli.trunk, &cli.remote)?;
+    let trunk_sha = trunk_tip(&work_repo, &cli.trunk, &cli.remote)?;
+    let trunk_tree = commit_tree(&work_repo, &trunk_sha)?;
+    let heads = selected_heads(&work_repo, &trunk_ref, &cli.include, &cli.exclude)?;
+    if !heads.iter().any(|h| h.name == trunk_ref) {
+        return Err(format!("trunk {} is not a head", cli.trunk));
+    }
+    let marks = trunk_marks(&work_repo, &trunk_sha)?;
+    let ctx = Ctx {
+        repo: &work_repo,
+        scratch_objects: scratch_objects.as_deref(),
+        trunk_ref: &trunk_ref,
+        trunk_sha: &trunk_sha,
+        trunk_tree: &trunk_tree,
+        marks: &marks,
+    };
+    let mut rows = Vec::with_capacity(heads.len());
+    let mut patches = PatchCache::new();
+    for head in &heads {
+        let short = short_of(&head.name);
+        let kept = head.name == trunk_ref || cli.keep.iter().any(|pat| glob_match(pat, short));
+        rows.push(classify(&ctx, head, kept, &mut patches)?);
+    }
+    drop_contained(&work_repo, &heads, &trunk_ref, cli.drop_held, &mut rows)?;
+
+    let mut violations = Vec::new();
+    for pat in &cli.keep {
+        if is_literal_keep(pat) && !heads.iter().any(|h| short_of(&h.name) == pat.as_bytes()) {
+            violations.push(format!("missing required keep head: {pat}"));
+        }
+    }
+    let mut kept_names = Vec::new();
+    for row in &rows {
+        if row.bucket == Bucket::Keep {
+            kept_names.push(escape_cell(short_of(&row.branch)));
+        } else {
+            violations.push(format!(
+                "non-kept head [{}]: {} ({}: {})",
+                row.bucket.title(),
+                escape_cell(&row.branch),
+                row.grade,
+                row.reason
+            ));
+        }
+    }
+    kept_names.sort();
+    if violations.is_empty() {
+        println!(
+            "ok: {} kept ({}), 0 non-kept",
+            kept_names.len(),
+            kept_names.join(", ")
+        );
+        Ok(())
+    } else {
+        Err(violations.join("\n"))
+    }
+}
+
+fn default_backup_paths(plan_path: &Path) -> (PathBuf, PathBuf) {
+    let stem = plan_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("plan");
+    let parent = plan_path.parent().unwrap_or_else(|| Path::new("."));
+    let bundle = parent.join(format!("{stem}.prune-backup.bundle"));
+    let manifest = parent.join(format!("{stem}.prune-backup.tsv"));
+    (bundle, manifest)
+}
+
+fn remote_branch_for_delete(full_ref: &[u8], remote: &str) -> Result<String, String> {
+    let text = std::str::from_utf8(full_ref)
+        .map_err(|_| format!("ref is not utf-8: {}", escape_cell(full_ref)))?;
+    let remote_prefix = format!("refs/remotes/{remote}/");
+    if let Some(short) = text.strip_prefix(&remote_prefix) {
+        return Ok(short.to_string());
+    }
+    if let Some(short) = text.strip_prefix("refs/heads/") {
+        return Ok(short.to_string());
+    }
+    Err(format!(
+        "ref {text} does not belong to remote '{remote}' or refs/heads/"
+    ))
+}
+
+fn sha256_file(path: &Path) -> Result<String, String> {
+    let bytes = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let digest = Sha256::digest(&bytes);
+    Ok(format!("{digest:x}"))
+}
+
+fn prune_drops(cli: &PruneCli) -> Result<(), String> {
+    // Gate 1: Refuse to prune unless the plan verifies against the live repo.
+    verify(&cli.plan)?;
+    let text = fs::read_to_string(&cli.plan).map_err(|e| format!("bad plan: {e}"))?;
+    let plan = parse_plan(&text)?;
+    if plan.drops.is_empty() {
+        println!("nothing to prune (0 DROP heads)");
+        return Ok(());
+    }
+    if !plan.repo.exists() {
+        return Err(format!(
+            "cannot prune non-local repo path '{}' directly; clone a local mirror first",
+            plan.repo.display()
+        ));
+    }
+    let (default_bundle, default_manifest) = default_backup_paths(&cli.plan);
+    let bundle_path = cli.bundle.clone().unwrap_or(default_bundle);
+    let manifest_path = cli.manifest.clone().unwrap_or(default_manifest);
+
+    // Pre-validate every DROP ref before creating bundles or mutating anything.
+    let mut remote_targets: Vec<(String, String)> = Vec::new();
+    let mut ref_names: Vec<String> = Vec::new();
+    for drop in &plan.drops {
+        let full = head_ref(&drop.branch);
+        let full_str = std::str::from_utf8(&full)
+            .map_err(|_| format!("DROP ref is not utf-8: {}", escape_cell(&full)))?
+            .to_string();
+        if drop.sha.is_empty() || !is_hex_oid(&drop.sha) {
+            return Err(format!(
+                "DROP row {} has invalid sha '{}'",
+                full_str, drop.sha
+            ));
+        }
+        if let Some(remote) = &cli.remote {
+            let short = remote_branch_for_delete(&full, remote)?;
+            remote_targets.push((short, drop.sha.clone()));
+        }
+        ref_names.push(full_str);
+    }
+
+    if !cli.apply {
+        println!(
+            "dry-run: {} DROP heads verified (pass --apply to create backup and delete)",
+            plan.drops.len()
+        );
+        println!("backup bundle: {}", bundle_path.display());
+        println!("backup manifest: {}", manifest_path.display());
+        for drop in &plan.drops {
+            println!(
+                "  DROP {} {} ({}: {})",
+                escape_cell(&drop.branch),
+                drop.sha,
+                drop.grade,
+                drop.check
+            );
+        }
+        if let Some(remote) = &cli.remote {
+            let mut preview = vec![
+                "git".to_string(),
+                "-C".to_string(),
+                plan.repo.display().to_string(),
+                "push".to_string(),
+                "--atomic".to_string(),
+                remote.clone(),
+            ];
+            for (short, sha) in &remote_targets {
+                preview.push(format!("--force-with-lease=refs/heads/{short}:{sha}"));
+                preview.push(format!(":refs/heads/{short}"));
+            }
+            println!("command: {}", preview.join(" "));
+        } else {
+            println!(
+                "command: git -C {} update-ref --stdin -z (atomic SHA-leased delete of {} refs)",
+                plan.repo.display(),
+                plan.drops.len()
+            );
+        }
+        return Ok(());
+    }
+
+    // Gate 2: Create and verify backup bundle + SHA-256 manifest before any mutation.
+    if let Some(parent) = bundle_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+    }
+    if let Some(parent) = manifest_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+    }
+    let bundle_str = bundle_path
+        .to_str()
+        .ok_or_else(|| "bundle path is not utf-8".to_string())?;
+    let mut bundle_args = vec!["bundle", "create", bundle_str];
+    for r in &ref_names {
+        bundle_args.push(r.as_str());
+    }
+    let created = git_bytes(&plan.repo, &bundle_args)?;
+    if created.status != 0 {
+        let err = String::from_utf8_lossy(&created.stderr);
+        return Err(format!("backup bundle create failed: {}", err.trim()));
+    }
+    let verified = git_bytes(&plan.repo, &["bundle", "verify", bundle_str])?;
+    if verified.status != 0 {
+        let err = String::from_utf8_lossy(&verified.stderr);
+        return Err(format!("backup bundle verify failed: {}", err.trim()));
+    }
+    let bundle_sha = sha256_file(&bundle_path)?;
+    let mut manifest = String::new();
+    manifest.push_str(&format!("# bundle: {}\n", bundle_path.display()));
+    manifest.push_str(&format!("# bundle_sha256: {bundle_sha}\n"));
+    manifest.push_str("ref\tsha\tgrade\tcheck\n");
+    for drop in &plan.drops {
+        manifest.push_str(&format!(
+            "{}\t{}\t{}\t{}\n",
+            escape_cell(&drop.branch),
+            drop.sha,
+            drop.grade,
+            drop.check
+        ));
+    }
+    write_text(&manifest_path, &manifest)?;
+
+    // Gate 3: Atomic SHA-leased deletion.
+    if let Some(remote) = &cli.remote {
+        let mut args = vec![
+            "-c".to_string(),
+            format!("remote.{remote}.mirror=false"),
+            "push".to_string(),
+            "--atomic".to_string(),
+            remote.clone(),
+        ];
+        for (short, sha) in &remote_targets {
+            args.push(format!("--force-with-lease=refs/heads/{short}:{sha}"));
+            args.push(format!(":refs/heads/{short}"));
+        }
+        let str_args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let out = git_bytes(&plan.repo, &str_args)?;
+        if out.status != 0 {
+            let err = String::from_utf8_lossy(&out.stderr);
+            return Err(format!("atomic remote prune failed: {}", err.trim()));
+        }
+    } else {
+        let mut txn = Vec::new();
+        txn.extend_from_slice(b"start\0");
+        for drop in &plan.drops {
+            let full = head_ref(&drop.branch);
+            txn.extend_from_slice(b"delete ");
+            txn.extend_from_slice(&full);
+            txn.push(0);
+            txn.extend_from_slice(drop.sha.as_bytes());
+            txn.push(0);
+        }
+        txn.extend_from_slice(b"prepare\0commit\0");
+        let mut cmd = Command::new("git");
+        kitline_core::gitenv::configure(&mut cmd);
+        cmd.arg("--no-pager")
+            .arg("-C")
+            .arg(&plan.repo)
+            .args(["update-ref", "--stdin", "-z"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("spawn git update-ref: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(&txn)
+                .map_err(|e| format!("write git update-ref stdin: {e}"))?;
+        }
+        let out = child
+            .wait_with_output()
+            .map_err(|e| format!("wait git update-ref: {e}"))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            return Err(format!("atomic local prune failed: {}", err.trim()));
+        }
+    }
+
+    println!(
+        "pruned {} DROP heads (backup: {}, manifest: {})",
+        plan.drops.len(),
+        bundle_path.display(),
+        manifest_path.display()
+    );
+    Ok(())
+}
+
 /// Drop a head that another selected head already holds, so a pile of
 /// branches loses the names that add nothing. Two heads at one tip always
 /// lose the name that sorts later (`same tip as`), so one of them stays.
@@ -624,16 +992,42 @@ fn contained_by<'h>(
     Ok(same)
 }
 
+fn commit_tree(repo: &Path, sha: &str) -> Result<String, String> {
+    git_ok(
+        repo,
+        &[
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{sha}^{{tree}}"),
+        ],
+    )
+}
+
 fn check_holds(
     ctx: &Ctx<'_>,
     sha: &str,
     check: &str,
     patches: &mut PatchCache,
 ) -> Result<bool, String> {
+    match check {
+        "ancestor" => return Ok(gitutil::is_ancestor(ctx.repo, sha, ctx.trunk_sha)),
+        "tree-equal" => {
+            let tree = commit_tree(ctx.repo, sha)?;
+            return Ok(ctx.marks.trees.contains_key(&tree));
+        }
+        "rewritten-root" => {
+            return match unrelated_rewritten_for(ctx, sha, patches)? {
+                Rewritten::Drop(_) => Ok(true),
+                _ => Ok(false),
+            };
+        }
+        "change-id" | "subject" => return rewritten_holds(ctx, sha, check),
+        _ => {}
+    }
     let merge = merge_outcome(ctx.repo, ctx.scratch_objects, ctx.trunk_sha, sha)?;
     let noop = merge.clean && merge.tree == ctx.trunk_tree;
     match check {
-        "ancestor" => Ok(gitutil::is_ancestor(ctx.repo, sha, ctx.trunk_sha)),
         "patch-equal" => {
             let cherries = cherry(ctx.repo, ctx.trunk_sha, sha, patches)?;
             let all = !cherries.is_empty() && cherries.iter().all(|c| c.upstream);
@@ -647,7 +1041,6 @@ fn check_holds(
             Ok(hit.is_some() && noop)
         }
         "no-op" => Ok(noop),
-        "change-id" | "subject" => rewritten_holds(ctx, sha, check),
         _ => Ok(false),
     }
 }
@@ -670,6 +1063,36 @@ fn classify(
     let (author_old, author_new, author_new_epoch) =
         author_range(ctx.repo, ctx.trunk_sha, &head.sha)?;
     let Some(base) = merge_base(ctx.repo, ctx.trunk_sha, &head.sha)? else {
+        let decided = if kept {
+            let reason = if head.name == ctx.trunk_ref {
+                "trunk"
+            } else {
+                "keep"
+            };
+            plain("keep", Bucket::Keep, reason)
+        } else {
+            let head_tree = commit_tree(ctx.repo, &head.sha)?;
+            if let Some(trunk_commit) = ctx.marks.trees.get(&head_tree) {
+                drop_of(
+                    "tree-equal",
+                    format!("tree {head_tree} == {trunk_commit}"),
+                    "tree equals trunk commit",
+                )
+            } else {
+                match unrelated_rewritten_for(ctx, &head.sha, patches)? {
+                    Rewritten::Drop(decision) => decision,
+                    Rewritten::Partial(note) => with_note(
+                        plain(
+                            "unrelated-partial",
+                            Bucket::Unsorted,
+                            "unrelated history (partially on trunk)",
+                        ),
+                        Some(note),
+                    ),
+                    Rewritten::None => plain("unrelated", Bucket::Unsorted, "unrelated"),
+                }
+            }
+        };
         return Ok(Row {
             branch: head.name.clone(),
             sha: head.sha.clone(),
@@ -679,14 +1102,14 @@ fn classify(
             author_old,
             author_new,
             author_new_epoch,
-            grade: "unrelated".to_string(),
-            bucket: Bucket::Unsorted,
-            check: String::new(),
-            evidence: String::new(),
+            grade: decided.grade,
+            bucket: decided.bucket,
+            check: decided.check,
+            evidence: decided.evidence,
             applies: "no".to_string(),
             conflicts: String::new(),
-            dropped: String::new(),
-            reason: "unrelated".to_string(),
+            dropped: decided.dropped,
+            reason: decided.reason.to_string(),
         });
     };
     let merge = merge_outcome(ctx.repo, ctx.scratch_objects, ctx.trunk_sha, &head.sha)?;
@@ -811,6 +1234,16 @@ fn decide(
         Rewritten::Partial(text) => Some(text),
         Rewritten::None => None,
     };
+    if !noop {
+        let head_tree = commit_tree(ctx.repo, &head.sha)?;
+        if let Some(trunk_commit) = ctx.marks.trees.get(&head_tree) {
+            return Ok(drop_of(
+                "tree-equal",
+                format!("tree {head_tree} == {trunk_commit}"),
+                "tree equals trunk commit",
+            ));
+        }
+    }
     Ok(with_note(
         open_decision(noop, merge, some_up, some_new, &cherries),
         note,
@@ -1087,6 +1520,7 @@ fn parse_plan(text: &str) -> Result<Parsed, String> {
         if section == "DROP" {
             drops.push(DropRow {
                 branch: branch.clone(),
+                sha: sha.clone(),
                 grade,
                 check,
             });
@@ -3131,9 +3565,77 @@ enum Rewritten {
 
 struct Logged {
     sha: String,
+    tree: String,
     subject: String,
     message: String,
     broken: bool,
+}
+
+fn prime_all_trunk(
+    repo: &Path,
+    trunk: &str,
+    patches: &mut PatchCache,
+) -> Result<HashSet<String>, String> {
+    if patches.all_trunk_patch_ids.is_none() {
+        bulk_patches(repo, trunk, patches)?;
+        let commits = rev_list(repo, &["--no-merges"], trunk)?;
+        let ids: HashSet<String> = commits
+            .iter()
+            .filter_map(|commit| patches.get(commit).cloned().flatten())
+            .collect();
+        patches.all_trunk_patch_ids = Some(ids);
+    }
+    Ok(patches
+        .all_trunk_patch_ids
+        .as_ref()
+        .cloned()
+        .unwrap_or_default())
+}
+
+/// Grade an unrelated branch (no merge base with trunk) by testing whether
+/// every non-merge commit reachable from `sha` is already represented on trunk
+/// via `Kitline-Change`, long exact subject (>= 6 words), stable patch-id, or
+/// identical tree OID (for rewritten roots / snapshots).
+fn unrelated_rewritten_for(
+    ctx: &Ctx<'_>,
+    sha: &str,
+    patches: &mut PatchCache,
+) -> Result<Rewritten, String> {
+    let logged = git_log(ctx.repo, true, sha)?;
+    if logged.is_empty() {
+        return Ok(Rewritten::None);
+    }
+    bulk_patches(ctx.repo, sha, patches)?;
+    let trunk_pids = prime_all_trunk(ctx.repo, ctx.trunk_sha, patches)?;
+    let mut matched = 0usize;
+    for commit in &logged {
+        if commit.broken {
+            continue;
+        }
+        let by_mark = commit_upstream(commit, ctx.marks)? != Upstream::None;
+        let by_tree = !commit.tree.is_empty() && ctx.marks.trees.contains_key(&commit.tree);
+        let by_patch = patches
+            .get(&commit.sha)
+            .and_then(|opt| opt.as_deref())
+            .is_some_and(|pid| trunk_pids.contains(pid));
+        if by_mark || by_tree || by_patch {
+            matched += 1;
+        }
+    }
+    let total = logged.len();
+    if matched == 0 {
+        return Ok(Rewritten::None);
+    }
+    if matched < total {
+        return Ok(Rewritten::Partial(format!(
+            "{matched} of {total} commits on trunk"
+        )));
+    }
+    Ok(Rewritten::Drop(drop_of(
+        "rewritten-root",
+        format!("{matched}/{total} commits on trunk"),
+        "rewritten root history on trunk",
+    )))
 }
 
 fn rewritten_holds(ctx: &Ctx<'_>, sha: &str, check: &str) -> Result<bool, String> {
@@ -3222,14 +3724,21 @@ fn trunk_marks(repo: &Path, trunk: &str) -> Result<TrunkMarks, String> {
     let marks = TrunkMarks {
         ids: HashSet::new(),
         subjects: HashSet::new(),
+        trees: HashMap::new(),
         warned: RefCell::new(HashSet::new()),
         parsed: RefCell::new(HashMap::new()),
     };
     let mut ids = HashSet::new();
     let mut subjects = HashSet::new();
+    let mut trees = HashMap::new();
     for commit in logged {
         if commit.broken {
             continue;
+        }
+        if !commit.tree.is_empty() {
+            trees
+                .entry(commit.tree)
+                .or_insert_with(|| commit.sha.clone());
         }
         if !commit.subject.is_empty() {
             subjects.insert(commit.subject);
@@ -3243,6 +3752,7 @@ fn trunk_marks(repo: &Path, trunk: &str) -> Result<TrunkMarks, String> {
     Ok(TrunkMarks {
         ids,
         subjects,
+        trees,
         warned: marks.warned,
         parsed: marks.parsed,
     })
@@ -3256,7 +3766,7 @@ fn git_log(repo: &Path, no_merges: bool, range: &str) -> Result<Vec<Logged>, Str
                 "log",
                 "-z",
                 "--no-merges",
-                "--format=%H%n%s%n%B",
+                "--format=%H%n%T%n%s%n%B",
                 "--end-of-options",
                 range,
             ],
@@ -3267,7 +3777,7 @@ fn git_log(repo: &Path, no_merges: bool, range: &str) -> Result<Vec<Logged>, Str
             &[
                 "log",
                 "-z",
-                "--format=%H%n%s%n%B",
+                "--format=%H%n%T%n%s%n%B",
                 "--end-of-options",
                 range,
             ],
@@ -3289,6 +3799,7 @@ fn parse_log(bytes: &[u8]) -> Result<Vec<Logged>, String> {
         let Ok(text) = std::str::from_utf8(record) else {
             out.push(Logged {
                 sha: String::new(),
+                tree: String::new(),
                 subject: String::new(),
                 message: String::new(),
                 broken: true,
@@ -3296,16 +3807,23 @@ fn parse_log(bytes: &[u8]) -> Result<Vec<Logged>, String> {
             continue;
         };
         let Some((sha, rest)) = text.split_once('\n') else {
-            return Err("commit log record has no subject".into());
+            return Err("commit log record has no tree".into());
         };
-        if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if !is_hex_oid(sha) {
             return Err(format!("commit log sha {sha}"));
+        }
+        let Some((tree, rest)) = rest.split_once('\n') else {
+            return Err(format!("commit log record for {sha} has no subject"));
+        };
+        if !is_hex_oid(tree) {
+            return Err(format!("commit log tree {tree}"));
         }
         let Some((subject, message)) = rest.split_once('\n') else {
             return Err(format!("commit log record for {sha} has no message"));
         };
         out.push(Logged {
             sha: sha.to_string(),
+            tree: tree.to_string(),
             subject: subject.to_string(),
             message: message.to_string(),
             broken: false,
@@ -3654,6 +4172,7 @@ mod rule_tests {
         TrunkMarks {
             ids: HashSet::new(),
             subjects: HashSet::new(),
+            trees: HashMap::new(),
             warned: RefCell::new(HashSet::new()),
             parsed: RefCell::new(HashMap::new()),
         }
@@ -3662,6 +4181,7 @@ mod rule_tests {
     fn logged(subject: &str, message: &str) -> Logged {
         Logged {
             sha: "a".repeat(40),
+            tree: "b".repeat(40),
             subject: subject.to_string(),
             message: message.to_string(),
             broken: false,
@@ -3841,9 +4361,11 @@ mod rule_tests {
     #[test]
     fn parse_log_keeps_subject_and_message() {
         let sha = "a".repeat(40);
-        let raw = format!("{sha}\nsubj\nsubj\n\nbody\n\0");
+        let tree = "b".repeat(40);
+        let raw = format!("{sha}\n{tree}\nsubj\nsubj\n\nbody\n\0");
         let got = parse_log(raw.as_bytes()).unwrap();
         assert_eq!(got.len(), 1);
+        assert_eq!(got[0].tree, tree);
         assert_eq!(got[0].subject, "subj");
         assert_eq!(got[0].message, "subj\n\nbody\n");
         assert!(!got[0].broken);
