@@ -108,9 +108,13 @@ struct TriageCli {
     #[arg(long = "keep")]
     keep: Vec<String>,
     /// When set, only heads matching one of these globs are inventoried.
+    /// A pattern starting with `refs/` matches the full ref (`refs/heads/*`,
+    /// `refs/remotes/origin/*`). Any other pattern matches the short name.
     #[arg(long = "include")]
     include: Vec<String>,
     /// Heads matching a glob are left out of the plan. The trunk stays.
+    /// A pattern starting with `refs/` matches the full ref (`refs/heads/*`,
+    /// `refs/remotes/origin/*`). Any other pattern matches the short name.
     #[arg(long = "exclude")]
     exclude: Vec<String>,
     /// Also drop a head whose tip another head contains. Off by default, so a
@@ -170,9 +174,13 @@ struct CheckCli {
     #[arg(long = "keep")]
     keep: Vec<String>,
     /// When set, only heads matching one of these globs are inventoried.
+    /// A pattern starting with `refs/` matches the full ref (`refs/heads/*`,
+    /// `refs/remotes/origin/*`). Any other pattern matches the short name.
     #[arg(long = "include")]
     include: Vec<String>,
     /// Heads matching a glob are left out of the check. The trunk stays.
+    /// A pattern starting with `refs/` matches the full ref (`refs/heads/*`,
+    /// `refs/remotes/origin/*`). Any other pattern matches the short name.
     #[arg(long = "exclude")]
     exclude: Vec<String>,
     /// Also drop a head whose tip another head contains.
@@ -200,6 +208,16 @@ struct PruneCli {
     /// Actually execute the atomic SHA-leased deletion (without --apply, dry-run only).
     #[arg(long)]
     apply: bool,
+    /// Batch size for a remote `git push --atomic`. `0` sends every deletion in one push.
+    #[arg(long, default_value_t = 50)]
+    chunk: usize,
+    /// With no `--remote`, prune only `refs/heads/*` and leave `refs/remotes/*` in place.
+    #[arg(long)]
+    local_only: bool,
+    /// With no `--remote`, skip a branch checked out in the primary or a linked worktree
+    /// (a warning on stderr) instead of refusing the prune.
+    #[arg(long)]
+    skip_checked_out: bool,
     /// Org plan written by `kitline triage`.
     plan: PathBuf,
 }
@@ -824,6 +842,312 @@ fn sha256_file(path: &Path) -> Result<String, String> {
     Ok(format!("{digest:x}"))
 }
 
+struct PrunePick<'a> {
+    row: &'a DropRow,
+    full: Vec<u8>,
+    short: String,
+}
+
+fn ref_text(full: &[u8]) -> String {
+    match std::str::from_utf8(full) {
+        Ok(text) => text.to_string(),
+        Err(_) => escape_cell(full),
+    }
+}
+
+fn chunk_width(chunk: usize, count: usize) -> usize {
+    if chunk == 0 {
+        count
+    } else {
+        chunk
+    }
+}
+
+fn record_worktree(
+    map: &mut HashMap<Vec<u8>, String>,
+    path: &mut String,
+    branch: &mut Option<Vec<u8>>,
+) {
+    if let Some(name) = branch.take() {
+        if !path.is_empty() {
+            map.entry(name).or_insert(path.clone());
+        }
+    }
+    path.clear();
+}
+
+/// `git worktree list --porcelain` maps a checked-out `refs/heads/...` to its worktree path.
+fn checked_out_branches(repo: &Path) -> Result<HashMap<Vec<u8>, String>, String> {
+    let out = git_bytes(repo, &["worktree", "list", "--porcelain"])?;
+    if out.status != 0 {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("worktree list failed: {}", err.trim()));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut map = HashMap::new();
+    let mut path = String::new();
+    let mut branch: Option<Vec<u8>> = None;
+    for line in text.split('\n') {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() {
+            record_worktree(&mut map, &mut path, &mut branch);
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("worktree ") {
+            record_worktree(&mut map, &mut path, &mut branch);
+            path = rest.to_string();
+        } else if let Some(rest) = line.strip_prefix("branch ") {
+            branch = Some(rest.as_bytes().to_vec());
+        }
+    }
+    record_worktree(&mut map, &mut path, &mut branch);
+    Ok(map)
+}
+
+fn remote_picks<'a>(drops: &'a [DropRow], remote: &str) -> Result<Vec<PrunePick<'a>>, String> {
+    let remote_prefix = format!("refs/remotes/{remote}/");
+    let prefixed = drops
+        .iter()
+        .any(|drop| head_ref(&drop.branch).starts_with(remote_prefix.as_bytes()));
+    let prefix = if prefixed {
+        remote_prefix
+    } else {
+        "refs/heads/".to_string()
+    };
+    let mut seen = HashSet::new();
+    let mut picks = Vec::new();
+    for drop in drops {
+        let full = head_ref(&drop.branch);
+        if !full.starts_with(prefix.as_bytes()) {
+            continue;
+        }
+        let short = remote_branch_for_delete(&full, remote)?;
+        if !seen.insert(short.clone()) {
+            continue;
+        }
+        picks.push(PrunePick {
+            row: drop,
+            full,
+            short,
+        });
+    }
+    Ok(picks)
+}
+
+fn local_picks<'a>(
+    plan: &'a Parsed,
+    local_only: bool,
+    skip_checked_out: bool,
+) -> Result<Vec<PrunePick<'a>>, String> {
+    let checked = checked_out_branches(&plan.repo)?;
+    let mut picks = Vec::new();
+    for drop in &plan.drops {
+        let full = head_ref(&drop.branch);
+        if local_only && !full.starts_with(b"refs/heads/") {
+            continue;
+        }
+        if full.starts_with(b"refs/heads/") {
+            if let Some(worktree) = checked.get(&full) {
+                if !skip_checked_out {
+                    return Err(format!(
+                        "cannot prune checked-out branch {} (worktree {})",
+                        ref_text(&full),
+                        worktree
+                    ));
+                }
+                eprintln!(
+                    "prune: skipping checked-out branch {} (worktree {})",
+                    ref_text(&full),
+                    worktree
+                );
+                continue;
+            }
+        }
+        picks.push(PrunePick {
+            row: drop,
+            full,
+            short: String::new(),
+        });
+    }
+    Ok(picks)
+}
+
+fn prune_picks<'a>(cli: &PruneCli, plan: &'a Parsed) -> Result<Vec<PrunePick<'a>>, String> {
+    if let Some(remote) = &cli.remote {
+        remote_picks(&plan.drops, remote)
+    } else {
+        local_picks(plan, cli.local_only, cli.skip_checked_out)
+    }
+}
+
+fn print_prune_dry_run(
+    plan: &Parsed,
+    cli: &PruneCli,
+    picks: &[PrunePick<'_>],
+    bundle_path: &Path,
+    manifest_path: &Path,
+) {
+    println!(
+        "dry-run: {} DROP heads verified (pass --apply to create backup and delete)",
+        picks.len()
+    );
+    println!("backup bundle: {}", bundle_path.display());
+    println!("backup manifest: {}", manifest_path.display());
+    for pick in picks {
+        println!(
+            "  DROP {} {} ({}: {})",
+            escape_cell(&pick.row.branch),
+            pick.row.sha,
+            pick.row.grade,
+            pick.row.check
+        );
+    }
+    if let Some(remote) = &cli.remote {
+        let width = chunk_width(cli.chunk, picks.len());
+        for batch in picks.chunks(width) {
+            let mut preview = vec![
+                "git".to_string(),
+                "-C".to_string(),
+                plan.repo.display().to_string(),
+                "-c".to_string(),
+                format!("remote.{remote}.mirror=false"),
+                "push".to_string(),
+                "--atomic".to_string(),
+                remote.clone(),
+            ];
+            for pick in batch {
+                preview.push(format!(
+                    "--force-with-lease=refs/heads/{}:{}",
+                    pick.short, pick.row.sha
+                ));
+                preview.push(format!(":refs/heads/{}", pick.short));
+            }
+            println!("command: {}", preview.join(" "));
+        }
+    } else {
+        println!(
+            "command: git -C {} update-ref --stdin -z (atomic SHA-leased delete of {} refs)",
+            plan.repo.display(),
+            picks.len()
+        );
+    }
+}
+
+fn write_prune_backup(
+    repo: &Path,
+    picks: &[PrunePick<'_>],
+    bundle_path: &Path,
+    manifest_path: &Path,
+) -> Result<(), String> {
+    if let Some(parent) = bundle_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+    }
+    if let Some(parent) = manifest_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+    }
+    let bundle_str = bundle_path
+        .to_str()
+        .ok_or_else(|| "bundle path is not utf-8".to_string())?;
+    let mut ref_names = Vec::with_capacity(picks.len());
+    for pick in picks {
+        let name = std::str::from_utf8(&pick.full)
+            .map_err(|_| format!("DROP ref is not utf-8: {}", escape_cell(&pick.full)))?;
+        ref_names.push(name);
+    }
+    let mut bundle_args = vec!["bundle", "create", bundle_str];
+    bundle_args.extend(ref_names.iter().copied());
+    let created = git_bytes(repo, &bundle_args)?;
+    if created.status != 0 {
+        let err = String::from_utf8_lossy(&created.stderr);
+        return Err(format!("backup bundle create failed: {}", err.trim()));
+    }
+    let verified = git_bytes(repo, &["bundle", "verify", bundle_str])?;
+    if verified.status != 0 {
+        let err = String::from_utf8_lossy(&verified.stderr);
+        return Err(format!("backup bundle verify failed: {}", err.trim()));
+    }
+    let bundle_sha = sha256_file(bundle_path)?;
+    let mut manifest = String::new();
+    manifest.push_str(&format!("# bundle: {}\n", bundle_path.display()));
+    manifest.push_str(&format!("# bundle_sha256: {bundle_sha}\n"));
+    manifest.push_str("ref\tsha\tgrade\tcheck\n");
+    for pick in picks {
+        manifest.push_str(&format!(
+            "{}\t{}\t{}\t{}\n",
+            escape_cell(&pick.row.branch),
+            pick.row.sha,
+            pick.row.grade,
+            pick.row.check
+        ));
+    }
+    write_text(manifest_path, &manifest)
+}
+
+fn push_delete_chunk(repo: &Path, remote: &str, picks: &[PrunePick<'_>]) -> Result<(), String> {
+    let mut args = vec![
+        "-c".to_string(),
+        format!("remote.{remote}.mirror=false"),
+        "push".to_string(),
+        "--atomic".to_string(),
+        remote.to_string(),
+    ];
+    for pick in picks {
+        args.push(format!(
+            "--force-with-lease=refs/heads/{}:{}",
+            pick.short, pick.row.sha
+        ));
+        args.push(format!(":refs/heads/{}", pick.short));
+    }
+    let str_args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = git_bytes(repo, &str_args)?;
+    if out.status != 0 {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("atomic remote prune failed: {}", err.trim()));
+    }
+    Ok(())
+}
+
+fn delete_local_refs(repo: &Path, picks: &[PrunePick<'_>]) -> Result<(), String> {
+    let mut txn = Vec::new();
+    txn.extend_from_slice(b"start\0");
+    for pick in picks {
+        txn.extend_from_slice(b"delete ");
+        txn.extend_from_slice(&pick.full);
+        txn.push(0);
+        txn.extend_from_slice(pick.row.sha.as_bytes());
+        txn.push(0);
+    }
+    txn.extend_from_slice(b"prepare\0commit\0");
+    let mut cmd = kitline_core::gitenv::command();
+    cmd.arg("--no-pager")
+        .arg("-C")
+        .arg(repo)
+        .args(["update-ref", "--stdin", "-z"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("spawn git update-ref: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(&txn)
+            .map_err(|e| format!("write git update-ref stdin: {e}"))?;
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("wait git update-ref: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("atomic local prune failed: {}", err.trim()));
+    }
+    Ok(())
+}
+
 fn prune_drops(cli: &PruneCli) -> Result<(), String> {
     // Gate 1: Refuse to prune unless the plan verifies against the live repo.
     verify(&cli.plan)?;
@@ -839,174 +1163,44 @@ fn prune_drops(cli: &PruneCli) -> Result<(), String> {
             plan.repo.display()
         ));
     }
+    // Select, and refuse a checked-out local branch, before any bundle or ref update.
+    let picks = prune_picks(cli, &plan)?;
+    if picks.is_empty() {
+        println!("nothing to prune (0 matching DROP heads)");
+        return Ok(());
+    }
+    for pick in &picks {
+        if pick.row.sha.is_empty() || !is_hex_oid(&pick.row.sha) {
+            return Err(format!(
+                "DROP row {} has invalid sha '{}'",
+                ref_text(&pick.full),
+                pick.row.sha
+            ));
+        }
+    }
     let (default_bundle, default_manifest) = default_backup_paths(&cli.plan);
     let bundle_path = cli.bundle.clone().unwrap_or(default_bundle);
     let manifest_path = cli.manifest.clone().unwrap_or(default_manifest);
 
-    // Pre-validate every DROP ref before creating bundles or mutating anything.
-    let mut remote_targets: Vec<(String, String)> = Vec::new();
-    let mut ref_names: Vec<String> = Vec::new();
-    for drop in &plan.drops {
-        let full = head_ref(&drop.branch);
-        let full_str = std::str::from_utf8(&full)
-            .map_err(|_| format!("DROP ref is not utf-8: {}", escape_cell(&full)))?
-            .to_string();
-        if drop.sha.is_empty() || !is_hex_oid(&drop.sha) {
-            return Err(format!(
-                "DROP row {} has invalid sha '{}'",
-                full_str, drop.sha
-            ));
-        }
-        if let Some(remote) = &cli.remote {
-            let short = remote_branch_for_delete(&full, remote)?;
-            remote_targets.push((short, drop.sha.clone()));
-        }
-        ref_names.push(full_str);
-    }
-
     if !cli.apply {
-        println!(
-            "dry-run: {} DROP heads verified (pass --apply to create backup and delete)",
-            plan.drops.len()
-        );
-        println!("backup bundle: {}", bundle_path.display());
-        println!("backup manifest: {}", manifest_path.display());
-        for drop in &plan.drops {
-            println!(
-                "  DROP {} {} ({}: {})",
-                escape_cell(&drop.branch),
-                drop.sha,
-                drop.grade,
-                drop.check
-            );
-        }
-        if let Some(remote) = &cli.remote {
-            let mut preview = vec![
-                "git".to_string(),
-                "-C".to_string(),
-                plan.repo.display().to_string(),
-                "push".to_string(),
-                "--atomic".to_string(),
-                remote.clone(),
-            ];
-            for (short, sha) in &remote_targets {
-                preview.push(format!("--force-with-lease=refs/heads/{short}:{sha}"));
-                preview.push(format!(":refs/heads/{short}"));
-            }
-            println!("command: {}", preview.join(" "));
-        } else {
-            println!(
-                "command: git -C {} update-ref --stdin -z (atomic SHA-leased delete of {} refs)",
-                plan.repo.display(),
-                plan.drops.len()
-            );
-        }
+        print_prune_dry_run(&plan, cli, &picks, &bundle_path, &manifest_path);
         return Ok(());
     }
 
-    // Gate 2: Create and verify backup bundle + SHA-256 manifest before any mutation.
-    if let Some(parent) = bundle_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-    }
-    if let Some(parent) = manifest_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-    }
-    let bundle_str = bundle_path
-        .to_str()
-        .ok_or_else(|| "bundle path is not utf-8".to_string())?;
-    let mut bundle_args = vec!["bundle", "create", bundle_str];
-    for r in &ref_names {
-        bundle_args.push(r.as_str());
-    }
-    let created = git_bytes(&plan.repo, &bundle_args)?;
-    if created.status != 0 {
-        let err = String::from_utf8_lossy(&created.stderr);
-        return Err(format!("backup bundle create failed: {}", err.trim()));
-    }
-    let verified = git_bytes(&plan.repo, &["bundle", "verify", bundle_str])?;
-    if verified.status != 0 {
-        let err = String::from_utf8_lossy(&verified.stderr);
-        return Err(format!("backup bundle verify failed: {}", err.trim()));
-    }
-    let bundle_sha = sha256_file(&bundle_path)?;
-    let mut manifest = String::new();
-    manifest.push_str(&format!("# bundle: {}\n", bundle_path.display()));
-    manifest.push_str(&format!("# bundle_sha256: {bundle_sha}\n"));
-    manifest.push_str("ref\tsha\tgrade\tcheck\n");
-    for drop in &plan.drops {
-        manifest.push_str(&format!(
-            "{}\t{}\t{}\t{}\n",
-            escape_cell(&drop.branch),
-            drop.sha,
-            drop.grade,
-            drop.check
-        ));
-    }
-    write_text(&manifest_path, &manifest)?;
-
-    // Gate 3: Atomic SHA-leased deletion.
+    // Backup covers only the rows this prune will delete.
+    write_prune_backup(&plan.repo, &picks, &bundle_path, &manifest_path)?;
     if let Some(remote) = &cli.remote {
-        let mut args = vec![
-            "-c".to_string(),
-            format!("remote.{remote}.mirror=false"),
-            "push".to_string(),
-            "--atomic".to_string(),
-            remote.clone(),
-        ];
-        for (short, sha) in &remote_targets {
-            args.push(format!("--force-with-lease=refs/heads/{short}:{sha}"));
-            args.push(format!(":refs/heads/{short}"));
-        }
-        let str_args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let out = git_bytes(&plan.repo, &str_args)?;
-        if out.status != 0 {
-            let err = String::from_utf8_lossy(&out.stderr);
-            return Err(format!("atomic remote prune failed: {}", err.trim()));
+        let width = chunk_width(cli.chunk, picks.len());
+        for batch in picks.chunks(width) {
+            push_delete_chunk(&plan.repo, remote, batch)?;
         }
     } else {
-        let mut txn = Vec::new();
-        txn.extend_from_slice(b"start\0");
-        for drop in &plan.drops {
-            let full = head_ref(&drop.branch);
-            txn.extend_from_slice(b"delete ");
-            txn.extend_from_slice(&full);
-            txn.push(0);
-            txn.extend_from_slice(drop.sha.as_bytes());
-            txn.push(0);
-        }
-        txn.extend_from_slice(b"prepare\0commit\0");
-        let mut cmd = kitline_core::gitenv::command();
-        cmd.arg("--no-pager")
-            .arg("-C")
-            .arg(&plan.repo)
-            .args(["update-ref", "--stdin", "-z"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("spawn git update-ref: {e}"))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(&txn)
-                .map_err(|e| format!("write git update-ref stdin: {e}"))?;
-        }
-        let out = child
-            .wait_with_output()
-            .map_err(|e| format!("wait git update-ref: {e}"))?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr);
-            return Err(format!("atomic local prune failed: {}", err.trim()));
-        }
+        delete_local_refs(&plan.repo, &picks)?;
     }
 
     println!(
         "pruned {} DROP heads (backup: {}, manifest: {})",
-        plan.drops.len(),
+        picks.len(),
         bundle_path.display(),
         manifest_path.display()
     );
@@ -2294,15 +2488,23 @@ fn remote_head_symref(name: &[u8]) -> bool {
     &rest[slash + 1..] == b"HEAD"
 }
 
+fn matches_pattern(pat: &str, full: &[u8], short: &[u8]) -> bool {
+    if pat.starts_with("refs/") {
+        glob_match(pat, full)
+    } else {
+        glob_match(pat, short)
+    }
+}
+
 fn wanted(full: &[u8], trunk_ref: &[u8], include: &[String], exclude: &[String]) -> bool {
     if full == trunk_ref {
         return true;
     }
-    let name = short_of(full);
-    if !include.is_empty() && !include.iter().any(|pat| glob_match(pat, name)) {
+    let short = short_of(full);
+    if !include.is_empty() && !include.iter().any(|pat| matches_pattern(pat, full, short)) {
         return false;
     }
-    !exclude.iter().any(|pat| glob_match(pat, name))
+    !exclude.iter().any(|pat| matches_pattern(pat, full, short))
 }
 
 fn name_ok(name: &[u8]) -> bool {
