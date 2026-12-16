@@ -2870,8 +2870,16 @@ fn prime_tip_diffs(
         for handle in handles {
             match handle.join() {
                 Ok(Ok(batch)) => loaded.extend(batch),
-                Ok(Err(err)) => failed = failed.or(Some(err)),
-                Err(_) => failed = failed.or(Some("patch-id worker panicked".into())),
+                Ok(Err(err)) => {
+                    if failed.is_none() {
+                        failed = Some(err);
+                    }
+                }
+                Err(_) => {
+                    if failed.is_none() {
+                        failed = Some("patch-id worker panicked".into());
+                    }
+                }
             }
         }
     });
