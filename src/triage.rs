@@ -53,6 +53,8 @@ struct PatchCache {
     /// Lazily populated set of all non-merge trunk patch ids (used only for
     /// branches with no merge base against trunk).
     all_trunk_patch_ids: Option<HashSet<String>>,
+    /// `git diff from to | patch-id --stable`, keyed by `from` NUL `to`.
+    ranges: HashMap<String, Option<String>>,
 }
 
 impl PatchCache {
@@ -137,6 +139,19 @@ fn default_jobs() -> usize {
     std::thread::available_parallelism()
         .map(|n| n.get().clamp(1, 8))
         .unwrap_or(4)
+}
+
+/// Parallel `git log -p | git patch-id` workers. Small sets stay on one git
+/// so tests do not pay for process startup. The cap matches a 12-thread host;
+/// past that, pack reads stop scaling.
+fn patch_jobs(commits: usize) -> usize {
+    if commits < 48 {
+        return 1;
+    }
+    let n = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    n.clamp(1, 12).min(commits)
 }
 
 #[derive(Parser)]
@@ -430,14 +445,37 @@ fn plan(cli: &TriageCli) -> Result<(), String> {
     let snap = snapshot(&heads);
     let marks = trunk_marks(&work_repo, &trunk_sha)?;
     let merge_drivers = configured_merge_drivers(&work_repo)?;
-    let merges = precompute_merges(
-        &work_repo,
-        scratch_objects.as_deref(),
-        &trunk_sha,
-        &heads,
-        cli.jobs,
-        &merge_drivers,
-    )?;
+    // Patch-id of every reachable commit is independent of merge-tree. Run
+    // them together; the patch pass is the longer of the two on a large repo.
+    let (patch_ready, merge_ready) = std::thread::scope(|scope| {
+        let patch_job = scope.spawn(|| -> Result<PatchCache, String> {
+            let mut patches = PatchCache::new();
+            prime_reachable(&work_repo, &trunk_sha, &heads, &mut patches)?;
+            prime_tip_diffs(&work_repo, &trunk_sha, &heads, &mut patches)?;
+            Ok(patches)
+        });
+        let merge_job = scope.spawn(|| {
+            precompute_merges(
+                &work_repo,
+                scratch_objects.as_deref(),
+                &trunk_sha,
+                &heads,
+                cli.jobs,
+                &merge_drivers,
+            )
+        });
+        let patches = match patch_job.join() {
+            Ok(result) => result,
+            Err(_) => Err("patch-id worker panicked".to_string()),
+        };
+        let merges = match merge_job.join() {
+            Ok(result) => result,
+            Err(_) => Err("merge worker panicked".to_string()),
+        };
+        (patches, merges)
+    });
+    let mut patches = patch_ready?;
+    let merges = merge_ready?;
     let ctx = Ctx {
         repo: &work_repo,
         scratch_objects: scratch_objects.as_deref(),
@@ -450,7 +488,6 @@ fn plan(cli: &TriageCli) -> Result<(), String> {
         merge_drivers: &merge_drivers,
     };
     let mut rows = Vec::with_capacity(heads.len());
-    let mut patches = PatchCache::new();
     let mut partial = PartialPlan::create(&cli.out)?;
     let dupes = duplicate_tips(&heads);
     let mut memo = HashMap::new();
@@ -2595,9 +2632,46 @@ fn bulk_patches_for_commits(
     if missing.is_empty() {
         return Ok(());
     }
-    let label = match missing.as_slice() {
+    let jobs = patch_jobs(missing.len());
+    let mut found: HashMap<String, String> = HashMap::with_capacity(missing.len());
+    if jobs == 1 {
+        found = load_patch_ids(repo, &missing)?;
+    } else {
+        let mut parts: Vec<Result<HashMap<String, String>, String>> = Vec::with_capacity(jobs);
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(jobs);
+            let mut start = 0;
+            for i in 0..jobs {
+                let end = missing.len() * (i + 1) / jobs;
+                let slice = &missing[start..end];
+                start = end;
+                if slice.is_empty() {
+                    continue;
+                }
+                handles.push(scope.spawn(move || load_patch_ids(repo, slice)));
+            }
+            for handle in handles {
+                match handle.join() {
+                    Ok(result) => parts.push(result),
+                    Err(_) => parts.push(Err("patch-id worker panicked".into())),
+                }
+            }
+        });
+        for part in parts {
+            found.extend(part?);
+        }
+    }
+    for commit in missing {
+        let id = found.remove(&commit);
+        patches.insert(commit, id);
+    }
+    Ok(())
+}
+
+fn load_patch_ids(repo: &Path, commits: &[String]) -> Result<HashMap<String, String>, String> {
+    let label = match commits {
         [one] => one.clone(),
-        _ => format!("{} commits", missing.len()),
+        _ => format!("{} commits", commits.len()),
     };
     let mut log_cmd = kitline_core::gitenv::command();
     log_cmd
@@ -2648,7 +2722,7 @@ fn bulk_patches_for_commits(
     let (out, logged) = std::thread::scope(|scope| {
         let feeder = scope.spawn(|| {
             let mut writer = std::io::BufWriter::new(log_in);
-            for commit in &missing {
+            for commit in commits {
                 writeln!(writer, "{commit}")?;
             }
             writer.flush()
@@ -2689,9 +2763,112 @@ fn bulk_patches_for_commits(
             found.insert(commit.to_string(), id.to_string());
         }
     }
-    for commit in missing {
-        let id = found.remove(&commit);
-        patches.insert(commit, id);
+    Ok(found)
+}
+
+/// Every non-root commit reachable from the trunk or a selected head.
+///
+/// Roots stay uncached so [`commit_patch`] still answers `None` for them.
+fn prime_reachable(
+    repo: &Path,
+    trunk: &str,
+    heads: &[Head],
+    patches: &mut PatchCache,
+) -> Result<(), String> {
+    let mut args = Vec::with_capacity(heads.len() + 3);
+    args.push("rev-list");
+    args.push("--min-parents=1");
+    args.push("--end-of-options");
+    args.push(trunk);
+    for head in heads {
+        if head.sha != trunk {
+            args.push(head.sha.as_str());
+        }
+    }
+    let listed = git_ok(repo, &args)?;
+    let commits: Vec<String> = listed
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect();
+    bulk_patches_for_commits(repo, &commits, patches)
+}
+
+fn range_key(from: &str, to: &str) -> String {
+    format!("{from}\0{to}")
+}
+
+fn range_patch(
+    repo: &Path,
+    from: &str,
+    to: &str,
+    patches: &mut PatchCache,
+) -> Result<Option<String>, String> {
+    let key = range_key(from, to);
+    if let Some(hit) = patches.ranges.get(&key) {
+        return Ok(hit.clone());
+    }
+    let id = patch_id(repo, from, to)?;
+    patches.ranges.insert(key, id.clone());
+    Ok(id)
+}
+
+/// `git diff base tip | patch-id` for every head that shares history with trunk.
+/// Squash grading reads these back instead of diffing one tip at a time.
+fn prime_tip_diffs(
+    repo: &Path,
+    trunk: &str,
+    heads: &[Head],
+    patches: &mut PatchCache,
+) -> Result<(), String> {
+    let mut pairs = Vec::new();
+    for head in heads {
+        if head.sha == trunk {
+            continue;
+        }
+        let Some(base) = merge_base(repo, trunk, &head.sha)? else {
+            continue;
+        };
+        let key = range_key(&base, &head.sha);
+        if patches.ranges.contains_key(&key) {
+            continue;
+        }
+        pairs.push((base, head.sha.clone()));
+    }
+    if pairs.is_empty() {
+        return Ok(());
+    }
+    let jobs = patch_jobs(pairs.len());
+    let mut loaded: Vec<Result<Vec<(String, Option<String>)>, String>> = Vec::new();
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(jobs);
+        let mut start = 0;
+        for i in 0..jobs {
+            let end = pairs.len() * (i + 1) / jobs;
+            let slice = &pairs[start..end];
+            start = end;
+            if slice.is_empty() {
+                continue;
+            }
+            handles.push(scope.spawn(move || {
+                let mut out = Vec::with_capacity(slice.len());
+                for (base, tip) in slice {
+                    out.push((range_key(base, tip), patch_id(repo, base, tip)?));
+                }
+                Ok(out)
+            }));
+        }
+        for handle in handles {
+            match handle.join() {
+                Ok(result) => loaded.push(result),
+                Err(_) => loaded.push(Err("patch-id worker panicked".into())),
+            }
+        }
+    });
+    for batch in loaded {
+        for (key, id) in batch? {
+            patches.ranges.insert(key, id);
+        }
     }
     Ok(())
 }
@@ -2734,7 +2911,7 @@ fn squash_hit(
     branch: &str,
     patches: &mut PatchCache,
 ) -> Result<Option<(String, String)>, String> {
-    let Some(want) = patch_id(repo, base, branch)? else {
+    let Some(want) = range_patch(repo, base, branch, patches)? else {
         return Ok(None);
     };
     let bases = merge_bases(repo, trunk, branch)?;

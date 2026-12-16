@@ -10,6 +10,7 @@
 ### Changed
 
 - `kitline triage` grades each distinct tip once and skips a merge-tree probe when that tip is not ahead of the trunk.
+- Patch ids for the reachable history are diffed in parallel with merge-tree probes.
 - Read-only conflict probes use Git's built-in 3-way text merge, so a configured external merge driver is not started for every file.
 - `KITLINE_GIT`, when set to a non-empty path, is the git executable kitline runs.
 
