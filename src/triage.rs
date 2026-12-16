@@ -746,7 +746,10 @@ fn prune_drops(cli: &PruneCli) -> Result<(), String> {
             .map_err(|_| format!("DROP ref is not utf-8: {}", escape_cell(&full)))?
             .to_string();
         if drop.sha.is_empty() || !is_hex_oid(&drop.sha) {
-            return Err(format!("DROP row {} has invalid sha '{}'", full_str, drop.sha));
+            return Err(format!(
+                "DROP row {} has invalid sha '{}'",
+                full_str, drop.sha
+            ));
         }
         if let Some(remote) = &cli.remote {
             let short = remote_branch_for_delete(&full, remote)?;
@@ -3733,7 +3736,9 @@ fn trunk_marks(repo: &Path, trunk: &str) -> Result<TrunkMarks, String> {
             continue;
         }
         if !commit.tree.is_empty() {
-            trees.entry(commit.tree).or_insert_with(|| commit.sha.clone());
+            trees
+                .entry(commit.tree)
+                .or_insert_with(|| commit.sha.clone());
         }
         if !commit.subject.is_empty() {
             subjects.insert(commit.subject);

@@ -2133,17 +2133,26 @@ fn unrelated_history_grades_tree_equal_rewritten_root_and_partial() {
     // Build trunk history: root -> mid -> tip.
     fs::write(repo.join("a.txt"), "root\n").unwrap();
     git(&repo, &["add", "a.txt"]);
-    git(&repo, &["commit", "-qm", "initial snapshot of project files"]);
+    git(
+        &repo,
+        &["commit", "-qm", "initial snapshot of project files"],
+    );
     let trunk_root_tree = git(&repo, &["rev-parse", "HEAD^{tree}"]);
 
     fs::write(repo.join("b.txt"), "feature one\n").unwrap();
     git(&repo, &["add", "b.txt"]);
-    git(&repo, &["commit", "-qm", "add feature one onto rewritten trunk"]);
+    git(
+        &repo,
+        &["commit", "-qm", "add feature one onto rewritten trunk"],
+    );
     let trunk_mid_tree = git(&repo, &["rev-parse", "HEAD^{tree}"]);
 
     fs::write(repo.join("c.txt"), "feature two\n").unwrap();
     git(&repo, &["add", "c.txt"]);
-    git(&repo, &["commit", "-qm", "add feature two onto rewritten trunk"]);
+    git(
+        &repo,
+        &["commit", "-qm", "add feature two onto rewritten trunk"],
+    );
 
     // 1. Orphan branch whose tip tree equals historical trunk_mid_tree -> DROP (tree-equal).
     let tree_eq_sha = git(
@@ -2162,7 +2171,10 @@ fn unrelated_history_grades_tree_equal_rewritten_root_and_partial() {
 
     // 2. Orphan branch with rewritten root (same root tree) + one commit whose patch-id matches trunk -> DROP (rewritten-root).
     let rw_root = git(&repo, &["commit-tree", &trunk_root_tree, "-m", "old root"]);
-    git(&repo, &["checkout", "-q", "-b", "old-rewritten-root", &rw_root]);
+    git(
+        &repo,
+        &["checkout", "-q", "-b", "old-rewritten-root", &rw_root],
+    );
     fs::write(repo.join("b.txt"), "feature one\n").unwrap();
     git(&repo, &["add", "b.txt"]);
     git(&repo, &["commit", "-qm", "short msg"]);
@@ -2170,7 +2182,10 @@ fn unrelated_history_grades_tree_equal_rewritten_root_and_partial() {
     // so change a harmless second commit? Wait: if tip tree == trunk_mid_tree, tree-equal fires first!
     // To specifically test rewritten-root (where tip tree differs from any trunk commit),
     // apply feature two directly on top of rw_root (skipping b.txt): root matches tree, second matches patch-id!
-    git(&repo, &["checkout", "-q", "-B", "old-rewritten-root", &rw_root]);
+    git(
+        &repo,
+        &["checkout", "-q", "-B", "old-rewritten-root", &rw_root],
+    );
     fs::write(repo.join("c.txt"), "feature two\n").unwrap();
     git(&repo, &["add", "c.txt"]);
     git(&repo, &["commit", "-qm", "short msg"]);
@@ -2179,7 +2194,10 @@ fn unrelated_history_grades_tree_equal_rewritten_root_and_partial() {
     git(&repo, &["checkout", "-q", "-b", "old-partial", &rw_root]);
     fs::write(repo.join("unlanded.txt"), "still needed\n").unwrap();
     git(&repo, &["add", "unlanded.txt"]);
-    git(&repo, &["commit", "-qm", "unique unlanded work on old history"]);
+    git(
+        &repo,
+        &["commit", "-qm", "unique unlanded work on old history"],
+    );
 
     // 4. Orphan branch explicitly kept via --keep -> KEEP.
     git(&repo, &["checkout", "-q", "--orphan", "gh-pages"]);
@@ -2335,7 +2353,10 @@ fn triage_prune_backs_up_verifies_and_deletes_atomically_local_and_remote() {
     git(&work, &["config", "user.email", "rgoswami@ieee.org"]);
     git(&work, &["config", "user.name", "Rohit Goswami"]);
     git(&work, &["config", "commit.gpgsign", "false"]);
-    git(&work, &["remote", "add", "origin", origin.to_str().unwrap()]);
+    git(
+        &work,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
     fs::write(work.join("a.txt"), "one\n").unwrap();
     git(&work, &["add", "a.txt"]);
     git(&work, &["commit", "-qm", "root commit"]);
@@ -2344,7 +2365,10 @@ fn triage_prune_backs_up_verifies_and_deletes_atomically_local_and_remote() {
     git(&work, &["add", "b.txt"]);
     git(&work, &["commit", "-qm", "second commit"]);
     git(&work, &["branch", "develop", "HEAD"]);
-    git(&work, &["push", "-q", "origin", "main", "develop", "old-merged"]);
+    git(
+        &work,
+        &["push", "-q", "origin", "main", "develop", "old-merged"],
+    );
 
     // Clone bare mirror of origin, triage it, dry-run prune, then --apply --remote origin.
     let mirror = root.join("mirror.git");
@@ -2394,8 +2418,9 @@ fn triage_prune_backs_up_verifies_and_deletes_atomically_local_and_remote() {
         .unwrap();
     assert_eq!(dry.status.code(), Some(0));
     assert!(!bundle.exists());
-    assert!(git(&origin, &["for-each-ref", "--format=%(refname)"])
-        .contains("refs/heads/old-merged"));
+    assert!(
+        git(&origin, &["for-each-ref", "--format=%(refname)"]).contains("refs/heads/old-merged")
+    );
 
     // --apply creates verified bundle + manifest and atomically deletes on origin!
     let applied = Command::new(env!("CARGO_BIN_EXE_kitline"))
@@ -2449,12 +2474,7 @@ fn triage_prune_backs_up_verifies_and_deletes_atomically_local_and_remote() {
 
     // Re-running prune with the stale plan must be refused by the verify gate.
     let stale = Command::new(env!("CARGO_BIN_EXE_kitline"))
-        .args([
-            "triage",
-            "prune",
-            plan.to_str().unwrap(),
-            "--apply",
-        ])
+        .args(["triage", "prune", plan.to_str().unwrap(), "--apply"])
         .output()
         .unwrap();
     assert_eq!(stale.status.code(), Some(1));
@@ -2518,4 +2538,3 @@ fn triage_prune_backs_up_verifies_and_deletes_atomically_local_and_remote() {
         String::from_utf8_lossy(&local_check.stderr)
     );
 }
-
