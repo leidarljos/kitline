@@ -1,6 +1,12 @@
 #+title: Changelog
 #+options: toc:nil num:nil ^:{}
 
+* 0.3.1
+
+** Fixed
+
+- =kitline triage= warns when the local trunk branch is behind its remote-tracking ref and reports how many commits the local trunk lacks
+
 * 0.3.0
 
 ** Added

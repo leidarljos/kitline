@@ -570,6 +570,11 @@ fn remote_tracking_trunk_is_not_a_second_trunk() {
         String::from_utf8_lossy(&ran.stdout),
         String::from_utf8_lossy(&ran.stderr)
     );
+    assert!(
+        String::from_utf8_lossy(&ran.stderr).contains("local main is 2 commits behind origin/main"),
+        "a stale local trunk is not reported\n{}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
     let text = fs::read_to_string(&plan).unwrap();
     let keep = section(&text, "KEEP");
     let order = section(&text, "ORDER");
