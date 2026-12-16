@@ -2882,3 +2882,443 @@ fn triage_neutralizes_external_merge_drivers() {
         "triage rewrote the repo config: {still}"
     );
 }
+
+fn kit(args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_kitline"))
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn ref_names(repo: &Path) -> String {
+    git(repo, &["for-each-ref", "--format=%(refname)"])
+}
+
+fn worktree_of(repo: &Path, branch: &str) -> String {
+    let text = git(repo, &["worktree", "list", "--porcelain"]);
+    let mut path = String::new();
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("worktree ") {
+            path = rest.to_string();
+        } else if line == format!("branch {branch}") {
+            return path;
+        }
+    }
+    panic!("no worktree for {branch}\n{text}");
+}
+
+fn write_exec(path: &Path, body: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(path, body).unwrap();
+    let mut mode = fs::metadata(path).unwrap().permissions();
+    use std::os::unix::fs::PermissionsExt;
+    mode.set_mode(0o755);
+    fs::set_permissions(path, mode).unwrap();
+}
+
+#[test]
+fn triage_include_full_ref_prefixes() {
+    let root = tmp();
+    let origin = root.join("origin.git");
+    let other = root.join("other.git");
+    let work = root.join("work");
+    fs::create_dir_all(&origin).unwrap();
+    fs::create_dir_all(&other).unwrap();
+    git(&origin, &["init", "--bare", "-q", "-b", "main"]);
+    git(&other, &["init", "--bare", "-q", "-b", "main"]);
+    init_empty(&work);
+    git(
+        &work,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    git(&work, &["remote", "add", "other", other.to_str().unwrap()]);
+    commit_file(&work, "a.txt", "one\n", &["root"]);
+    git(&work, &["branch", "local-only", "HEAD"]);
+    git(&work, &["push", "-q", "origin", "main"]);
+    git(&work, &["push", "-q", "other", "main"]);
+    git(&origin, &["branch", "remote-only", "main"]);
+    git(&other, &["branch", "foreign", "main"]);
+    git(&work, &["fetch", "-q", "origin"]);
+    git(&work, &["fetch", "-q", "other"]);
+
+    let heads_plan = root.join("heads.org");
+    let heads = kit(&[
+        "triage",
+        work.to_str().unwrap(),
+        "--trunk",
+        "main",
+        "--include",
+        "refs/heads/*",
+        "--out",
+        heads_plan.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        heads.status.code(),
+        Some(0),
+        "stdout {}\nstderr {}",
+        String::from_utf8_lossy(&heads.stdout),
+        String::from_utf8_lossy(&heads.stderr)
+    );
+    let heads_text = fs::read_to_string(&heads_plan).unwrap();
+    let heads_rows: Vec<_> = parse(&heads_text).rows.into_keys().collect();
+    assert_eq!(
+        heads_rows,
+        vec![
+            "refs/heads/local-only".to_string(),
+            "refs/heads/main".to_string(),
+        ],
+        "{heads_text}"
+    );
+    assert_eq!(
+        keyword_values(&heads_text, "include"),
+        vec!["refs/heads/*".to_string()]
+    );
+
+    let remote_plan = root.join("origin.org");
+    let remote = kit(&[
+        "triage",
+        work.to_str().unwrap(),
+        "--trunk",
+        "main",
+        "--include",
+        "refs/remotes/origin/*",
+        "--out",
+        remote_plan.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        remote.status.code(),
+        Some(0),
+        "stdout {}\nstderr {}",
+        String::from_utf8_lossy(&remote.stdout),
+        String::from_utf8_lossy(&remote.stderr)
+    );
+    let remote_text = fs::read_to_string(&remote_plan).unwrap();
+    let remote_rows: Vec<_> = parse(&remote_text).rows.into_keys().collect();
+    assert_eq!(
+        remote_rows,
+        vec![
+            "refs/heads/main".to_string(),
+            "refs/remotes/origin/main".to_string(),
+            "refs/remotes/origin/remote-only".to_string(),
+        ],
+        "{remote_text}"
+    );
+
+    let heads_ok = kit(&[
+        "triage",
+        "check",
+        work.to_str().unwrap(),
+        "--trunk",
+        "main",
+        "--include",
+        "refs/heads/*",
+        "--keep",
+        "local-only",
+    ]);
+    assert_eq!(
+        heads_ok.status.code(),
+        Some(0),
+        "stdout {}\nstderr {}",
+        String::from_utf8_lossy(&heads_ok.stdout),
+        String::from_utf8_lossy(&heads_ok.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&heads_ok.stderr).contains("refs/remotes/"),
+        "{}",
+        String::from_utf8_lossy(&heads_ok.stderr)
+    );
+
+    let remote_miss = kit(&[
+        "triage",
+        "check",
+        work.to_str().unwrap(),
+        "--trunk",
+        "main",
+        "--include",
+        "refs/remotes/origin/*",
+    ]);
+    let remote_err = String::from_utf8_lossy(&remote_miss.stderr);
+    assert_eq!(remote_miss.status.code(), Some(1), "{remote_err}");
+    assert!(
+        remote_err.contains("refs/remotes/origin/remote-only"),
+        "{remote_err}"
+    );
+    assert!(
+        !remote_err.contains("refs/heads/local-only"),
+        "{remote_err}"
+    );
+    assert!(!remote_err.contains("refs/remotes/other/"), "{remote_err}");
+
+    let remote_ok = kit(&[
+        "triage",
+        "check",
+        work.to_str().unwrap(),
+        "--trunk",
+        "main",
+        "--include",
+        "refs/remotes/origin/*",
+        "--keep",
+        "main",
+        "--keep",
+        "remote-only",
+    ]);
+    assert_eq!(
+        remote_ok.status.code(),
+        Some(0),
+        "stdout {}\nstderr {}",
+        String::from_utf8_lossy(&remote_ok.stdout),
+        String::from_utf8_lossy(&remote_ok.stderr)
+    );
+}
+
+#[test]
+fn prune_remote_filters_non_target_refs_and_chunks() {
+    let root = tmp();
+    let origin = root.join("origin.git");
+    let other = root.join("other.git");
+    let work = root.join("work");
+    fs::create_dir_all(&origin).unwrap();
+    fs::create_dir_all(&other).unwrap();
+    git(&origin, &["init", "--bare", "-q", "-b", "main"]);
+    git(&other, &["init", "--bare", "-q", "-b", "main"]);
+    init_empty(&work);
+    git(
+        &work,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    git(&work, &["remote", "add", "other", other.to_str().unwrap()]);
+    commit_file(&work, "a.txt", "one\n", &["root"]);
+    for name in [
+        "drop-1",
+        "drop-2",
+        "drop-3",
+        "drop-4",
+        "drop-5",
+        "local-only",
+    ] {
+        git(&work, &["branch", name, "HEAD"]);
+    }
+    commit_file(&work, "b.txt", "two\n", &["second"]);
+    git(
+        &work,
+        &[
+            "push", "-q", "origin", "main", "drop-1", "drop-2", "drop-3", "drop-4", "drop-5",
+        ],
+    );
+    git(
+        &work,
+        &[
+            "push", "-q", "other", "main", "drop-1", "drop-2", "drop-3", "drop-4", "drop-5",
+        ],
+    );
+    git(&other, &["branch", "foreign", "main"]);
+    git(&work, &["fetch", "-q", "other"]);
+
+    let plan = root.join("plan.org");
+    let triaged = kit(&[
+        "triage",
+        work.to_str().unwrap(),
+        "--trunk",
+        "main",
+        "--keep",
+        "main",
+        "--out",
+        plan.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        triaged.status.code(),
+        Some(0),
+        "stdout {}\nstderr {}",
+        String::from_utf8_lossy(&triaged.stdout),
+        String::from_utf8_lossy(&triaged.stderr)
+    );
+
+    let log = root.join("push-batches");
+    let mut hook = String::from("#!/bin/sh\n");
+    hook.push_str("n=0\n");
+    hook.push_str("while read -r _old _new _ref; do\n");
+    hook.push_str("  n=$((n + 1))\n");
+    hook.push_str("done\n");
+    hook.push_str(&format!("printf '%s\\n' \"$n\" >> '{}'\n", log.display()));
+    hook.push_str("if [ \"$n\" -gt 2 ]; then\n");
+    hook.push_str("  echo \"batch larger than 2: $n\" >&2\n");
+    hook.push_str("  exit 1\n");
+    hook.push_str("fi\n");
+    write_exec(&origin.join("hooks").join("pre-receive"), &hook);
+    let other_before = ref_names(&other);
+    let local_before = ref_names(&work);
+
+    let bundle = root.join("backup.bundle");
+    let manifest = root.join("backup.tsv");
+    let applied = kit(&[
+        "triage",
+        "prune",
+        plan.to_str().unwrap(),
+        "--remote",
+        "origin",
+        "--chunk",
+        "2",
+        "--bundle",
+        bundle.to_str().unwrap(),
+        "--manifest",
+        manifest.to_str().unwrap(),
+        "--apply",
+    ]);
+    assert_eq!(
+        applied.status.code(),
+        Some(0),
+        "stdout {}\nstderr {}",
+        String::from_utf8_lossy(&applied.stdout),
+        String::from_utf8_lossy(&applied.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&applied.stdout).contains("pruned 5 DROP heads"),
+        "{}",
+        String::from_utf8_lossy(&applied.stdout)
+    );
+    assert_eq!(fs::read_to_string(&log).unwrap(), "2\n2\n1\n");
+    assert_eq!(ref_names(&other), other_before);
+    let origin_refs = ref_names(&origin);
+    assert!(origin_refs.lines().eq(["refs/heads/main"]), "{origin_refs}");
+    let local_after = ref_names(&work);
+    for name in ["drop-1", "drop-2", "drop-3", "drop-4", "drop-5"] {
+        assert!(
+            !origin_refs.contains(&format!("refs/heads/{name}")),
+            "{origin_refs}"
+        );
+        assert!(local_before.contains(&format!("refs/heads/{name}")));
+        assert!(local_after.contains(&format!("refs/heads/{name}")));
+        assert!(local_before.contains(&format!("refs/remotes/origin/{name}")));
+        assert!(other_before.contains(&format!("refs/heads/{name}")));
+        assert!(local_after.contains(&format!("refs/remotes/other/{name}")));
+    }
+    assert!(other_before.contains("refs/heads/foreign"));
+    git(&work, &["bundle", "verify", bundle.to_str().unwrap()]);
+    let listed = git(&work, &["bundle", "list-heads", bundle.to_str().unwrap()]);
+    let manifest_text = fs::read_to_string(&manifest).unwrap();
+    for name in ["drop-1", "drop-2", "drop-3", "drop-4", "drop-5"] {
+        let remote_ref = format!("refs/remotes/origin/{name}");
+        assert!(listed.contains(&remote_ref), "{listed}");
+        assert!(manifest_text.contains(&remote_ref), "{manifest_text}");
+    }
+    assert!(!listed.contains("refs/heads/"), "{listed}");
+    assert!(!listed.contains("refs/remotes/other/"), "{listed}");
+    assert!(!manifest_text.contains("refs/heads/"), "{manifest_text}");
+    assert!(
+        !manifest_text.contains("refs/remotes/other/"),
+        "{manifest_text}"
+    );
+}
+
+#[test]
+fn prune_local_only_guards_checked_out_worktree() {
+    let root = tmp();
+    let origin = root.join("origin.git");
+    let work = root.join("work");
+    let linked = root.join("linked");
+    fs::create_dir_all(&origin).unwrap();
+    git(&origin, &["init", "--bare", "-q", "-b", "main"]);
+    init_empty(&work);
+    git(
+        &work,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    commit_file(&work, "a.txt", "one\n", &["root"]);
+    git(&work, &["branch", "merged-a", "HEAD"]);
+    git(&work, &["branch", "merged-b", "HEAD"]);
+    commit_file(&work, "b.txt", "two\n", &["second"]);
+    git(
+        &work,
+        &["push", "-q", "origin", "main", "merged-a", "merged-b"],
+    );
+    git(
+        &work,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            linked.to_str().unwrap(),
+            "merged-a",
+        ],
+    );
+    let wt = worktree_of(&work, "refs/heads/merged-a");
+
+    let plan = root.join("plan.org");
+    let triaged = kit(&[
+        "triage",
+        work.to_str().unwrap(),
+        "--trunk",
+        "main",
+        "--keep",
+        "main",
+        "--out",
+        plan.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        triaged.status.code(),
+        Some(0),
+        "stdout {}\nstderr {}",
+        String::from_utf8_lossy(&triaged.stdout),
+        String::from_utf8_lossy(&triaged.stderr)
+    );
+    let before = ref_names(&work);
+    let blocked_bundle = root.join("blocked.bundle");
+    let blocked = kit(&[
+        "triage",
+        "prune",
+        plan.to_str().unwrap(),
+        "--local-only",
+        "--bundle",
+        blocked_bundle.to_str().unwrap(),
+        "--apply",
+    ]);
+    let blocked_err = String::from_utf8_lossy(&blocked.stderr);
+    assert_eq!(blocked.status.code(), Some(1), "{blocked_err}");
+    assert!(
+        blocked_err.contains(&format!(
+            "cannot prune checked-out branch refs/heads/merged-a (worktree {wt})"
+        )),
+        "{blocked_err}"
+    );
+    assert!(!blocked_bundle.exists());
+    assert_eq!(ref_names(&work), before);
+
+    let bundle = root.join("backup.bundle");
+    let applied = kit(&[
+        "triage",
+        "prune",
+        plan.to_str().unwrap(),
+        "--local-only",
+        "--skip-checked-out",
+        "--bundle",
+        bundle.to_str().unwrap(),
+        "--apply",
+    ]);
+    let err = String::from_utf8_lossy(&applied.stderr);
+    let out = String::from_utf8_lossy(&applied.stdout);
+    assert_eq!(applied.status.code(), Some(0), "stdout {out}\nstderr {err}");
+    assert!(
+        err.contains(&format!(
+            "prune: skipping checked-out branch refs/heads/merged-a (worktree {wt})"
+        )),
+        "{err}"
+    );
+    assert!(out.contains("pruned 1 DROP heads"), "{out}");
+    git(&work, &["bundle", "verify", bundle.to_str().unwrap()]);
+    let refs = ref_names(&work);
+    assert!(refs.contains("refs/heads/main"), "{refs}");
+    assert!(refs.contains("refs/heads/merged-a"), "{refs}");
+    assert!(
+        !refs.lines().any(|line| line == "refs/heads/merged-b"),
+        "{refs}"
+    );
+    assert!(refs.contains("refs/remotes/origin/main"), "{refs}");
+    assert!(refs.contains("refs/remotes/origin/merged-a"), "{refs}");
+    assert!(refs.contains("refs/remotes/origin/merged-b"), "{refs}");
+    let listed = git(&work, &["bundle", "list-heads", bundle.to_str().unwrap()]);
+    assert!(listed.contains("refs/heads/merged-b"), "{listed}");
+    assert!(!listed.contains("refs/heads/merged-a"), "{listed}");
+    assert!(!listed.contains("refs/remotes/"), "{listed}");
+}
