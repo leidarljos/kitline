@@ -1,6 +1,12 @@
 #+title: Changelog
 #+options: toc:nil num:nil ^:{}
 
+* 0.3.6
+
+** Fixed
+
+- =kitline triage= keeps a local head or the primary remote when another remote is at the same tip or strictly contains it. Same-tip ties inside one ref class still keep the earlier name
+
 * 0.3.4
 
 ** Performance & Reliability

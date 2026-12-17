@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.6 - 2026-12-16
+
+### Fixed
+
+- `kitline triage` keeps a local head or the primary remote when another remote is at the same tip or strictly contains it. Same-tip ties inside one ref class still keep the earlier name.
+
 ## 0.3.5 - 2026-12-16
 
 ### Changed
