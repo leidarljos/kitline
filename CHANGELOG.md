@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.1 - 2026-12-17
+
+### Changed
+
+- `deedar` is 0.8.2, pinned to git tag `v0.8.2`.
+
 ## 0.4.0 - 2026-12-17
 
 ### Added

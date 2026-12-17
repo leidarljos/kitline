@@ -310,21 +310,25 @@ dependencies = [
 
 [[package]]
 name = "deedar"
-version = "0.7.1"
-source = "git+https://github.com/leidarljos/deedar?rev=4fc453a799f9aff9e8f5ccd35f768e1efb07834a#4fc453a799f9aff9e8f5ccd35f768e1efb07834a"
+version = "0.8.2"
+source = "git+https://github.com/leidarljos/deedar?tag=v0.8.2#26f011437a7934454d3320a77cf7bf4c506ca48f"
 dependencies = [
+ "capnp",
  "deedar-deed",
  "ed25519-dalek",
  "hmac",
  "libc",
+ "rfc9162",
+ "serde",
+ "serde_json",
  "sha2",
  "ureq",
 ]
 
 [[package]]
 name = "deedar-deed"
-version = "0.7.1"
-source = "git+https://github.com/leidarljos/deedar?rev=4fc453a799f9aff9e8f5ccd35f768e1efb07834a#4fc453a799f9aff9e8f5ccd35f768e1efb07834a"
+version = "0.8.2"
+source = "git+https://github.com/leidarljos/deedar?tag=v0.8.2#26f011437a7934454d3320a77cf7bf4c506ca48f"
 dependencies = [
  "serde",
 ]
@@ -1488,7 +1492,7 @@ dependencies = [
 
 [[package]]
 name = "kitline"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "capnp",
  "clap",
@@ -1502,7 +1506,7 @@ dependencies = [
 
 [[package]]
 name = "kitline-core"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "capnp",
  "claimdag",
@@ -1716,6 +1720,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "41d60ef07df457506a0a1a2073112eb4aae5733dbd2813c3da77d1b0fd441158"
 
 [[package]]
+name = "rfc9162"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "772ad38cd8eef99023ff6f0f39155e5d79067f73a92af51d63040a47fd3dbddc"
+dependencies = [
+ "sha2",
+]
+
+[[package]]
 name = "ring"
 version = "0.17.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1841,6 +1854,19 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "serde_json"
+version = "1.0.157"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
+dependencies = [
+ "itoa",
+ "memchr",
+ "serde",
+ "serde_core",
+ "zmij",
 ]
 
 [[package]]
@@ -2386,3 +2412,9 @@ name = "zlib-rs"
 version = "0.6.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aa76918995d776d9dd34d371030be228d021137449771493d56e29f77e4148ac"
+
+[[package]]
+name = "zmij"
+version = "1.0.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
