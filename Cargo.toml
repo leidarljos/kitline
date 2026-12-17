@@ -4,7 +4,7 @@ members = [".", "crates/kitline-core"]
 default-members = [".", "crates/kitline-core"]
 
 [workspace.package]
-version = "0.3.6"
+version = "0.4.0"
 
 [package]
 name = "kitline"
