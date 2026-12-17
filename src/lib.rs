@@ -15,7 +15,8 @@ kitline grades a pile of branches, stamps a change, and packs or verifies a kit.
   kitline triage <repo> [--trunk main] [--out plan.org] [--keep GLOB] [--capnp | --capnp-out FILE]
   kitline triage verify <plan.org>
   kitline triage check <repo> [--trunk main] [--keep GLOB]...
-  kitline triage prune <plan.org> [--remote NAME] [--chunk N] [--local-only] [--skip-checked-out] [--bundle FILE] [--manifest FILE] [--apply]
+  kitline triage prune <plan.org> [--remote NAME] [--chunk N] [--local-only] [--skip-checked-out] [--bundle FILE] [--manifest FILE] [--backup-dir DIR] [--full-bundle | --no-bundle] [--apply]
+  kitline triage backups [--dir DIR] [--prune] [--apply] [--max-age DAYS] [--max-mb N] [--keep N] [--all] [--include-scratch]
   kitline kit make <base..tip> --out <dir> [--repo PATH] [--store PATH | --no-deed] [--capnp]
   kitline kit verify <kit-dir> [--repo PATH] [--store PATH | --no-deed] [--freeze] [--capnp]
   kitline kit diff <kit-a> <kit-b> [--json]
@@ -27,6 +28,10 @@ kitline grades a pile of branches, stamps a change, and packs or verifies a kit.
 
 triage writes plan.org. DROP is already upstream. STACKS groups the
 rest. ORDER lists them parent before child.
+prune writes a manifest of the heads it deletes. A head already on the trunk
+adds no bundle. Any other head is stored as a thin bundle against that trunk.
+`--full-bundle` writes the old self-contained bundle. backups lists those
+files and deletes ones past the age, count, and size caps.
 verify re-checks DROP, that order, cited commits, each branch tip,
 ahead and behind, and the snapshot. `#+include` and `#+exclude`
 select the heads in that snapshot. A glob that starts with `refs/` matches the full ref.

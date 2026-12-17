@@ -77,6 +77,35 @@ A run file marks nodes that have already merged.
 =--tickets= is optional.
 =--online= is the only switch that may call =git ls-remote=.
 
+* Triage backups
+
+=kitline triage prune= writes a TSV manifest of every head it deletes.
+A head that is already on the trunk records =# bundle: none= and
+=# bundle_mode: manifest-only=. Restore that ref with =git update-ref=.
+A head that is not on the trunk is packed as a thin bundle against
+=# bundle_base=. =--full-bundle= writes a self-contained bundle.
+=--no-bundle= never writes a bundle.
+
+With no =--bundle= and no =--manifest=, files go under
+=$XDG_DATA_HOME/kitline/backups/<repo>/=, or
+=$HOME/.local/share/kitline/backups/<repo>/=.
+=KITLINE_BACKUP_DIR= overrides that directory.
+After =--apply=, backups older than 14 days, past 20 files, or past
+100 MB are deleted. The backup just written is kept.
+=--no-auto-prune-backups= skips that sweep.
+
+=kitline triage backups= lists the directory.
+=--prune= prints what would be deleted.
+=--prune --apply= deletes it.
+=--include-scratch= also lists =kitline-triage-*= and =kitline-merge-*=
+directories in the temp dir. A directory with a live =kitline.pid= is
+kept. A dead pid is removed. A directory with no pid is removed after
+two hours, or immediately with =--all=.
+=kitline-triage-test-*= is left in place.
+=kitline triage= removes stale scratch directories when it starts, and
+it removes per-worker =merge-*= object directories when the parallel
+merge phase finishes.
+
 * Speed and the git it reads
 
 kitline reads repositories in process with gitoxide: names, objects, the commit graph (shallow boundaries as git draws them), range lists and file listings.

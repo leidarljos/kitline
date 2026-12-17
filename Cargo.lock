@@ -1488,7 +1488,7 @@ dependencies = [
 
 [[package]]
 name = "kitline"
-version = "0.3.6"
+version = "0.4.0"
 dependencies = [
  "capnp",
  "clap",
@@ -1502,7 +1502,7 @@ dependencies = [
 
 [[package]]
 name = "kitline-core"
-version = "0.3.6"
+version = "0.4.0"
 dependencies = [
  "capnp",
  "claimdag",

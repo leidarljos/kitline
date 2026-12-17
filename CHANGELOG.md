@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.4.0 - 2026-12-17
+
+### Added
+
+- `kitline triage backups` lists managed prune backups. `--prune` previews deletions and `--prune --apply` removes backups past the age, count, or size cap. `--include-scratch` also lists or removes orphaned `kitline-triage-*` and `kitline-merge-*` temp directories.
+
+### Changed
+
+- `kitline triage prune` writes a manifest only when every dropped head is already on the trunk. Heads that are not ancestors are stored in a thin bundle against that trunk. `--full-bundle` writes a self-contained bundle, and `--no-bundle` writes the manifest only.
+- Prune backups default to `$XDG_DATA_HOME/kitline/backups` or `$HOME/.local/share/kitline/backups` (`KITLINE_BACKUP_DIR`). After `--apply`, backups older than 14 days, past 20 files, or past 100 MB are deleted. The backup written by that run is kept.
+
+### Fixed
+
+- `kitline triage` writes `kitline.pid` in scratch directories, removes per-worker `merge-*` object directories when the parallel merge phase finishes, and sweeps stale scratch directories at startup.
+
 ## 0.3.6 - 2026-12-16
 
 ### Fixed

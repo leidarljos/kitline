@@ -1,4 +1,5 @@
 use std::ffi::OsStr;
+use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -358,6 +359,12 @@ fn merge_tree_once(
             None => match tempfile::Builder::new().prefix("kitline-merge-").tempdir() {
                 Ok(tmp) => {
                     let path = tmp.path().to_path_buf();
+                    if let Err(err) = fs::write(
+                        path.join("kitline.pid"),
+                        format!("{}\n", std::process::id()),
+                    ) {
+                        return (true, String::new(), vec![format!("kitline.pid: {err}")]);
+                    }
                     hold = Some(tmp);
                     path
                 }

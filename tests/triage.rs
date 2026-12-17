@@ -2569,10 +2569,25 @@ fn triage_prune_backs_up_verifies_and_deletes_atomically_local_and_remote() {
         String::from_utf8_lossy(&applied.stdout),
         String::from_utf8_lossy(&applied.stderr)
     );
-    assert!(bundle.exists());
+    assert!(
+        !bundle.exists(),
+        "ancestor drops are recorded in the manifest only"
+    );
     assert!(manifest.exists());
     let manifest_text = fs::read_to_string(&manifest).unwrap();
-    assert!(manifest_text.contains("# bundle_sha256:"));
+    assert!(
+        manifest_text.contains("# bundle: none\n"),
+        "{manifest_text}"
+    );
+    assert!(
+        manifest_text.contains("# bundle_mode: manifest-only\n"),
+        "{manifest_text}"
+    );
+    assert!(manifest_text.contains("# trunk_sha: "), "{manifest_text}");
+    assert!(
+        !manifest_text.contains("# bundle_sha256:"),
+        "{manifest_text}"
+    );
     assert!(manifest_text.contains("refs/heads/old-merged"));
 
     // Verify origin now has ONLY develop and main and passes `triage check`!
@@ -2641,7 +2656,15 @@ fn triage_prune_backs_up_verifies_and_deletes_atomically_local_and_remote() {
         String::from_utf8_lossy(&local_applied.stdout),
         String::from_utf8_lossy(&local_applied.stderr)
     );
-    assert!(local_bundle.exists());
+    assert!(
+        !local_bundle.exists(),
+        "ancestor drops are recorded in the manifest only"
+    );
+    let local_text = fs::read_to_string(&local_manifest).unwrap();
+    assert!(
+        local_text.contains("# bundle_mode: manifest-only\n"),
+        "{local_text}"
+    );
     let local_check = Command::new(env!("CARGO_BIN_EXE_kitline"))
         .args([
             "triage",
@@ -3010,6 +3033,10 @@ fn triage_neutralizes_external_merge_drivers() {
 fn kit(args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_kitline"))
         .args(args)
+        .env_remove("KITLINE_BACKUP_DIR")
+        .env_remove("KITLINE_BACKUP_MAX_AGE_DAYS")
+        .env_remove("KITLINE_BACKUP_MAX_MB")
+        .env_remove("KITLINE_BACKUP_MAX_COUNT")
         .output()
         .unwrap()
 }
@@ -3319,16 +3346,19 @@ fn prune_remote_filters_non_target_refs_and_chunks() {
         assert!(local_after.contains(&format!("refs/remotes/other/{name}")));
     }
     assert!(other_before.contains("refs/heads/foreign"));
-    git(&work, &["bundle", "verify", bundle.to_str().unwrap()]);
-    let listed = git(&work, &["bundle", "list-heads", bundle.to_str().unwrap()]);
+    assert!(
+        !bundle.exists(),
+        "ancestor drops are recorded in the manifest only"
+    );
     let manifest_text = fs::read_to_string(&manifest).unwrap();
+    assert!(
+        manifest_text.contains("# bundle_mode: manifest-only\n"),
+        "{manifest_text}"
+    );
     for name in ["drop-1", "drop-2", "drop-3", "drop-4", "drop-5"] {
         let remote_ref = format!("refs/remotes/origin/{name}");
-        assert!(listed.contains(&remote_ref), "{listed}");
         assert!(manifest_text.contains(&remote_ref), "{manifest_text}");
     }
-    assert!(!listed.contains("refs/heads/"), "{listed}");
-    assert!(!listed.contains("refs/remotes/other/"), "{listed}");
     assert!(!manifest_text.contains("refs/heads/"), "{manifest_text}");
     assert!(
         !manifest_text.contains("refs/remotes/other/"),
@@ -3430,7 +3460,24 @@ fn prune_local_only_guards_checked_out_worktree() {
         "{err}"
     );
     assert!(out.contains("pruned 1 DROP heads"), "{out}");
-    git(&work, &["bundle", "verify", bundle.to_str().unwrap()]);
+    assert!(
+        !bundle.exists(),
+        "ancestor drops are recorded in the manifest only"
+    );
+    let manifest_text = fs::read_to_string(root.join("plan.prune-backup.tsv")).unwrap();
+    assert!(
+        manifest_text.contains("# bundle_mode: manifest-only\n"),
+        "{manifest_text}"
+    );
+    assert!(
+        manifest_text.contains("refs/heads/merged-b"),
+        "{manifest_text}"
+    );
+    assert!(
+        !manifest_text.contains("refs/heads/merged-a"),
+        "{manifest_text}"
+    );
+    assert!(!manifest_text.contains("refs/remotes/"), "{manifest_text}");
     let refs = ref_names(&work);
     assert!(refs.contains("refs/heads/main"), "{refs}");
     assert!(refs.contains("refs/heads/merged-a"), "{refs}");
@@ -3441,8 +3488,541 @@ fn prune_local_only_guards_checked_out_worktree() {
     assert!(refs.contains("refs/remotes/origin/main"), "{refs}");
     assert!(refs.contains("refs/remotes/origin/merged-a"), "{refs}");
     assert!(refs.contains("refs/remotes/origin/merged-b"), "{refs}");
-    let listed = git(&work, &["bundle", "list-heads", bundle.to_str().unwrap()]);
-    assert!(listed.contains("refs/heads/merged-b"), "{listed}");
-    assert!(!listed.contains("refs/heads/merged-a"), "{listed}");
-    assert!(!listed.contains("refs/remotes/"), "{listed}");
+}
+
+fn kit_ok(args: &[&str]) -> std::process::Output {
+    let out = kit(args);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout {}\nstderr {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out
+}
+
+fn kit_tmpdir(tmp: &Path, args: &[&str]) -> std::process::Output {
+    let out = Command::new(env!("CARGO_BIN_EXE_kitline"))
+        .args(args)
+        .env("TMPDIR", tmp)
+        .env_remove("KITLINE_BACKUP_DIR")
+        .env_remove("KITLINE_BACKUP_MAX_AGE_DAYS")
+        .env_remove("KITLINE_BACKUP_MAX_MB")
+        .env_remove("KITLINE_BACKUP_MAX_COUNT")
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout {}\nstderr {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out
+}
+
+fn touch_ago(path: &Path, spec: &str) {
+    let out = Command::new("touch")
+        .args(["-d", spec])
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "touch {spec}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn prune_backup_tsvs(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        for entry in fs::read_dir(&current).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name.ends_with(".prune-backup.tsv") {
+                out.push(path);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+fn manifest_sha(text: &str, branch: &str) -> String {
+    for line in text.lines() {
+        if line.is_empty() || line.starts_with('#') || line.starts_with("ref\t") {
+            continue;
+        }
+        let mut cols = line.split('\t');
+        let name = cols.next().unwrap_or("");
+        let sha = cols.next().unwrap_or("");
+        if name == branch {
+            return sha.to_string();
+        }
+    }
+    panic!("missing {branch}\n{text}");
+}
+
+fn ancestor_drop(root: &Path) -> (PathBuf, PathBuf) {
+    let repo = root.join("repo");
+    init_empty(&repo);
+    commit_file(&repo, "a.txt", "one\n", &["root"]);
+    git(&repo, &["branch", "old", "HEAD"]);
+    commit_file(&repo, "b.txt", "two\n", &["second"]);
+    let plan = root.join("plan.org");
+    kit_ok(&[
+        "triage",
+        repo.to_str().unwrap(),
+        "--trunk",
+        "main",
+        "--keep",
+        "main",
+        "--out",
+        plan.to_str().unwrap(),
+    ]);
+    (repo, plan)
+}
+
+fn landed_side(root: &Path) -> (PathBuf, PathBuf, String) {
+    let repo = root.join("repo");
+    init_empty(&repo);
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut big = Vec::with_capacity(256 * 1024);
+    for _ in 0..(256 * 1024) {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        big.push((state >> 56) as u8);
+    }
+    fs::write(repo.join("big.bin"), &big).unwrap();
+    git(&repo, &["add", "big.bin"]);
+    git(&repo, &["commit", "-qm", "root"]);
+    commit_file(&repo, "extra.txt", "side\n", &["second"]);
+    let tree = git(&repo, &["rev-parse", "HEAD^{tree}"]);
+    let parent = git(&repo, &["rev-parse", "HEAD^"]);
+    let sha = git(
+        &repo,
+        &[
+            "commit-tree",
+            &tree,
+            "-p",
+            &parent,
+            "-m",
+            "landed differently",
+        ],
+    );
+    git(&repo, &["branch", "topic", &sha]);
+    let plan = root.join("plan.org");
+    kit_ok(&[
+        "triage",
+        repo.to_str().unwrap(),
+        "--trunk",
+        "main",
+        "--keep",
+        "main",
+        "--out",
+        plan.to_str().unwrap(),
+    ]);
+    let text = fs::read_to_string(&plan).unwrap();
+    let parsed = parse(&text);
+    assert_eq!(
+        parsed.section.get("refs/heads/topic").map(String::as_str),
+        Some("DROP"),
+        "{text}"
+    );
+    (repo, plan, sha)
+}
+
+#[test]
+fn prune_ancestor_is_manifest_only_and_restores_with_update_ref() {
+    let root = tmp();
+    let (repo, plan) = ancestor_drop(&root);
+    let bundle = root.join("backup.bundle");
+    let manifest = root.join("backup.tsv");
+    let applied = kit_ok(&[
+        "triage",
+        "prune",
+        plan.to_str().unwrap(),
+        "--bundle",
+        bundle.to_str().unwrap(),
+        "--manifest",
+        manifest.to_str().unwrap(),
+        "--no-auto-prune-backups",
+        "--apply",
+    ]);
+    let stdout = String::from_utf8_lossy(&applied.stdout);
+    assert!(stdout.contains("backup: none"), "{stdout}");
+    assert!(!bundle.exists());
+    let text = fs::read_to_string(&manifest).unwrap();
+    assert!(text.contains("# bundle: none\n"), "{text}");
+    assert!(text.contains("# bundle_mode: manifest-only\n"), "{text}");
+    assert!(text.contains("# trunk_sha: "), "{text}");
+    let sha = manifest_sha(&text, "refs/heads/old");
+    git(&repo, &["update-ref", "refs/heads/old", &sha]);
+    assert_eq!(git(&repo, &["rev-parse", "refs/heads/old"]), sha);
+}
+
+#[test]
+fn prune_non_ancestor_writes_a_thin_bundle_smaller_than_full() {
+    let thin_root = tmp();
+    let (repo, plan, sha) = landed_side(&thin_root);
+    let trunk = parse(&fs::read_to_string(&plan).unwrap())
+        .header
+        .get("trunk_sha")
+        .cloned()
+        .unwrap();
+    let thin = thin_root.join("thin.bundle");
+    let thin_manifest = thin_root.join("thin.tsv");
+    kit_ok(&[
+        "triage",
+        "prune",
+        plan.to_str().unwrap(),
+        "--bundle",
+        thin.to_str().unwrap(),
+        "--manifest",
+        thin_manifest.to_str().unwrap(),
+        "--no-auto-prune-backups",
+        "--apply",
+    ]);
+    let text = fs::read_to_string(&thin_manifest).unwrap();
+    assert!(text.contains("# bundle_mode: thin\n"), "{text}");
+    assert!(
+        text.contains(&format!("# bundle_base: {trunk}\n")),
+        "{text}"
+    );
+    assert!(text.contains("# bundle_bytes: "), "{text}");
+    assert!(text.contains("# bundle_sha256: "), "{text}");
+    git(&repo, &["bundle", "verify", thin.to_str().unwrap()]);
+    git(
+        &repo,
+        &[
+            "fetch",
+            "--update-head-ok",
+            thin.to_str().unwrap(),
+            "refs/heads/topic:refs/heads/restored",
+        ],
+    );
+    assert_eq!(git(&repo, &["rev-parse", "refs/heads/restored"]), sha);
+    let thin_len = fs::metadata(&thin).unwrap().len();
+
+    let full_root = tmp();
+    let (full_repo, full_plan, _) = landed_side(&full_root);
+    let full = full_root.join("full.bundle");
+    let full_manifest = full_root.join("full.tsv");
+    kit_ok(&[
+        "triage",
+        "prune",
+        full_plan.to_str().unwrap(),
+        "--full-bundle",
+        "--bundle",
+        full.to_str().unwrap(),
+        "--manifest",
+        full_manifest.to_str().unwrap(),
+        "--no-auto-prune-backups",
+        "--apply",
+    ]);
+    let full_text = fs::read_to_string(&full_manifest).unwrap();
+    assert!(full_text.contains("# bundle_mode: full\n"), "{full_text}");
+    git(&full_repo, &["bundle", "verify", full.to_str().unwrap()]);
+    let full_len = fs::metadata(&full).unwrap().len();
+    assert!(thin_len * 4 < full_len, "thin {thin_len} full {full_len}");
+    if let Some(path) = std::env::var_os("KITLINE_SIZE_NOTE") {
+        fs::write(path, format!("thin {thin_len}\nfull {full_len}\n")).unwrap();
+    }
+}
+
+#[test]
+fn prune_apply_enforces_backup_count_age_and_size() {
+    let count_root = tmp();
+    let (_repo, plan) = ancestor_drop(&count_root);
+    let dir = count_root.join("backups");
+    fs::create_dir_all(&dir).unwrap();
+    for (name, ago) in [("a", "3 days ago"), ("b", "2 days ago"), ("c", "1 day ago")] {
+        let path = dir.join(format!("{name}.prune-backup.tsv"));
+        fs::write(&path, b"seed\n").unwrap();
+        touch_ago(&path, ago);
+    }
+    let counted = kit_ok(&[
+        "triage",
+        "prune",
+        plan.to_str().unwrap(),
+        "--backup-dir",
+        dir.to_str().unwrap(),
+        "--keep-backups-count",
+        "1",
+        "--keep-backups-days",
+        "3650",
+        "--max-backup-mb",
+        "1000",
+        "--apply",
+    ]);
+    let counted_out = String::from_utf8_lossy(&counted.stdout);
+    assert!(
+        counted_out.contains("backups: kept 1, removed 3,"),
+        "{counted_out}"
+    );
+    assert!(!dir.join("a.prune-backup.tsv").exists());
+    assert!(!dir.join("b.prune-backup.tsv").exists());
+    assert!(!dir.join("c.prune-backup.tsv").exists());
+    assert_eq!(prune_backup_tsvs(&dir).len(), 1);
+
+    let age_root = tmp();
+    let (_repo, plan) = ancestor_drop(&age_root);
+    let dir = age_root.join("backups");
+    fs::create_dir_all(&dir).unwrap();
+    let old = dir.join("old.prune-backup.tsv");
+    let recent = dir.join("recent.prune-backup.tsv");
+    fs::write(&old, b"old\n").unwrap();
+    fs::write(&recent, b"recent\n").unwrap();
+    touch_ago(&old, "30 days ago");
+    touch_ago(&recent, "1 day ago");
+    kit_ok(&[
+        "triage",
+        "prune",
+        plan.to_str().unwrap(),
+        "--backup-dir",
+        dir.to_str().unwrap(),
+        "--keep-backups-count",
+        "20",
+        "--keep-backups-days",
+        "14",
+        "--max-backup-mb",
+        "1000",
+        "--apply",
+    ]);
+    assert!(!old.exists());
+    assert!(recent.exists());
+    assert_eq!(prune_backup_tsvs(&dir).len(), 2);
+
+    let size_root = tmp();
+    let (_repo, plan) = ancestor_drop(&size_root);
+    let dir = size_root.join("backups");
+    fs::create_dir_all(&dir).unwrap();
+    let big = dir.join("big.prune-backup.tsv");
+    fs::write(&big, vec![b'z'; 2 * 1024 * 1024]).unwrap();
+    touch_ago(&big, "1 day ago");
+    kit_ok(&[
+        "triage",
+        "prune",
+        plan.to_str().unwrap(),
+        "--backup-dir",
+        dir.to_str().unwrap(),
+        "--keep-backups-count",
+        "20",
+        "--keep-backups-days",
+        "3650",
+        "--max-backup-mb",
+        "1",
+        "--apply",
+    ]);
+    assert!(!big.exists());
+    assert_eq!(prune_backup_tsvs(&dir).len(), 1);
+}
+
+#[test]
+fn prune_auto_retention_stays_inside_an_explicit_managed_parent() {
+    let root = tmp();
+    let (_repo, plan) = ancestor_drop(&root);
+    let managed = root.join("managed");
+    let parent = managed.join("repo");
+    let other = managed.join("other");
+    let outside = root.join("outside");
+    fs::create_dir_all(&parent).unwrap();
+    fs::create_dir_all(&other).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    let inside = parent.join("old.prune-backup.tsv");
+    let stay = other.join("stay.prune-backup.tsv");
+    let outer = outside.join("stay.prune-backup.tsv");
+    for path in [&inside, &stay, &outer] {
+        fs::write(path, b"seed\n").unwrap();
+        touch_ago(path, "2 days ago");
+    }
+    let manifest = parent.join("plan.prune-backup.tsv");
+    let bundle = parent.join("plan.prune-backup.bundle");
+    kit_ok(&[
+        "triage",
+        "prune",
+        plan.to_str().unwrap(),
+        "--backup-dir",
+        managed.to_str().unwrap(),
+        "--manifest",
+        manifest.to_str().unwrap(),
+        "--bundle",
+        bundle.to_str().unwrap(),
+        "--keep-backups-count",
+        "1",
+        "--keep-backups-days",
+        "3650",
+        "--max-backup-mb",
+        "1000",
+        "--apply",
+    ]);
+    assert!(manifest.exists());
+    assert!(!bundle.exists());
+    assert!(!inside.exists());
+    assert!(stay.exists());
+    assert!(outer.exists());
+}
+
+#[test]
+fn backups_prune_removes_old_backups_and_dead_scratch_only() {
+    let root = tmp();
+    let temp = root.join("temp");
+    fs::create_dir_all(&temp).unwrap();
+    let pid = std::process::id();
+    let dead = temp.join(format!("kitline-triage-dead-{pid}"));
+    let live = temp.join(format!("kitline-triage-live-{pid}"));
+    let young = temp.join(format!("kitline-merge-young-{pid}"));
+    let old = temp.join(format!("kitline-merge-old-{pid}"));
+    let tests = temp.join(format!("kitline-triage-test-keep-{pid}"));
+    for dir in [&dead, &live, &young, &old, &tests] {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("blob"), b"x").unwrap();
+    }
+    fs::write(dead.join("kitline.pid"), "4294967294\n").unwrap();
+    fs::write(live.join("kitline.pid"), format!("{pid}\n")).unwrap();
+    touch_ago(&old, "3 hours ago");
+
+    let backup = root.join("backups");
+    fs::create_dir_all(&backup).unwrap();
+    let stale = backup.join("stale.prune-backup.tsv");
+    let fresh = backup.join("fresh.prune-backup.tsv");
+    fs::write(&stale, b"old\n").unwrap();
+    fs::write(&fresh, b"new\n").unwrap();
+    touch_ago(&stale, "30 days ago");
+
+    let listed = kit_tmpdir(
+        &temp,
+        &[
+            "triage",
+            "backups",
+            "--dir",
+            backup.to_str().unwrap(),
+            "--include-scratch",
+        ],
+    );
+    let listed_out = String::from_utf8_lossy(&listed.stdout);
+    assert!(listed_out.contains("backups: 2 items"), "{listed_out}");
+    assert!(listed_out.contains("dead pid"), "{listed_out}");
+    assert!(listed_out.contains("live pid"), "{listed_out}");
+    assert!(listed_out.contains(young.to_str().unwrap()), "{listed_out}");
+    assert!(listed_out.contains(old.to_str().unwrap()), "{listed_out}");
+    assert!(dead.exists(), "list must not delete scratch dirs");
+    assert!(old.exists(), "list must not delete scratch dirs");
+    assert!(young.exists());
+    assert!(live.exists());
+
+    let preview = kit_tmpdir(
+        &temp,
+        &[
+            "triage",
+            "backups",
+            "--dir",
+            backup.to_str().unwrap(),
+            "--prune",
+            "--include-scratch",
+            "--max-age",
+            "14",
+            "--keep",
+            "20",
+            "--max-mb",
+            "100",
+        ],
+    );
+    let preview_out = String::from_utf8_lossy(&preview.stdout);
+    assert!(
+        preview_out.contains("backups: kept 1, would remove 1,"),
+        "{preview_out}"
+    );
+    assert!(
+        preview_out.contains("scratch: would remove 2 dirs,"),
+        "{preview_out}"
+    );
+    assert!(dead.exists(), "dry-run must not delete scratch dirs");
+    assert!(old.exists(), "dry-run must not delete scratch dirs");
+
+    let pruned = kit_tmpdir(
+        &temp,
+        &[
+            "triage",
+            "backups",
+            "--dir",
+            backup.to_str().unwrap(),
+            "--prune",
+            "--apply",
+            "--include-scratch",
+            "--max-age",
+            "14",
+            "--keep",
+            "20",
+            "--max-mb",
+            "100",
+        ],
+    );
+    let pruned_out = String::from_utf8_lossy(&pruned.stdout);
+    assert!(
+        pruned_out.contains("backups: kept 1, removed 1,"),
+        "{pruned_out}"
+    );
+    assert!(
+        pruned_out.contains("scratch: removed 2 dirs,"),
+        "{pruned_out}"
+    );
+    assert!(!stale.exists());
+    assert!(fresh.exists());
+    assert!(!dead.exists());
+    assert!(!old.exists());
+    assert!(young.exists());
+    assert!(live.exists());
+    assert!(tests.exists());
+
+    // Triage startup sweeps stale scratch directories automatically.
+    let dead_startup = temp.join(format!("kitline-triage-startup-{pid}"));
+    fs::create_dir_all(&dead_startup).unwrap();
+    fs::write(dead_startup.join("kitline.pid"), "4294967294\n").unwrap();
+    let repo = root.join("startup-repo");
+    init_empty(&repo);
+    commit_file(&repo, "a.txt", "one\n", &["root"]);
+    let plan = root.join("startup.org");
+    kit_tmpdir(
+        &temp,
+        &[
+            "triage",
+            repo.to_str().unwrap(),
+            "--trunk",
+            "main",
+            "--keep",
+            "main",
+            "--out",
+            plan.to_str().unwrap(),
+        ],
+    );
+    assert!(!dead_startup.exists(), "triage startup sweeps dead pid");
+
+    kit_tmpdir(
+        &temp,
+        &[
+            "triage",
+            "backups",
+            "--dir",
+            backup.to_str().unwrap(),
+            "--prune",
+            "--all",
+            "--apply",
+            "--include-scratch",
+        ],
+    );
+    assert!(!fresh.exists());
+    assert!(!young.exists());
+    assert!(live.exists());
+    assert!(tests.exists());
+    let _ = fs::remove_dir_all(&live);
+    let _ = fs::remove_dir_all(&tests);
 }

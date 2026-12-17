@@ -33,10 +33,11 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Patch ids by commit (against first parent; `None` for a root or empty diff)
 /// plus the trunk ranges already primed in bulk so each commit is diffed once.
@@ -457,7 +458,7 @@ struct CheckCli {
 #[derive(Parser)]
 #[command(
     name = "kitline triage prune",
-    about = "Verify a triage plan, back up DROP heads to a git bundle + manifest, and prune them atomically"
+    about = "Verify a triage plan, record DROP heads in a manifest or thin bundle, and prune them atomically"
 )]
 struct PruneCli {
     /// Delete DROP heads on this remote via `git push --atomic --force-with-lease` instead of local refs.
@@ -482,8 +483,62 @@ struct PruneCli {
     /// (a warning on stderr) instead of refusing the prune.
     #[arg(long)]
     skip_checked_out: bool,
+    /// Write a self-contained bundle of every dropped head (the pre-0.4.0 layout).
+    #[arg(long, conflicts_with = "no_bundle")]
+    full_bundle: bool,
+    /// Write the manifest only. Never write a bundle, even when a head is not on the trunk.
+    #[arg(long, conflicts_with = "full_bundle")]
+    no_bundle: bool,
+    /// Directory for managed backups when `--bundle` and `--manifest` are omitted.
+    #[arg(long, env = "KITLINE_BACKUP_DIR")]
+    backup_dir: Option<PathBuf>,
+    /// Delete managed backups older than this many days after a successful `--apply`.
+    #[arg(long, env = "KITLINE_BACKUP_MAX_AGE_DAYS", default_value_t = 14)]
+    keep_backups_days: u64,
+    /// Delete oldest managed backups until the directory is within this many megabytes.
+    #[arg(long, env = "KITLINE_BACKUP_MAX_MB", default_value_t = 100)]
+    max_backup_mb: u64,
+    /// Keep at most this many managed backups (newest first) after `--apply`.
+    #[arg(long, env = "KITLINE_BACKUP_MAX_COUNT", default_value_t = 20)]
+    keep_backups_count: usize,
+    /// Skip the retention sweep after a successful `--apply`.
+    #[arg(long)]
+    no_auto_prune_backups: bool,
     /// Org plan written by `kitline triage`.
     plan: PathBuf,
+}
+
+#[derive(Parser)]
+#[command(
+    name = "kitline triage backups",
+    about = "List or delete managed prune backups and stale kitline scratch directories"
+)]
+struct BackupsCli {
+    /// Managed backup directory. Defaults to `$KITLINE_BACKUP_DIR`, then
+    /// `$XDG_DATA_HOME/kitline/backups`, then `$HOME/.local/share/kitline/backups`.
+    #[arg(long, env = "KITLINE_BACKUP_DIR")]
+    dir: Option<PathBuf>,
+    /// Select backups past the age, count, or size cap. Without `--apply`, print the plan only.
+    #[arg(long)]
+    prune: bool,
+    /// Delete the backups (and scratch directories) selected by `--prune`.
+    #[arg(long)]
+    apply: bool,
+    /// Delete backups older than this many days.
+    #[arg(long, env = "KITLINE_BACKUP_MAX_AGE_DAYS", default_value_t = 14)]
+    max_age: u64,
+    /// Delete oldest backups until the kept set is within this many megabytes.
+    #[arg(long, env = "KITLINE_BACKUP_MAX_MB", default_value_t = 100)]
+    max_mb: u64,
+    /// Keep at most this many backups, newest first.
+    #[arg(long, env = "KITLINE_BACKUP_MAX_COUNT", default_value_t = 20)]
+    keep: usize,
+    /// With `--prune`, select every backup. Scratch directories with no live pid are included.
+    #[arg(long)]
+    all: bool,
+    /// Also list or prune `kitline-triage-*` and `kitline-merge-*` directories in the temp dir.
+    #[arg(long)]
+    include_scratch: bool,
 }
 
 struct Out {
@@ -684,11 +739,19 @@ pub fn run() -> i32 {
             let cli = PruneCli::parse_from(argv);
             return finish(prune_drops(&cli));
         }
+        Some("backups") => {
+            let mut argv = vec!["kitline triage backups".to_string()];
+            argv.extend(rest[1..].iter().cloned());
+            let cli = BackupsCli::parse_from(argv);
+            return finish(triage_backups(&cli));
+        }
         _ => {}
     }
     let mut argv = vec!["kitline".to_string()];
     argv.extend(rest.iter().cloned());
     let cli = TriageCli::parse_from(argv);
+    // Best-effort. A scratch sweep must not fail the triage the operator asked for.
+    sweep_stale_scratch(false);
     finish(plan(&cli))
 }
 
@@ -1262,12 +1325,13 @@ fn print_prune_dry_run(
     picks: &[PrunePick<'_>],
     bundle_path: &Path,
     manifest_path: &Path,
+    planned: &PlannedBackup,
 ) {
     println!(
         "dry-run: {} DROP heads verified (pass --apply to create backup and delete)",
         picks.len()
     );
-    println!("backup bundle: {}", bundle_path.display());
+    println!("{}", mode_line(planned.mode, bundle_path, &plan.trunk_sha));
     println!("backup manifest: {}", manifest_path.display());
     for pick in picks {
         println!(
@@ -1309,50 +1373,275 @@ fn print_prune_dry_run(
     }
 }
 
-fn write_prune_backup(
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BundleChoice {
+    Auto,
+    Full,
+    None,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BackupMode {
+    ManifestOnly,
+    Thin,
+    Full,
+}
+
+struct PlannedBackup {
+    mode: BackupMode,
+    /// Revisions passed to `git bundle create`, including a `^<trunk>` exclusion
+    /// when the mode is thin. Empty for a manifest-only backup.
+    revs: Vec<String>,
+}
+
+fn bundle_choice(cli: &PruneCli) -> BundleChoice {
+    if cli.full_bundle {
+        BundleChoice::Full
+    } else if cli.no_bundle {
+        BundleChoice::None
+    } else {
+        BundleChoice::Auto
+    }
+}
+
+fn default_backup_dir() -> PathBuf {
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
+        if !xdg.is_empty() {
+            return PathBuf::from(xdg).join("kitline").join("backups");
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        if !home.is_empty() {
+            return PathBuf::from(home).join(".local/share/kitline/backups");
+        }
+    }
+    PathBuf::from(".local/share/kitline/backups")
+}
+
+fn configured_backup_dir(override_dir: Option<&Path>) -> PathBuf {
+    match override_dir {
+        Some(dir) => dir.to_path_buf(),
+        None => default_backup_dir(),
+    }
+}
+
+fn sanitize_slug(raw: &str) -> String {
+    let mut slug = String::new();
+    for c in raw.chars() {
+        if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
+            slug.push(c);
+        } else {
+            slug.push('_');
+        }
+    }
+    if slug.len() > 80 {
+        slug.truncate(80);
+    }
+    if slug.is_empty() || slug == "." || slug == ".." {
+        "repo".to_string()
+    } else {
+        slug
+    }
+}
+
+fn repo_slug(repo: &Path) -> String {
+    let name = repo.file_name().and_then(|s| s.to_str()).unwrap_or("repo");
+    sanitize_slug(name)
+}
+
+fn utc_stamp() -> String {
+    let dur = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let (y, m, d, hh, mm, ss) = utc_ymdhms(dur.as_secs());
+    format!(
+        "{y:04}{m:02}{d:02}T{hh:02}{mm:02}{ss:02}{:03}Z",
+        dur.subsec_millis()
+    )
+}
+
+fn utc_ymdhms(secs: u64) -> (i64, u32, u32, u64, u64, u64) {
+    let days = (secs / 86_400) as i64;
+    let tod = secs % 86_400;
+    let (y, m, d) = civil_from_days(days);
+    let hh = tod / 3600;
+    let mm = (tod % 3600) / 60;
+    let ss = tod % 60;
+    (y, m, d, hh, mm, ss)
+}
+
+/// Howard Hinnant's `civil_from_days`. `days` is days since 1970-01-01.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+    (year, month as u32, d as u32)
+}
+
+fn managed_backup_paths(
+    root: &Path,
     repo: &Path,
+    plan_path: &Path,
+) -> Result<(PathBuf, PathBuf), String> {
+    let dir = root.join(repo_slug(repo));
+    let stem = plan_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("plan");
+    let stem = sanitize_slug(stem);
+    let stamp = utc_stamp();
+    for n in 0..1000 {
+        let suffix = if n == 0 {
+            String::new()
+        } else {
+            format!("-{n}")
+        };
+        let base = format!("{stamp}-{stem}{suffix}.prune-backup");
+        let manifest = dir.join(format!("{base}.tsv"));
+        let bundle = dir.join(format!("{base}.bundle"));
+        if !manifest.exists() && !bundle.exists() {
+            return Ok((bundle, manifest));
+        }
+    }
+    Err("backup path collision".into())
+}
+
+fn ensure_parent(path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+    }
+    Ok(())
+}
+
+fn pick_ref_name(pick: &PrunePick<'_>) -> Result<String, String> {
+    std::str::from_utf8(&pick.full)
+        .map(str::to_string)
+        .map_err(|_| format!("DROP ref is not utf-8: {}", escape_cell(&pick.full)))
+}
+
+fn commits_outside(repo: &Path, refs: &[String], trunk: &str) -> Result<u64, String> {
+    if refs.is_empty() {
+        return Ok(0);
+    }
+    let mut owned = Vec::with_capacity(refs.len() + 3);
+    owned.push("rev-list".to_string());
+    owned.push("--count".to_string());
+    owned.extend(refs.iter().cloned());
+    owned.push(format!("^{trunk}"));
+    let args: Vec<&str> = owned.iter().map(String::as_str).collect();
+    let out = git_bytes(repo, &args)?;
+    if out.status != 0 {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("rev-list count failed: {}", err.trim()));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.trim()
+        .parse::<u64>()
+        .map_err(|e| format!("rev-list count: {e}"))
+}
+
+fn plan_backup(
+    repo: &Path,
+    trunk_sha: &str,
     picks: &[PrunePick<'_>],
-    bundle_path: &Path,
-    manifest_path: &Path,
-) -> Result<(), String> {
-    if let Some(parent) = bundle_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    choice: BundleChoice,
+) -> Result<PlannedBackup, String> {
+    let mut all_refs = Vec::with_capacity(picks.len());
+    for pick in picks {
+        all_refs.push(pick_ref_name(pick)?);
+    }
+    if choice == BundleChoice::None {
+        return Ok(PlannedBackup {
+            mode: BackupMode::ManifestOnly,
+            revs: Vec::new(),
+        });
+    }
+    if choice == BundleChoice::Full {
+        return Ok(PlannedBackup {
+            mode: BackupMode::Full,
+            revs: all_refs,
+        });
+    }
+    if trunk_sha.is_empty() {
+        return Err("plan is missing trunk_sha; pass --full-bundle or --no-bundle".into());
+    }
+    let mut outside = Vec::new();
+    for (pick, name) in picks.iter().zip(all_refs.iter()) {
+        if !gitutil::is_ancestor(repo, &pick.row.sha, trunk_sha) {
+            outside.push(name.clone());
         }
     }
-    if let Some(parent) = manifest_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
+    if outside.is_empty() {
+        return Ok(PlannedBackup {
+            mode: BackupMode::ManifestOnly,
+            revs: Vec::new(),
+        });
     }
-    let bundle_str = bundle_path
+    let count = commits_outside(repo, &outside, trunk_sha)?;
+    if count == 0 {
+        return Ok(PlannedBackup {
+            mode: BackupMode::ManifestOnly,
+            revs: Vec::new(),
+        });
+    }
+    let mut revs = outside;
+    revs.push(format!("^{trunk_sha}"));
+    Ok(PlannedBackup {
+        mode: BackupMode::Thin,
+        revs,
+    })
+}
+
+fn bundle_create(repo: &Path, dest: &Path, revs: &[String]) -> Result<(), String> {
+    ensure_parent(dest)?;
+    let file_name = dest
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("backup.bundle");
+    let tmp = dest.with_file_name(format!(".{file_name}.partial"));
+    let _ = fs::remove_file(&tmp);
+    let tmp_str = tmp
         .to_str()
         .ok_or_else(|| "bundle path is not utf-8".to_string())?;
-    let mut ref_names = Vec::with_capacity(picks.len());
-    for pick in picks {
-        let name = std::str::from_utf8(&pick.full)
-            .map_err(|_| format!("DROP ref is not utf-8: {}", escape_cell(&pick.full)))?;
-        ref_names.push(name);
-    }
-    let mut bundle_args = vec!["bundle", "create", bundle_str];
-    bundle_args.extend(ref_names.iter().copied());
-    let created = git_bytes(repo, &bundle_args)?;
+    let mut owned = vec![
+        "bundle".to_string(),
+        "create".to_string(),
+        tmp_str.to_string(),
+    ];
+    owned.extend(revs.iter().cloned());
+    let args: Vec<&str> = owned.iter().map(String::as_str).collect();
+    let created = git_bytes(repo, &args)?;
     if created.status != 0 {
+        let _ = fs::remove_file(&tmp);
         let err = String::from_utf8_lossy(&created.stderr);
         return Err(format!("backup bundle create failed: {}", err.trim()));
     }
-    let verified = git_bytes(repo, &["bundle", "verify", bundle_str])?;
+    let verified = git_bytes(repo, &["bundle", "verify", tmp_str])?;
     if verified.status != 0 {
+        let _ = fs::remove_file(&tmp);
         let err = String::from_utf8_lossy(&verified.stderr);
         return Err(format!("backup bundle verify failed: {}", err.trim()));
     }
-    let bundle_sha = sha256_file(bundle_path)?;
-    let mut manifest = String::new();
-    manifest.push_str(&format!("# bundle: {}\n", bundle_path.display()));
-    manifest.push_str(&format!("# bundle_sha256: {bundle_sha}\n"));
-    manifest.push_str("ref\tsha\tgrade\tcheck\n");
+    if let Err(err) = fs::rename(&tmp, dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("backup bundle rename: {err}"));
+    }
+    Ok(())
+}
+
+fn manifest_table(picks: &[PrunePick<'_>]) -> String {
+    let mut table = String::from("ref\tsha\tgrade\tcheck\n");
     for pick in picks {
-        manifest.push_str(&format!(
+        table.push_str(&format!(
             "{}\t{}\t{}\t{}\n",
             escape_cell(&pick.row.branch),
             pick.row.sha,
@@ -1360,7 +1649,67 @@ fn write_prune_backup(
             pick.row.check
         ));
     }
-    write_text(manifest_path, &manifest)
+    table
+}
+
+fn write_prune_backup(
+    repo: &Path,
+    trunk_sha: &str,
+    picks: &[PrunePick<'_>],
+    bundle_path: &Path,
+    manifest_path: &Path,
+    planned: &PlannedBackup,
+) -> Result<(), String> {
+    ensure_parent(manifest_path)?;
+    let mut manifest = String::new();
+    if planned.mode == BackupMode::ManifestOnly {
+        manifest.push_str("# bundle: none\n");
+        manifest.push_str("# bundle_mode: manifest-only\n");
+        manifest.push_str(&format!("# trunk_sha: {trunk_sha}\n"));
+    } else {
+        bundle_create(repo, bundle_path, &planned.revs)?;
+        let bundle_sha = sha256_file(bundle_path)?;
+        let bundle_bytes = fs::metadata(bundle_path)
+            .map_err(|e| format!("stat {}: {e}", bundle_path.display()))?
+            .len();
+        manifest.push_str(&format!("# bundle: {}\n", bundle_path.display()));
+        if planned.mode == BackupMode::Thin {
+            manifest.push_str("# bundle_mode: thin\n");
+            manifest.push_str(&format!("# bundle_base: {trunk_sha}\n"));
+        } else {
+            manifest.push_str("# bundle_mode: full\n");
+        }
+        manifest.push_str(&format!("# bundle_sha256: {bundle_sha}\n"));
+        manifest.push_str(&format!("# bundle_bytes: {bundle_bytes}\n"));
+        manifest.push_str(&format!("# trunk_sha: {trunk_sha}\n"));
+    }
+    manifest.push_str(&manifest_table(picks));
+    if let Err(err) = write_text(manifest_path, &manifest) {
+        if planned.mode != BackupMode::ManifestOnly {
+            let _ = fs::remove_file(bundle_path);
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn backup_label(mode: BackupMode, bundle_path: &Path) -> String {
+    if mode == BackupMode::ManifestOnly {
+        "none".to_string()
+    } else {
+        bundle_path.display().to_string()
+    }
+}
+
+fn mode_line(mode: BackupMode, bundle_path: &Path, trunk_sha: &str) -> String {
+    match mode {
+        BackupMode::ManifestOnly => "backup bundle: none (manifest-only)".to_string(),
+        BackupMode::Thin => format!(
+            "backup bundle: {} (thin {trunk_sha})",
+            bundle_path.display()
+        ),
+        BackupMode::Full => format!("backup bundle: {} (full)", bundle_path.display()),
+    }
 }
 
 fn push_delete_chunk(repo: &Path, remote: &str, picks: &[PrunePick<'_>]) -> Result<(), String> {
@@ -1453,17 +1802,33 @@ fn prune_drops(cli: &PruneCli) -> Result<(), String> {
             ));
         }
     }
-    let (default_bundle, default_manifest) = default_backup_paths(&cli.plan);
-    let bundle_path = cli.bundle.clone().unwrap_or(default_bundle);
-    let manifest_path = cli.manifest.clone().unwrap_or(default_manifest);
+    let explicit = cli.bundle.is_some() || cli.manifest.is_some();
+    let backup_root = configured_backup_dir(cli.backup_dir.as_deref());
+    let (bundle_path, manifest_path) = if explicit {
+        let (default_bundle, default_manifest) = default_backup_paths(&cli.plan);
+        (
+            cli.bundle.clone().unwrap_or(default_bundle),
+            cli.manifest.clone().unwrap_or(default_manifest),
+        )
+    } else {
+        managed_backup_paths(&backup_root, &plan.repo, &cli.plan)?
+    };
+    let planned = plan_backup(&plan.repo, &plan.trunk_sha, &picks, bundle_choice(cli))?;
 
     if !cli.apply {
-        print_prune_dry_run(&plan, cli, &picks, &bundle_path, &manifest_path);
+        print_prune_dry_run(&plan, cli, &picks, &bundle_path, &manifest_path, &planned);
         return Ok(());
     }
 
     // Backup covers only the rows this prune will delete.
-    write_prune_backup(&plan.repo, &picks, &bundle_path, &manifest_path)?;
+    write_prune_backup(
+        &plan.repo,
+        &plan.trunk_sha,
+        &picks,
+        &bundle_path,
+        &manifest_path,
+        &planned,
+    )?;
     if let Some(remote) = &cli.remote {
         let width = chunk_width(cli.chunk, picks.len());
         for batch in picks.chunks(width) {
@@ -1473,12 +1838,625 @@ fn prune_drops(cli: &PruneCli) -> Result<(), String> {
         delete_local_refs(&plan.repo, &picks)?;
     }
 
+    sweep_managed_backups(cli, explicit, &manifest_path, &bundle_path, &backup_root);
+
     println!(
         "pruned {} DROP heads (backup: {}, manifest: {})",
         picks.len(),
-        bundle_path.display(),
+        backup_label(planned.mode, &bundle_path),
         manifest_path.display()
     );
+    Ok(())
+}
+
+struct RetentionPolicy {
+    max_age_days: u64,
+    max_mb: u64,
+    keep: usize,
+    all: bool,
+}
+
+struct BackupItem {
+    label: String,
+    paths: Vec<PathBuf>,
+    bytes: u64,
+    mtime: SystemTime,
+}
+
+struct RetentionOutcome {
+    kept: usize,
+    removed: usize,
+    freed: u64,
+}
+
+impl RetentionOutcome {
+    fn line(&self, verb: &str) -> String {
+        format!(
+            "backups: kept {}, {verb} {}, freed {} bytes",
+            self.kept, self.removed, self.freed
+        )
+    }
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn abs_norm(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    if path.is_absolute() {
+        normalize_path(path)
+    } else {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        normalize_path(&cwd.join(path))
+    }
+}
+
+fn path_within(path: &Path, root: &Path) -> bool {
+    let path = abs_norm(path);
+    let root = abs_norm(root);
+    path == root || path.starts_with(&root)
+}
+
+fn paths_match(left: &Path, right: &Path) -> bool {
+    if left == right {
+        return true;
+    }
+    match (fs::canonicalize(left), fs::canonicalize(right)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn retention_scan_root(explicit: bool, manifest: &Path, backup_root: &Path) -> Option<PathBuf> {
+    if !explicit {
+        return Some(backup_root.to_path_buf());
+    }
+    let parent = manifest
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    path_within(parent, backup_root).then(|| parent.to_path_buf())
+}
+
+fn walk_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&current) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_symlink() {
+                continue;
+            }
+            if kind.is_dir() {
+                stack.push(entry.path());
+            } else if kind.is_file() {
+                out.push(entry.path());
+            }
+        }
+    }
+}
+
+fn file_bytes(path: &Path) -> u64 {
+    fs::metadata(path).map(|meta| meta.len()).unwrap_or(0)
+}
+
+fn file_mtime(path: &Path) -> SystemTime {
+    fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .unwrap_or(UNIX_EPOCH)
+}
+
+struct BackupParts {
+    bundle: Option<PathBuf>,
+    tsv: Option<PathBuf>,
+}
+
+fn backup_key(path: &Path) -> Option<(PathBuf, bool)> {
+    let name = path.file_name()?.to_str()?;
+    let parent = path.parent().unwrap_or_else(|| Path::new(""));
+    if let Some(stem) = name.strip_suffix(".prune-backup.tsv") {
+        return Some((parent.join(format!("{stem}.prune-backup")), false));
+    }
+    if let Some(stem) = name.strip_suffix(".prune-backup.bundle") {
+        return Some((parent.join(format!("{stem}.prune-backup")), true));
+    }
+    if let Some(stem) = name.strip_suffix(".bundle") {
+        return Some((parent.join(stem), true));
+    }
+    if let Some(stem) = name.strip_suffix(".tsv") {
+        return Some((parent.join(stem), false));
+    }
+    None
+}
+
+fn scan_backups(root: &Path) -> Vec<BackupItem> {
+    if !root.exists() {
+        return Vec::new();
+    }
+    let mut files = Vec::new();
+    walk_files(root, &mut files);
+    let mut grouped: std::collections::BTreeMap<PathBuf, BackupParts> =
+        std::collections::BTreeMap::new();
+    for path in files {
+        let Some((key, is_bundle)) = backup_key(&path) else {
+            continue;
+        };
+        let entry = grouped.entry(key).or_insert(BackupParts {
+            bundle: None,
+            tsv: None,
+        });
+        if is_bundle {
+            entry.bundle = Some(path);
+        } else {
+            entry.tsv = Some(path);
+        }
+    }
+    let mut items = Vec::new();
+    for (key, parts) in grouped {
+        let prune_named = key
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.ends_with(".prune-backup"));
+        let paired = parts.bundle.is_some() && parts.tsv.is_some();
+        if !paired && !prune_named {
+            continue;
+        }
+        if parts.bundle.is_none() && parts.tsv.is_none() {
+            continue;
+        }
+        let mut paths = Vec::new();
+        if let Some(bundle) = parts.bundle {
+            paths.push(bundle);
+        }
+        if let Some(tsv) = parts.tsv {
+            paths.push(tsv);
+        }
+        let bytes = paths.iter().map(|path| file_bytes(path)).sum();
+        let mtime = paths
+            .iter()
+            .map(|path| file_mtime(path))
+            .max()
+            .unwrap_or(UNIX_EPOCH);
+        items.push(BackupItem {
+            label: key.display().to_string(),
+            paths,
+            bytes,
+            mtime,
+        });
+    }
+    items
+}
+
+fn item_protected(item: &BackupItem, protect: &[PathBuf]) -> bool {
+    item.paths
+        .iter()
+        .any(|path| protect.iter().any(|kept| paths_match(path, kept)))
+}
+
+fn select_removals(
+    items: &[BackupItem],
+    policy: &RetentionPolicy,
+    protect: &[PathBuf],
+) -> Vec<usize> {
+    if policy.all {
+        return items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| !item_protected(item, protect))
+            .map(|(index, _)| index)
+            .collect();
+    }
+    let max_age = Duration::from_secs(policy.max_age_days.saturating_mul(86_400));
+    let now = SystemTime::now();
+    let mut newest_first: Vec<usize> = (0..items.len()).collect();
+    newest_first.sort_by(|&left, &right| {
+        items[right]
+            .mtime
+            .cmp(&items[left].mtime)
+            .then_with(|| items[left].label.cmp(&items[right].label))
+    });
+    let mut remove = Vec::new();
+    let mut survivors = Vec::new();
+    for index in newest_first {
+        if item_protected(&items[index], protect) {
+            survivors.push(index);
+            continue;
+        }
+        let age = now.duration_since(items[index].mtime).unwrap_or_default();
+        if age > max_age {
+            remove.push(index);
+        } else {
+            survivors.push(index);
+        }
+    }
+    let mut kept_n = 0usize;
+    let mut counted = Vec::new();
+    for index in survivors {
+        if item_protected(&items[index], protect) {
+            counted.push(index);
+            kept_n += 1;
+            continue;
+        }
+        if kept_n >= policy.keep {
+            remove.push(index);
+            continue;
+        }
+        counted.push(index);
+        kept_n += 1;
+    }
+    trim_to_budget(
+        items,
+        counted,
+        policy.max_mb.saturating_mul(1024 * 1024),
+        protect,
+        &mut remove,
+    );
+    remove
+}
+
+fn trim_to_budget(
+    items: &[BackupItem],
+    mut counted: Vec<usize>,
+    limit: u64,
+    protect: &[PathBuf],
+    remove: &mut Vec<usize>,
+) {
+    let mut total: u64 = counted.iter().map(|&index| items[index].bytes).sum();
+    if total <= limit {
+        return;
+    }
+    counted.sort_by(|&left, &right| {
+        items[left]
+            .mtime
+            .cmp(&items[right].mtime)
+            .then_with(|| items[left].label.cmp(&items[right].label))
+    });
+    for index in counted {
+        if total <= limit {
+            break;
+        }
+        if item_protected(&items[index], protect) {
+            continue;
+        }
+        total = total.saturating_sub(items[index].bytes);
+        remove.push(index);
+    }
+}
+
+fn remove_empty_subdirs(start: &Path, preserve: &Path) {
+    fn walk(dir: &Path, preserve: &Path) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_symlink() || !kind.is_dir() {
+                continue;
+            }
+            walk(&entry.path(), preserve);
+        }
+        if dir == preserve {
+            return;
+        }
+        let Ok(mut left) = fs::read_dir(dir) else {
+            return;
+        };
+        if left.next().is_none() {
+            let _ = fs::remove_dir(dir);
+        }
+    }
+    if start.exists() {
+        walk(start, preserve);
+    }
+}
+
+fn sweep_managed_backups(
+    cli: &PruneCli,
+    explicit: bool,
+    manifest_path: &Path,
+    bundle_path: &Path,
+    backup_root: &Path,
+) {
+    if cli.no_auto_prune_backups {
+        return;
+    }
+    let Some(scan) = retention_scan_root(explicit, manifest_path, backup_root) else {
+        return;
+    };
+    let policy = RetentionPolicy {
+        max_age_days: cli.keep_backups_days,
+        max_mb: cli.max_backup_mb,
+        keep: cli.keep_backups_count,
+        all: false,
+    };
+    let protected = vec![manifest_path.to_path_buf(), bundle_path.to_path_buf()];
+    match retain_backups(&scan, backup_root, &policy, &protected, true) {
+        Ok(outcome) => println!("{}", outcome.line("removed")),
+        Err(err) => eprintln!("triage: backup retention: {err}"),
+    }
+}
+
+fn retain_backups(
+    scan_root: &Path,
+    preserve_root: &Path,
+    policy: &RetentionPolicy,
+    protect: &[PathBuf],
+    delete: bool,
+) -> Result<RetentionOutcome, String> {
+    let items = scan_backups(scan_root);
+    let doomed = select_removals(&items, policy, protect);
+    let mut freed = 0u64;
+    for index in &doomed {
+        freed = freed.saturating_add(items[*index].bytes);
+    }
+    if delete {
+        for index in &doomed {
+            for path in &items[*index].paths {
+                match fs::remove_file(path) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        return Err(format!("remove {}: {err}", path.display()));
+                    }
+                }
+            }
+        }
+        remove_empty_subdirs(scan_root, preserve_root);
+    }
+    Ok(RetentionOutcome {
+        kept: items.len().saturating_sub(doomed.len()),
+        removed: doomed.len(),
+        freed,
+    })
+}
+
+enum ScratchClass {
+    Live { pid: u32 },
+    Dead { pid: u32 },
+    Legacy,
+}
+
+struct ScratchHit {
+    path: PathBuf,
+    class: ScratchClass,
+    bytes: u64,
+    remove: bool,
+}
+
+fn pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    if Path::new("/proc").is_dir() {
+        return Path::new(&format!("/proc/{pid}")).exists();
+    }
+    Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+fn read_pid_file(path: &Path) -> Option<u32> {
+    let text = fs::read_to_string(path).ok()?;
+    let pid = text.trim();
+    if pid.is_empty() {
+        return None;
+    }
+    pid.parse().ok()
+}
+
+fn scratch_prefix(name: &str) -> bool {
+    if name.starts_with("kitline-triage-test-") {
+        return false;
+    }
+    name.starts_with("kitline-triage-") || name.starts_with("kitline-merge-")
+}
+
+fn older_than(path: &Path, age: Duration) -> bool {
+    let modified = file_mtime(path);
+    SystemTime::now()
+        .duration_since(modified)
+        .unwrap_or_default()
+        > age
+}
+
+fn dir_bytes(path: &Path) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_symlink() {
+                continue;
+            }
+            if kind.is_dir() {
+                stack.push(entry.path());
+            } else if kind.is_file() {
+                total = total.saturating_add(file_bytes(&entry.path()));
+            }
+        }
+    }
+    total
+}
+
+fn scratch_hits(all: bool) -> Vec<ScratchHit> {
+    let temp = std::env::temp_dir();
+    let Ok(entries) = fs::read_dir(&temp) else {
+        return Vec::new();
+    };
+    let legacy_age = Duration::from_secs(2 * 60 * 60);
+    let mut hits = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !scratch_prefix(name) {
+            continue;
+        }
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_symlink() || !kind.is_dir() {
+            continue;
+        }
+        let path = entry.path();
+        let (class, remove) = classify_scratch(&path, all, legacy_age);
+        hits.push(ScratchHit {
+            bytes: dir_bytes(&path),
+            path,
+            class,
+            remove,
+        });
+    }
+    hits.sort_by(|left, right| left.path.cmp(&right.path));
+    hits
+}
+
+fn classify_scratch(path: &Path, all: bool, legacy_age: Duration) -> (ScratchClass, bool) {
+    let pid_path = path.join("kitline.pid");
+    let class = if pid_path.is_file() {
+        match read_pid_file(&pid_path) {
+            Some(pid) if pid_alive(pid) => ScratchClass::Live { pid },
+            Some(pid) => ScratchClass::Dead { pid },
+            None => ScratchClass::Legacy,
+        }
+    } else {
+        ScratchClass::Legacy
+    };
+    let remove = match class {
+        ScratchClass::Live { .. } => false,
+        ScratchClass::Dead { .. } => true,
+        ScratchClass::Legacy => all || older_than(path, legacy_age),
+    };
+    (class, remove)
+}
+
+fn sweep_stale_scratch(all: bool) {
+    for hit in scratch_hits(all) {
+        if !hit.remove {
+            continue;
+        }
+        let _ = fs::remove_dir_all(&hit.path);
+    }
+}
+
+fn scratch_class_line(hit: &ScratchHit) -> String {
+    let state = match hit.class {
+        ScratchClass::Live { pid } => format!("live pid {pid}"),
+        ScratchClass::Dead { pid } => format!("dead pid {pid}"),
+        ScratchClass::Legacy => "legacy".to_string(),
+    };
+    format!("scratch: {state} {}", hit.path.display())
+}
+
+fn delete_scratch(hits: &[ScratchHit]) -> Result<(usize, u64), String> {
+    let mut removed = 0usize;
+    let mut freed = 0u64;
+    for hit in hits {
+        if !hit.remove {
+            continue;
+        }
+        match fs::remove_dir_all(&hit.path) {
+            Ok(()) => {
+                removed += 1;
+                freed = freed.saturating_add(hit.bytes);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(format!("remove {}: {err}", hit.path.display())),
+        }
+    }
+    Ok((removed, freed))
+}
+
+fn count_line(noun: &str, count: usize) -> String {
+    if count == 1 {
+        format!("1 {noun}")
+    } else {
+        format!("{count} {noun}s")
+    }
+}
+
+fn triage_backups(cli: &BackupsCli) -> Result<(), String> {
+    if cli.apply && !cli.prune {
+        return Err("--apply requires --prune".into());
+    }
+    let dir = configured_backup_dir(cli.dir.as_deref());
+    let policy = RetentionPolicy {
+        max_age_days: cli.max_age,
+        max_mb: cli.max_mb,
+        keep: cli.keep,
+        all: cli.all && cli.prune,
+    };
+    let items = scan_backups(&dir);
+    let total: u64 = items.iter().map(|item| item.bytes).sum();
+    if !cli.prune {
+        println!(
+            "backups: {} items, {total} bytes in {}",
+            items.len(),
+            dir.display()
+        );
+        for item in &items {
+            println!("  {}  {}", item.bytes, item.paths[0].display());
+        }
+        if cli.include_scratch {
+            for hit in scratch_hits(false) {
+                println!("{}", scratch_class_line(&hit));
+            }
+        }
+        return Ok(());
+    }
+    let outcome = retain_backups(&dir, &dir, &policy, &[], cli.apply)?;
+    let verb = if cli.apply { "removed" } else { "would remove" };
+    println!("{}", outcome.line(verb));
+    if cli.include_scratch {
+        let hits = scratch_hits(cli.all);
+        let selected: Vec<&ScratchHit> = hits.iter().filter(|hit| hit.remove).collect();
+        let scratch_bytes: u64 = selected.iter().map(|hit| hit.bytes).sum();
+        if cli.apply {
+            let (removed, freed) = delete_scratch(&hits)?;
+            println!(
+                "scratch: removed {}, freed {freed} bytes",
+                count_line("dir", removed)
+            );
+        } else {
+            println!(
+                "scratch: would remove {}, freeing {scratch_bytes} bytes",
+                count_line("dir", selected.len())
+            );
+            for hit in selected {
+                println!("  {}", hit.path.display());
+            }
+        }
+    }
     Ok(())
 }
 
@@ -3731,6 +4709,26 @@ struct WorkerObjects {
     dirs: Vec<PathBuf>,
 }
 
+struct MergeSlotCleanup {
+    dirs: Vec<PathBuf>,
+}
+
+impl Drop for MergeSlotCleanup {
+    fn drop(&mut self) {
+        for objects in &self.dirs {
+            let Some(slot) = objects.parent() else {
+                continue;
+            };
+            let Some(name) = slot.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.starts_with("merge-") {
+                let _ = fs::remove_dir_all(slot);
+            }
+        }
+    }
+}
+
 fn worker_object_dirs(
     repo: &Path,
     scratch_objects: Option<&Path>,
@@ -3763,6 +4761,11 @@ fn merge_parallel(
     merge_drivers: &[String],
 ) -> Result<HashMap<String, Merge>, String> {
     let slots = worker_object_dirs(repo, scratch_objects, jobs)?;
+    // Drop the per-worker object dirs as soon as the joins finish, including
+    // on an error path. The parent scratch, when the caller owns one, stays.
+    let _slot_cleanup = MergeSlotCleanup {
+        dirs: slots.dirs.clone(),
+    };
     let mut chunks: Vec<Vec<&str>> = vec![Vec::new(); jobs];
     for (i, sha) in wanted.iter().enumerate() {
         chunks[i % jobs].push(sha.as_str());
@@ -4030,6 +5033,11 @@ fn scratch_dir() -> Result<Scratch, String> {
         .prefix("kitline-triage-")
         .tempdir()
         .map_err(|e| e.to_string())?;
+    fs::write(
+        dir.path().join("kitline.pid"),
+        format!("{}\n", std::process::id()),
+    )
+    .map_err(|e| format!("kitline.pid: {e}"))?;
     Ok(Scratch { dir, cleanup: None })
 }
 
