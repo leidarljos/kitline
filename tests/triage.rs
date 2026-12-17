@@ -1604,6 +1604,130 @@ fn without_drop_held_a_stack_keeps_its_parent_but_twins_still_merge() {
     assert_eq!(section("child-copy"), "DROP", "{text}");
 }
 
+/// `fork/feat` sorts before `origin/feat`, but the primary remote keeps the tip.
+#[test]
+fn same_tip_on_secondary_remote_does_not_drop_primary_remote() {
+    let root = tmp();
+    let repo = root.join("repo");
+    init_empty(&repo);
+    commit_file(&repo, "root.txt", "root\n", &["root"]);
+    git(&repo, &["checkout", "-q", "-b", "feat"]);
+    commit_file(
+        &repo,
+        "feat.txt",
+        "feat\n",
+        &["work published on two remotes"],
+    );
+    let tip = git(&repo, &["rev-parse", "HEAD"]);
+    git(&repo, &["checkout", "-q", "main"]);
+    git(&repo, &["branch", "-D", "feat"]);
+    git(&repo, &["update-ref", "refs/remotes/origin/feat", &tip]);
+    git(&repo, &["update-ref", "refs/remotes/fork/feat", &tip]);
+
+    let plan = root.join("plan.org");
+    let ran = Command::new(env!("CARGO_BIN_EXE_kitline"))
+        .args([
+            "triage",
+            repo.to_str().unwrap(),
+            "--trunk",
+            "main",
+            "--remote",
+            "origin",
+            "--out",
+            plan.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        ran.status.code(),
+        Some(0),
+        "stderr {}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    let text = fs::read_to_string(&plan).unwrap();
+    let parsed = parse(&text);
+    let section = |name: &str| parsed.section.get(name).cloned().unwrap_or_default();
+    let field = |name: &str, key: &str| parsed.rows[name].get(key).cloned().unwrap_or_default();
+    assert_ne!(section("refs/remotes/origin/feat"), "DROP", "{text}");
+    assert_eq!(section("refs/remotes/fork/feat"), "DROP", "{text}");
+    assert!(
+        field("refs/remotes/fork/feat", "evidence").starts_with("same tip as origin/feat "),
+        "{text}"
+    );
+
+    let verified = Command::new(env!("CARGO_BIN_EXE_kitline"))
+        .args(["triage", "verify", plan.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(
+        verified.status.code(),
+        Some(0),
+        "stderr {}",
+        String::from_utf8_lossy(&verified.stderr)
+    );
+}
+
+/// `--drop-held` must not treat a secondary remote as the holder of the primary.
+#[test]
+fn drop_held_secondary_remote_does_not_drop_primary_remote() {
+    let root = tmp();
+    let repo = root.join("repo");
+    init_empty(&repo);
+    commit_file(&repo, "root.txt", "root\n", &["root"]);
+    let base = git(&repo, &["rev-parse", "HEAD"]);
+    git(&repo, &["checkout", "-q", "-b", "parent", &base]);
+    commit_file(&repo, "p.txt", "p\n", &["first step of a stack"]);
+    let parent = git(&repo, &["rev-parse", "HEAD"]);
+    git(&repo, &["checkout", "-q", "-b", "child"]);
+    commit_file(&repo, "c.txt", "c\n", &["second step of a stack"]);
+    let child = git(&repo, &["rev-parse", "HEAD"]);
+    git(&repo, &["checkout", "-q", "main"]);
+    git(&repo, &["branch", "-D", "child"]);
+    git(&repo, &["branch", "-D", "parent"]);
+    git(
+        &repo,
+        &["update-ref", "refs/remotes/origin/parent", &parent],
+    );
+    git(&repo, &["update-ref", "refs/remotes/fork/child", &child]);
+
+    let plan = root.join("plan.org");
+    let ran = Command::new(env!("CARGO_BIN_EXE_kitline"))
+        .args([
+            "triage",
+            repo.to_str().unwrap(),
+            "--trunk",
+            "main",
+            "--remote",
+            "origin",
+            "--drop-held",
+            "--out",
+            plan.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        ran.status.code(),
+        Some(0),
+        "stderr {}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    let text = fs::read_to_string(&plan).unwrap();
+    let parsed = parse(&text);
+    let section = |name: &str| parsed.section.get(name).cloned().unwrap_or_default();
+    let field = |name: &str, key: &str| parsed.rows[name].get(key).cloned().unwrap_or_default();
+    assert_ne!(section("refs/remotes/origin/parent"), "DROP", "{text}");
+    assert_ne!(
+        field("refs/remotes/origin/parent", "grade"),
+        "contained",
+        "{text}"
+    );
+    assert!(
+        !field("refs/remotes/origin/parent", "evidence").contains("fork/"),
+        "{text}"
+    );
+    assert_ne!(section("refs/remotes/fork/child"), "DROP", "{text}");
+}
+
 fn section_lines(text: &str, title: &str) -> Vec<String> {
     let mut on = false;
     let mut out = Vec::new();

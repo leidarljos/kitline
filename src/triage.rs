@@ -380,7 +380,9 @@ struct TriageCli {
     exclude: Vec<String>,
     /// Also drop a head whose tip another head contains. Off by default, so a
     /// stack keeps its parent as a landing step; on for pruning a pile of
-    /// copies. Two heads at one tip always lose the later name.
+    /// copies. Two heads at one tip lose the later name in one ref class
+    /// (local, then the primary remote, then any other remote). Another
+    /// remote never drops a local head or the primary remote.
     #[arg(long = "drop-held")]
     drop_held: bool,
     /// Emit the TriagePlan as a Cap'n Proto message on stdout (still writes --out).
@@ -444,7 +446,8 @@ struct CheckCli {
     /// `refs/remotes/origin/*`). Any other pattern matches the short name.
     #[arg(long = "exclude")]
     exclude: Vec<String>,
-    /// Also drop a head whose tip another head contains.
+    /// Also drop a head whose tip another eligible head contains. A secondary
+    /// remote never drops a local head or the primary remote.
     #[arg(long = "drop-held")]
     drop_held: bool,
     /// Local path or URL.
@@ -790,7 +793,14 @@ fn plan(cli: &TriageCli) -> Result<(), String> {
     };
     let mut partial = PartialPlan::create(&cli.out)?;
     let mut rows = classify_heads(&ctx, &heads, &cli.keep, &patches, Some(&mut partial))?;
-    drop_contained(&work_repo, &heads, &trunk_ref, cli.drop_held, &mut rows)?;
+    drop_contained(
+        &work_repo,
+        &heads,
+        &trunk_ref,
+        &cli.remote,
+        cli.drop_held,
+        &mut rows,
+    )?;
     let mut patches = patches.into_inner();
     let land = land_plan(&work_repo, &rows, &mut patches)?;
     let mut text = render(
@@ -967,7 +977,7 @@ fn verify(path: &Path) -> Result<(), String> {
         // Grade uses the live tip. The sha cell has to name that tip too.
         let live = live_sha(&work_repo, &full)?;
         let holds = if row.check == "contained" {
-            contained_by(&work_repo, &heads, &trunk_ref, &full, &live)?.is_some()
+            contained_by(&work_repo, &heads, &trunk_ref, &plan.remote, &full, &live)?.is_some()
         } else {
             check_holds(&ctx, &live, &row.check, &patches)?
         };
@@ -1034,7 +1044,14 @@ fn check_policy(cli: &CheckCli) -> Result<(), String> {
     };
     let patches = PatchStore::new();
     let mut rows = classify_heads(&ctx, &heads, &cli.keep, &patches, None)?;
-    drop_contained(&work_repo, &heads, &trunk_ref, cli.drop_held, &mut rows)?;
+    drop_contained(
+        &work_repo,
+        &heads,
+        &trunk_ref,
+        &cli.remote,
+        cli.drop_held,
+        &mut rows,
+    )?;
 
     let mut violations = Vec::new();
     for pat in &cli.keep {
@@ -1466,15 +1483,18 @@ fn prune_drops(cli: &PruneCli) -> Result<(), String> {
 }
 
 /// Drop a head that another selected head already holds, so a pile of
-/// branches loses the names that add nothing. Two heads at one tip always
-/// lose the name that sorts later (`same tip as`), so one of them stays.
-/// With `strict` (`--drop-held`), a head whose tip another head's tip has as
-/// an ancestor drops too (`contained in`); without it a stack keeps its parent. The trunk does not count as a holder: a head
-/// the trunk holds is already `ancestor`. Kept and dropped rows are left.
+/// branches loses the names that add nothing. Two heads at one tip lose the
+/// later name within one ref class (`same tip as`): a local head, then the
+/// primary remote, then any other remote. A secondary remote never drops a
+/// local head or a primary-remote head. With `strict` (`--drop-held`), a head
+/// whose tip another eligible head contains drops too (`contained in`);
+/// without it a stack keeps its parent. The trunk does not count as a holder:
+/// a head the trunk holds is already `ancestor`. Kept and dropped rows are left.
 fn drop_contained(
     repo: &Path,
     heads: &[Head],
     trunk_ref: &[u8],
+    primary_remote: &str,
     strict: bool,
     rows: &mut [Row],
 ) -> Result<(), String> {
@@ -1487,7 +1507,15 @@ fn drop_contained(
         if short_of(&row.branch) == trunk_short.as_slice() {
             continue;
         }
-        let Some(other) = contained_by(repo, heads, trunk_ref, &row.branch, &row.sha)? else {
+        let Some(other) = contained_by(
+            repo,
+            heads,
+            trunk_ref,
+            primary_remote,
+            &row.branch,
+            &row.sha,
+        )?
+        else {
             continue;
         };
         if other.sha != row.sha && !strict {
@@ -1503,7 +1531,7 @@ fn drop_contained(
         row.check = "contained".to_string();
         row.evidence = format!(
             "{kind} {} {}",
-            escape_cell(short_of(&other.name)),
+            escape_cell(holder_label(&other.name)),
             other.sha
         );
         row.reason = "held by another head".to_string();
@@ -1511,13 +1539,67 @@ fn drop_contained(
     Ok(())
 }
 
-/// The selected head that holds `sha`, other than `name` and the trunk: a
-/// head whose tip strictly contains it first, else a head at the same tip
-/// whose name sorts first. One `for-each-ref --contains` per call.
+/// Local heads outrank `--remote`. Every other remote ranks last, so `fork`
+/// cannot beat `origin` just because its name sorts first.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum RefClass {
+    Local,
+    Primary,
+    Secondary,
+}
+
+fn ref_class(name: &[u8], primary_remote: &str) -> RefClass {
+    if name.starts_with(b"refs/heads/") {
+        return RefClass::Local;
+    }
+    let Some(rest) = name.strip_prefix(b"refs/remotes/") else {
+        return RefClass::Secondary;
+    };
+    let remote = primary_remote.as_bytes();
+    if !remote.is_empty()
+        && rest.len() > remote.len()
+        && rest.starts_with(remote)
+        && rest[remote.len()] == b'/'
+    {
+        RefClass::Primary
+    } else {
+        RefClass::Secondary
+    }
+}
+
+/// `keeper` wins a same-tip tie against `other`.
+fn same_tip_beats(keeper: &[u8], other: &[u8], primary_remote: &str) -> bool {
+    let keeper_class = ref_class(keeper, primary_remote);
+    let other_class = ref_class(other, primary_remote);
+    keeper_class < other_class || (keeper_class == other_class && keeper < other)
+}
+
+/// A secondary remote must not drop a local head or the primary remote.
+fn holder_may_drop(holder: &[u8], name: &[u8], primary_remote: &str) -> bool {
+    ref_class(holder, primary_remote) != RefClass::Secondary
+        || ref_class(name, primary_remote) == RefClass::Secondary
+}
+
+/// `refs/remotes/<remote>/<branch>` is cited as `<remote>/<branch>`. A local
+/// head keeps the short branch name (`twin-a`, `child`).
+fn holder_label(name: &[u8]) -> &[u8] {
+    if let Some(rest) = name.strip_prefix(b"refs/remotes/") {
+        if rest.contains(&b'/') {
+            return rest;
+        }
+    }
+    short_of(name)
+}
+
+/// The selected head that holds `sha`, other than `name` and the trunk: an
+/// eligible head whose tip strictly contains it first, else the best same-tip
+/// head. Same-tip order is ref class, then name. One `for-each-ref --contains`
+/// per call.
 fn contained_by<'h>(
     repo: &Path,
     heads: &'h [Head],
     trunk_ref: &[u8],
+    primary_remote: &str,
     name: &[u8],
     sha: &str,
 ) -> Result<Option<&'h Head>, String> {
@@ -1539,10 +1621,16 @@ fn contained_by<'h>(
         {
             continue;
         }
+        if !holder_may_drop(&other.name, name, primary_remote) {
+            continue;
+        }
         if other.sha != sha {
             return Ok(Some(other));
         }
-        if other.name.as_slice() < name && same.is_none() {
+        let beats_current = same
+            .map(|cur| same_tip_beats(&other.name, &cur.name, primary_remote))
+            .unwrap_or(true);
+        if beats_current && same_tip_beats(&other.name, name, primary_remote) {
             same = Some(other);
         }
     }
