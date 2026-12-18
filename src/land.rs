@@ -6,7 +6,9 @@
 //! branch-pinned answer whose file no longer conflicts, is `STALE-ANSWER`
 //! and is not applied. The commit is accepted only when `HEAD` moves and
 //! repo hooks were allowed to run. With `--push`, the remote tip has to
-//! equal that commit before the local trunk moves.
+//! equal that commit before the local trunk moves. If that push landed and
+//! the local trunk cannot move, the recorded trunk stays put and later
+//! branches are not attempted.
 
 use clap::Parser;
 use kitline_core::gitenv;
@@ -153,7 +155,15 @@ struct AnswerEntry {
     file: String,
     ours_sha256: String,
     theirs_sha256: String,
-    resolution: String,
+    /// Replacement bytes. Required when `delete` is false: an empty string
+    /// writes an empty file, and an omitted or mistyped field is refused.
+    /// A modify/delete conflict uses `delete` instead and may omit this.
+    #[serde(default)]
+    resolution: Option<String>,
+    /// Remove the path. Set for a modify/delete conflict that should stay
+    /// deleted. Rejected together with a non-empty `resolution`.
+    #[serde(default)]
+    delete: bool,
 }
 
 struct LiveHunk {
@@ -179,9 +189,15 @@ enum FilePlan {
     Whole {
         rel: String,
         resolution: String,
+        delete: bool,
         ours: String,
         theirs: String,
     },
+}
+
+struct Picked {
+    resolution: String,
+    delete: bool,
 }
 
 struct Hooks {
@@ -224,7 +240,9 @@ struct Ctx<'a> {
     check_cmd: Option<String>,
     timeout: Duration,
     push: bool,
-    stop_on_error: bool,
+    /// Set when a pushed commit cannot be copied onto the local trunk.
+    /// Later branches would record that commit as landed when it is not.
+    halt: bool,
     hooks: &'a Hooks,
     baseline: Option<Baseline>,
     scratch: PathBuf,
@@ -315,7 +333,7 @@ fn run(cli: &LandCli) -> Result<i32, String> {
         check_cmd: cli.check_cmd.clone(),
         timeout,
         push: cli.push,
-        stop_on_error: cli.stop_on_error,
+        halt: false,
         hooks: &hooks,
         baseline,
         scratch: session.tmp.path().to_path_buf(),
@@ -323,7 +341,7 @@ fn run(cli: &LandCli) -> Result<i32, String> {
     let mut rows = Vec::new();
     for branch in &branches {
         let row = land_one(&mut ctx, &session.wt, branch);
-        let stop = cli.stop_on_error && !row.verdict.ok();
+        let stop = ctx.halt || (cli.stop_on_error && !row.verdict.ok());
         if !row.verdict.ok() {
             eprintln!(
                 "land: {}: {} {}",
@@ -375,6 +393,14 @@ fn load_answers(path: &Path) -> Result<Vec<AnswerEntry>, String> {
         return Ok(Vec::new());
     }
     let parsed: AnswersFile = toml::from_str(&text).map_err(|e| format!("answers: {e}"))?;
+    for entry in &parsed.answer {
+        if !entry.delete && entry.resolution.is_none() {
+            return Err(format!(
+                "answers: {}: resolution is required unless delete = true",
+                entry.file
+            ));
+        }
+    }
     Ok(parsed.answer)
 }
 
@@ -531,12 +557,21 @@ fn land_one(ctx: &mut Ctx<'_>, wt: &Path, branch: &str) -> Row {
         let _ = reset_worktree(wt, &ctx.trunk_sha);
         return stopped;
     }
-    let _ = plain_git(wt, &["add", "-A"]);
+    let added = plain_git(wt, &["add", "-A"]);
+    if added.status != 0 {
+        let _ = reset_worktree(wt, &ctx.trunk_sha);
+        return row(
+            branch,
+            Verdict::Unresolved,
+            "",
+            format!("git add: {}", first_line(&added.stderr, &added.stdout)),
+        );
+    }
     if staged_empty(wt) {
         let _ = reset_worktree(wt, &ctx.trunk_sha);
         return row(branch, Verdict::NotUseful, "", "empty diff");
     }
-    if let Some(stopped) = run_check(ctx, wt, branch) {
+    if let Some(stopped) = run_check(ctx, wt, branch, &sha) {
         let _ = reset_worktree(wt, &ctx.trunk_sha);
         return stopped;
     }
@@ -688,12 +723,23 @@ fn classify_file(
         })
         .collect::<Vec<_>>();
     match match_lives(branch, file, answers, &lives) {
-        Match::Ready(resolutions) => Ok(FilePlan::Text {
-            rel: file.to_string(),
-            original: bytes,
-            spans,
-            resolutions,
-        }),
+        Match::Ready(picked) => {
+            if picked.iter().any(|item| item.delete) {
+                return Err(ClassFail {
+                    detail: format!(
+                        "{file}: delete applies to a modify/delete conflict, not a text hunk"
+                    ),
+                    lives,
+                    stale: false,
+                });
+            }
+            Ok(FilePlan::Text {
+                rel: file.to_string(),
+                original: bytes,
+                spans,
+                resolutions: picked.into_iter().map(|item| item.resolution).collect(),
+            })
+        }
         Match::Failed { detail, stale } => Err(ClassFail {
             detail,
             lives,
@@ -715,12 +761,26 @@ fn classify_binary(
         theirs: sha256_hex(&theirs),
     };
     match match_lives(branch, file, answers, std::slice::from_ref(&live)) {
-        Match::Ready(resolutions) => Ok(FilePlan::Whole {
-            rel: file.to_string(),
-            resolution: resolutions.into_iter().next().unwrap_or_default(),
-            ours: live.ours.clone(),
-            theirs: live.theirs.clone(),
-        }),
+        Match::Ready(mut picked) => {
+            let item = picked.pop().unwrap_or(Picked {
+                resolution: String::new(),
+                delete: false,
+            });
+            if item.delete && !item.resolution.is_empty() {
+                return Err(ClassFail {
+                    detail: format!("{file}: delete answer cannot include a resolution"),
+                    lives: vec![live],
+                    stale: false,
+                });
+            }
+            Ok(FilePlan::Whole {
+                rel: file.to_string(),
+                resolution: item.resolution,
+                delete: item.delete,
+                ours: live.ours,
+                theirs: live.theirs,
+            })
+        }
         Match::Failed { detail, stale } => Err(ClassFail {
             detail,
             lives: vec![live],
@@ -730,7 +790,7 @@ fn classify_binary(
 }
 
 enum Match {
-    Ready(Vec<String>),
+    Ready(Vec<Picked>),
     Failed { detail: String, stale: bool },
 }
 
@@ -752,8 +812,18 @@ fn match_lives(branch: &str, file: &str, answers: &[AnswerEntry], lives: &[LiveH
                 && norm_hash(&ans.theirs_sha256) == live.theirs
         });
         if let Some((idx, ans)) = found {
+            let resolution = ans.resolution.as_deref().unwrap_or("");
+            if ans.delete && !resolution.is_empty() {
+                return Match::Failed {
+                    detail: format!("{file}: delete answer cannot include a resolution"),
+                    stale: false,
+                };
+            }
             used[idx] = true;
-            resolutions.push(ans.resolution.clone());
+            resolutions.push(Picked {
+                resolution: resolution.to_string(),
+                delete: ans.delete,
+            });
         } else {
             missed += 1;
         }
@@ -830,6 +900,11 @@ fn apply_plans(wt: &Path, plans: &[FilePlan]) -> Result<(), String> {
         write_plan(wt, plan)?;
     }
     for plan in plans {
+        if matches!(plan, FilePlan::Whole { delete: true, .. }) {
+            // `git rm` staged the deletion. `git add -- path` fails once the
+            // worktree file is gone, and a later `git add -A` keeps the removal.
+            continue;
+        }
         let rel = plan_rel(plan);
         let added = plain_git(wt, &["add", "--", rel]);
         if added.status != 0 {
@@ -860,8 +935,24 @@ fn write_plan(wt: &Path, plan: &FilePlan) -> Result<(), String> {
             write_rel(wt, rel, &bytes)
         }
         FilePlan::Whole {
-            rel, resolution, ..
+            rel,
+            resolution,
+            delete,
+            ..
         } => {
+            if *delete {
+                if !resolution.is_empty() {
+                    return Err(format!("{rel}: delete answer cannot include a resolution"));
+                }
+                let removed = plain_git(wt, &["--literal-pathspecs", "rm", "-f", "--", rel]);
+                if removed.status != 0 {
+                    return Err(format!(
+                        "git rm {rel}: {}",
+                        first_line(&removed.stderr, &removed.stdout)
+                    ));
+                }
+                return Ok(());
+            }
             if has_conflict_marker(resolution.as_bytes()) {
                 return Err(format!("{rel}: conflict markers remain after splice"));
             }
@@ -1034,6 +1125,8 @@ fn stop_unresolved(ctx: &Ctx<'_>, branch: &str, detail: String, lives: &[LiveHun
 }
 
 fn write_dump(dir: &Path, branch: &str, lives: &[LiveHunk]) -> Result<(), String> {
+    // Only the dump directory itself is refused when it is a symlink.
+    // A symlink ancestor (`/tmp` -> `/private/tmp`) is followed by create_dir_all.
     match fs::symlink_metadata(dir) {
         Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
             return Err(format!("refusing symlink dump directory {}", dir.display()));
@@ -1129,11 +1222,11 @@ fn hook_candidates(branch: &str) -> Vec<String> {
     let dashed = short.replace('/', "-");
     let mut names = vec![
         format!("{underscored}.sh"),
+        underscored,
         format!("{dashed}.sh"),
+        dashed,
         format!("{base}.sh"),
         base,
-        underscored,
-        dashed,
     ];
     if !short.contains('/') {
         names.push(short);
@@ -1143,11 +1236,11 @@ fn hook_candidates(branch: &str) -> Vec<String> {
     names
 }
 
-fn run_check(ctx: &Ctx<'_>, wt: &Path, branch: &str) -> Option<Row> {
+fn run_check(ctx: &Ctx<'_>, wt: &Path, branch: &str, sha: &str) -> Option<Row> {
     let (Some(cmd), Some(base)) = (ctx.check_cmd.as_deref(), ctx.baseline.as_ref()) else {
         return None;
     };
-    let env = hook_env(ctx, wt, branch, "");
+    let env = hook_env(ctx, wt, branch, sha);
     let out = run_shell(wt, cmd, ctx.timeout, &env);
     if out.timed_out {
         return Some(row(
@@ -1234,15 +1327,17 @@ fn publish(ctx: &mut Ctx<'_>, wt: &Path, branch: &str, branch_sha: &str) -> Row 
     }
     if let Err(detail) = advance_trunk(ctx, &before, &after) {
         if ctx.push {
-            ctx.trunk_sha = after.clone();
-            if ctx.stop_on_error {
-                let _ = plain_git(wt, &["reset", "--hard", &before]);
-            }
+            // The remote ref moved. The local trunk ref did not, so later
+            // branches must not treat `after` as the trunk they stack on.
+            ctx.halt = true;
+            let _ = plain_git(wt, &["reset", "--hard", &before]);
             return row(
                 branch,
                 Verdict::CommitFailed,
-                &after,
-                format!("local trunk sync failed: {detail}"),
+                "",
+                format!(
+                    "remote advanced to {after} while local trunk stayed at {before}: {detail}"
+                ),
             );
         }
         let _ = plain_git(wt, &["reset", "--hard", &before]);
@@ -1480,7 +1575,7 @@ fn conflict_spans(bytes: &[u8]) -> Result<Vec<TextSpan>, String> {
     let mut idx = 0usize;
     while idx < lines.len() {
         let (start, end) = lines[idx];
-        if marker_kind(&bytes[start..end]) != Some(Marker::Start) {
+        if conflict_marker_len(line_body(&bytes[start..end]), b'<').is_none() {
             idx += 1;
             continue;
         }
@@ -1496,23 +1591,27 @@ fn one_span(
     lines: &[(usize, usize)],
     start_idx: usize,
 ) -> Result<(TextSpan, usize), String> {
-    let (start, _) = lines[start_idx];
+    let (start, start_end) = lines[start_idx];
+    let marker_len = conflict_marker_len(line_body(&bytes[start..start_end]), b'<').unwrap_or(7);
     let mut idx = start_idx + 1;
     let ours_from = idx;
     let mut base_at = None;
     let mut mid_at = None;
     let mut end_at = None;
     while idx < lines.len() {
-        let kind = marker_kind(&bytes[lines[idx].0..lines[idx].1]);
-        match kind {
-            Some(Marker::Base) if base_at.is_none() && mid_at.is_none() => base_at = Some(idx),
-            Some(Marker::Mid) if mid_at.is_none() => mid_at = Some(idx),
-            Some(Marker::End) if mid_at.is_some() => {
-                end_at = Some(idx);
-                break;
-            }
-            Some(Marker::Start) => return Err("nested conflict marker".into()),
-            _ => {}
+        let body = line_body(&bytes[lines[idx].0..lines[idx].1]);
+        if conflict_marker_len(body, b'<') == Some(marker_len) {
+            return Err("nested conflict marker".into());
+        } else if base_at.is_none()
+            && mid_at.is_none()
+            && conflict_marker_len(body, b'|') == Some(marker_len)
+        {
+            base_at = Some(idx);
+        } else if mid_at.is_none() && is_mid_marker(body, marker_len) {
+            mid_at = Some(idx);
+        } else if mid_at.is_some() && conflict_marker_len(body, b'>') == Some(marker_len) {
+            end_at = Some(idx);
+            break;
         }
         idx += 1;
     }
@@ -1531,27 +1630,21 @@ fn one_span(
     ))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Marker {
-    Start,
-    Base,
-    Mid,
-    End,
-}
-
-fn marker_kind(line: &[u8]) -> Option<Marker> {
-    let body = line_body(line);
-    if body.starts_with(b"<<<<<<<") {
-        Some(Marker::Start)
-    } else if body.starts_with(b"|||||||") {
-        Some(Marker::Base)
-    } else if body == b"=======" {
-        Some(Marker::Mid)
-    } else if body.starts_with(b">>>>>>>") {
-        Some(Marker::End)
+/// A conflict marker is exactly seven marker bytes, then a space or end of line.
+/// `<<<<<<<<<<` is ordinary text: the byte after the seventh is another marker
+/// byte, not a space. A seven-byte `=======` line is a separator only inside
+/// an open conflict, so a Setext heading is not itself a conflict.
+fn conflict_marker_len(body: &[u8], byte: u8) -> Option<usize> {
+    let exact = body.len() >= 7 && body[..7].iter().all(|item| *item == byte);
+    if exact && matches!(body.get(7), None | Some(b' ')) {
+        Some(7)
     } else {
         None
     }
+}
+
+fn is_mid_marker(body: &[u8], len: usize) -> bool {
+    body.len() == len && body.iter().all(|item| *item == b'=')
 }
 
 fn line_body(line: &[u8]) -> &[u8] {
@@ -1589,9 +1682,12 @@ fn join_lines(bytes: &[u8], lines: &[(usize, usize)], from: usize, to: usize) ->
 }
 
 fn has_conflict_marker(bytes: &[u8]) -> bool {
-    split_lines(bytes)
-        .into_iter()
-        .any(|(start, end)| marker_kind(&bytes[start..end]).is_some())
+    split_lines(bytes).into_iter().any(|(start, end)| {
+        let body = line_body(&bytes[start..end]);
+        conflict_marker_len(body, b'<').is_some()
+            || conflict_marker_len(body, b'|').is_some()
+            || conflict_marker_len(body, b'>').is_some()
+    })
 }
 
 fn unmerged_names(wt: &Path) -> Vec<String> {
@@ -1969,14 +2065,16 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
     };
-    match fs::symlink_metadata(parent) {
-        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+    // `metadata` follows a symlink ancestor such as macOS `/tmp` -> `/private/tmp`.
+    // The output path itself is checked with `symlink_metadata` below.
+    match fs::metadata(parent) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => {
             return Err(format!(
-                "refusing symlink output directory {}",
+                "output directory is not a directory {}",
                 parent.display()
             ));
         }
-        Ok(_) => {}
         Err(err) => return Err(format!("{}: {err}", parent.display())),
     }
     match fs::symlink_metadata(path) {
@@ -2213,8 +2311,18 @@ fn staged_empty(dir: &Path) -> bool {
 }
 
 fn checkout_is_trunk(repo: &Path, trunk: &str) -> bool {
+    // A bare repository has no work tree. `git status` and `git merge`
+    // cannot run there; the trunk ref is moved with `update-ref`.
+    if repo_is_bare(repo) {
+        return false;
+    }
     let head = plain_git(repo, &["symbolic-ref", "--quiet", "HEAD"]);
     head.status == 0 && head.stdout.trim() == trunk_ref(trunk)
+}
+
+fn repo_is_bare(repo: &Path) -> bool {
+    let out = plain_git(repo, &["rev-parse", "--is-bare-repository"]);
+    out.status == 0 && out.stdout.trim() == "true"
 }
 
 fn resolve_trunk(repo: &Path, trunk: &str) -> Result<String, String> {
@@ -2426,8 +2534,13 @@ fn plain_git(dir: &Path, args: &[&str]) -> CmdOut {
 }
 
 fn writing_git(dir: &Path, args: &[&str]) -> CmdOut {
-    let mut cmd = Command::new(gitenv::git_program());
+    writing_git_program(gitenv::git_program(), dir, args)
+}
+
+fn writing_git_program(program: impl AsRef<OsStr>, dir: &Path, args: &[&str]) -> CmdOut {
+    let mut cmd = Command::new(program.as_ref());
     strip_repo_git_env(&mut cmd);
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
     for pin in [
         "color.ui=false",
         "core.quotePath=true",
@@ -2561,11 +2674,157 @@ fn run_command(cmd: &mut Command, timeout: Duration, label: &str) -> CmdOut {
 
 #[cfg(test)]
 mod tests {
-    use super::unescape_cell;
+    use super::{
+        atomic_write, conflict_spans, has_conflict_marker, hook_candidates, unescape_cell,
+        write_dump, writing_git_program, LiveHunk,
+    };
+    use std::fs;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static N: AtomicU64 = AtomicU64::new(0);
+
+    fn scratch() -> std::path::PathBuf {
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("kitline-land-unit-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
 
     #[test]
     fn unescape_cell_rejects_octal_400() {
         let err = unescape_cell(r"\400").expect_err("octal 400 must not panic");
         assert!(err.contains("out of range"), "{err}");
+    }
+
+    #[test]
+    fn hook_candidates_prefer_the_full_branch_name() {
+        assert_eq!(
+            hook_candidates("feature/foo"),
+            vec![
+                "feature__foo.sh".to_string(),
+                "feature__foo".to_string(),
+                "feature-foo.sh".to_string(),
+                "feature-foo".to_string(),
+                "foo.sh".to_string(),
+                "foo".to_string(),
+            ]
+        );
+        assert_eq!(
+            hook_candidates("alpha"),
+            vec!["alpha.sh".to_string(), "alpha".to_string()]
+        );
+    }
+
+    #[test]
+    fn headings_and_long_marker_runs_are_not_conflicts() {
+        let heading = b"Title\n=======\n\nbody\n";
+        assert!(!has_conflict_marker(heading));
+        assert!(conflict_spans(heading).unwrap().is_empty());
+
+        let long = b"<<<<<<<<<<\n========\n>>>>>>>>>\n";
+        assert!(!has_conflict_marker(long));
+        assert!(conflict_spans(long).unwrap().is_empty());
+        assert!(!has_conflict_marker(b"<<<<<<<HEAD\n"));
+
+        let real = b"<<<<<<< ours\nleft\n=======\nright\n>>>>>>> theirs\n";
+        assert!(has_conflict_marker(real));
+        assert!(has_conflict_marker(b"||||||| base\n"));
+        assert!(!has_conflict_marker(b"||||||||||\n"));
+        let spans = conflict_spans(real).unwrap();
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].ours, b"left\n");
+        assert_eq!(spans[0].theirs, b"right\n");
+
+        let mixed = b"Title\n=======\n\n<<<<<<< ours\na\n=======\nb\n>>>>>>> theirs\n";
+        let spans = conflict_spans(mixed).unwrap();
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].ours, b"a\n");
+        assert_eq!(spans[0].theirs, b"b\n");
+
+        let underline =
+            b"<<<<<<< ours\nTitle\n========\nstill ours\n=======\ntheirs\n>>>>>>> theirs\n";
+        let spans = conflict_spans(underline).unwrap();
+        assert_eq!(spans[0].ours, b"Title\n========\nstill ours\n");
+        assert_eq!(spans[0].theirs, b"theirs\n");
+
+        let nested_text = b"<<<<<<< ours\n<<<<<<<<<<\n=======\ntheirs\n>>>>>>> theirs\n";
+        let spans = conflict_spans(nested_text).unwrap();
+        assert_eq!(spans[0].ours, b"<<<<<<<<<<\n");
+        assert_eq!(spans[0].theirs, b"theirs\n");
+    }
+
+    #[test]
+    fn output_follows_a_symlinked_parent_and_refuses_the_final_symlink() {
+        let root = scratch();
+        let private = root.join("private");
+        fs::create_dir(&private).unwrap();
+        let linked = root.join("tmp");
+        symlink(&private, &linked).unwrap();
+
+        let out = linked.join("report.txt");
+        atomic_write(&out, b"ok\n").unwrap();
+        assert_eq!(fs::read(private.join("report.txt")).unwrap(), b"ok\n");
+
+        let target = private.join("target.txt");
+        fs::write(&target, b"keep").unwrap();
+        let dest = linked.join("linked.txt");
+        symlink(&target, &dest).unwrap();
+        let err = atomic_write(&dest, b"nope").unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
+        assert_eq!(fs::read(&target).unwrap(), b"keep");
+
+        let dump = linked.join("dumps");
+        write_dump(
+            &dump,
+            "feat",
+            &[LiveHunk {
+                file: "f.txt".to_string(),
+                ours: "aa".to_string(),
+                theirs: "bb".to_string(),
+            }],
+        )
+        .unwrap();
+        assert!(private.join("dumps").is_dir());
+        assert!(fs::read_dir(private.join("dumps"))
+            .unwrap()
+            .next()
+            .is_some());
+
+        let real_dump = private.join("real-dump");
+        fs::create_dir(&real_dump).unwrap();
+        let dump_link = linked.join("dump-link");
+        symlink(&real_dump, &dump_link).unwrap();
+        let err = write_dump(
+            &dump_link,
+            "feat",
+            &[LiveHunk {
+                file: "f.txt".to_string(),
+                ours: "aa".to_string(),
+                theirs: "bb".to_string(),
+            }],
+        )
+        .unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
+        assert_eq!(fs::read_dir(&real_dump).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn writing_git_disables_terminal_prompts() {
+        let dir = scratch();
+        let fake = dir.join("git");
+        fs::write(
+            &fake,
+            "#!/bin/sh\nprintf '%s\\n' \"$GIT_TERMINAL_PROMPT\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        let out = writing_git_program(&fake, &dir, &["status"]);
+        assert_eq!(out.status, 0, "{} {}", out.stdout, out.stderr);
+        assert_eq!(out.stdout.trim(), "0");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

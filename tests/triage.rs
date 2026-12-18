@@ -4082,10 +4082,11 @@ fn org_cells(cells: &[String]) -> String {
     line
 }
 
-fn partial_text(trunk: &str, cmd: &str, rows: &[Vec<String>]) -> String {
+fn partial_text(trunk: &str, trunk_ref: &str, cmd: &str, rows: &[Vec<String>]) -> String {
     let mut buf = String::new();
     buf.push_str("#+partial_version: 1\n");
     buf.push_str(&format!("#+trunk_sha: {trunk}\n"));
+    buf.push_str(&format!("#+trunk_ref: {trunk_ref}\n"));
     buf.push_str(&format!("#+check_cmd: {cmd}\n"));
     let cols: Vec<String> = PARTIAL_COLS.iter().map(|col| (*col).to_string()).collect();
     buf.push_str(&org_cells(&cols));
@@ -4205,6 +4206,7 @@ fn resume_reuses_a_cached_row_and_grades_the_rest() {
     let partial = partial_of(&plan);
     let mut body = partial_text(
         &trunk,
+        "refs/heads/main",
         &cmd,
         &[
             open_row(
@@ -4301,6 +4303,7 @@ fn resume_ignores_a_stale_trunk() {
         &partial,
         partial_text(
             &"a".repeat(40),
+            "refs/heads/main",
             &cmd,
             &[open_row(
                 "refs/heads/topic",
@@ -4343,6 +4346,77 @@ fn resume_ignores_a_stale_trunk() {
     assert!(
         logged.contains("refs/heads/topic"),
         "stale partial skipped the grade\n{logged}"
+    );
+}
+
+/// `main` and `develop` can share a tip. A partial recorded against `main`
+/// must not be reused when the resume asks for `develop`.
+#[test]
+fn resume_ignores_a_partial_from_another_trunk_at_the_same_sha() {
+    let root = tmp();
+    let repo = root.join("repo");
+    init_empty(&repo);
+    commit_file(&repo, "base.txt", "base\n", &["base"]);
+    let trunk = git(&repo, &["rev-parse", "HEAD"]);
+    git(&repo, &["branch", "develop"]);
+    git(&repo, &["checkout", "-q", "-b", "topic", &trunk]);
+    commit_file(&repo, "topic.txt", "topic\n", &["topic"]);
+    let topic = git(&repo, &["rev-parse", "HEAD"]);
+    git(&repo, &["checkout", "-q", "main"]);
+    assert_eq!(git(&repo, &["rev-parse", "develop"]), trunk);
+    let (base, ahead, behind) = tip_counts(&repo, &trunk, &topic);
+    let log = root.join("checks.log");
+    let cmd = check_log_cmd(&log);
+    let plan = root.join("plan.org");
+    let partial = partial_of(&plan);
+    fs::write(
+        &partial,
+        partial_text(
+            &trunk,
+            "refs/heads/main",
+            &cmd,
+            &[open_row(
+                "refs/heads/topic",
+                &topic,
+                &base,
+                &ahead,
+                &behind,
+                "from-partial",
+                "yes",
+            )],
+        ),
+    )
+    .unwrap();
+    let ran = run_triage(&[
+        "triage",
+        repo.to_str().unwrap(),
+        "--trunk",
+        "develop",
+        "--resume",
+        "--check-cmd",
+        &cmd,
+        "--out",
+        plan.to_str().unwrap(),
+    ]);
+    assert_triage_ok(&ran);
+    let err = String::from_utf8_lossy(&ran.stderr);
+    assert!(err.contains("ignoring stale partial plan"), "{err}");
+    assert!(err.contains("trunk_ref"), "{err}");
+    assert!(!partial.exists());
+    let parsed = parse(&fs::read_to_string(&plan).unwrap());
+    assert_ne!(
+        parsed
+            .rows
+            .get("refs/heads/topic")
+            .unwrap()
+            .get("evidence")
+            .map(String::as_str),
+        Some("from-partial")
+    );
+    let logged = fs::read_to_string(&log).unwrap_or_default();
+    assert!(
+        logged.contains("refs/heads/topic"),
+        "same-sha trunk ref was reused\n{logged}"
     );
 }
 
@@ -4480,6 +4554,32 @@ fn check_timeout_kills_a_background_sleep() {
     assert!(behind > 0, "slow is not diverged: {behind}");
 }
 
+#[test]
+fn check_timeout_zero_is_rejected() {
+    let root = tmp();
+    let repo = root.join("missing");
+    let ran = run_triage(&["triage", repo.to_str().unwrap(), "--check-timeout", "0"]);
+    assert_ne!(ran.status.code(), Some(0));
+    let err = String::from_utf8_lossy(&ran.stderr);
+    assert!(
+        err.contains("check-timeout must be greater than 0"),
+        "{err}"
+    );
+
+    let ran = Command::new(env!("CARGO_BIN_EXE_kitline"))
+        .args(["triage", repo.to_str().unwrap()])
+        .env("KITLINE_CHECK_TIMEOUT_SECS", "0")
+        .env("KITLINE_MIN_FREE_BYTES", "0")
+        .output()
+        .unwrap();
+    assert_ne!(ran.status.code(), Some(0));
+    let err = String::from_utf8_lossy(&ran.stderr);
+    assert!(
+        err.contains("check-timeout must be greater than 0"),
+        "{err}"
+    );
+}
+
 /// The partial file published for `--resume` is mode `0o600` and already
 /// contains the reused row. A symlink at that path is refused.
 #[test]
@@ -4505,6 +4605,7 @@ fn partial_plan_is_private_and_keeps_resumed_rows() {
         &partial,
         partial_text(
             &trunk,
+            "refs/heads/main",
             cmd,
             &[open_row(
                 "refs/heads/cached",

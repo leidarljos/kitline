@@ -32,7 +32,7 @@ triage writes plan.org with KEEP, DROP, REBASE, REST, UNSORTED, STACKS, ORDER,
 and RUNS. DROP is already upstream. STACKS groups the rest. ORDER lists them
 parent before child. --check-cmd runs a build check on clean merge trees into
 the builds column, separate from textual applies/conflicts. --resume continues
-from <out>.partial for matching (branch, sha) rows.
+from <out>.partial for matching (branch, sha) rows when the trunk ref still matches.
 land squash-applies branches in a disposable worktree with hash-keyed conflict
 splicing (STALE-ANSWER on hash mismatch), snapshotted hooks, baseline-compared
 checks, and verified commit/push. Verdicts: LANDED, NOT-USEFUL, UNRESOLVED,
