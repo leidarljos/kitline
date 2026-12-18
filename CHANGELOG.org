@@ -1,6 +1,22 @@
 #+title: Changelog
 #+options: toc:nil num:nil ^:{}
 
+* 0.5.0 (2026-12-18)
+
+** Added
+
+- =kitline land= squash-applies a head in an isolated worktree. Conflict answers are keyed by =(file, ours_sha256, theirs_sha256)=, and an answer that does not match the conflict is rejected as =STALE-ANSWER=. Post-splice hooks run from a snapshot taken before the splice. =--check-cmd= is compared with a baseline of the same command. The commit is verified, and =--push= pushes that commit after the check. Reports are Cap'n Proto or JSON. The verdict is =LANDED=, =NOT-USEFUL=, =UNRESOLVED=, =TEST-FAILED=, =COMMIT-FAILED=, or =PUSH-FAILED=
+- =kitline triage --check-cmd= runs a shell command in a private checkout of a clean merge tree. =--check-timeout= bounds each branch (default 300 seconds, =KITLINE_CHECK_TIMEOUT_SECS=). The result is a =builds= column and the =TriageRow.builds= Cap'n Proto field, apart from the textual =applies= and =conflicts= columns. With no command, the =builds= cell is empty
+- =kitline triage --resume= streams each graded row to =<out>.partial= as that head finishes, and removes the file when the plan is written. A later run reuses a row when the branch, sha, trunk, check command, and keep globs match, including a truncated last line. =KITLINE_MIN_FREE_BYTES= is the free-space floor checked before the run
+
+** Changed
+
+- The received-kit verifier and packer keep intermediates in private temporary directories (mode =0700=) and remove those directories on error paths. Predictable =.tmp= paths are eliminated
+
+** Fixed
+
+- =kitline stamp= feeds a large diff without deadlocking the pipe. Shared Git hook-guard compatibility is verified end-to-end
+
 * 0.4.1
 
 ** Changed
@@ -28,6 +44,13 @@
 
 - =kitline triage= keeps a local head or the primary remote when another remote is at the same tip or strictly contains it. Same-tip ties inside one ref class still keep the earlier name
 
+* 0.3.5
+
+** Changed
+
+- =toml= is 1.2
+- GitHub Actions references are pinned to the current release SHAs
+
 * 0.3.4
 
 ** Performance & Reliability
@@ -36,6 +59,20 @@
 - Deduplicate =prefetch_merges= with a =HashSet= and parallelize independent head classification in =triage::plan= with a bounded thread pool
 - Add configurable git subprocess timeouts (=KITLINE_GIT_TIMEOUT_SECS=, default 120s) with non-blocking pipe draining and exponential backoff across =kitline-core= and =triage=
 - Publish plans and scratch alternates atomically via temp file + =sync_all= + =rename= + parent-directory =fsync=
+
+* 0.3.3
+
+** Added
+
+- =kitline triage prune --chunk= batches SHA-leased atomic remote branch deletions (default 50; =0= for one push)
+- =kitline triage prune --local-only= restricts local prunes to =refs/heads/*=, leaving =refs/remotes/*= untouched
+- =kitline triage prune --skip-checked-out= skips branches checked out in the primary or linked worktrees with a stderr warning instead of aborting
+
+** Changed
+
+- =--include= and =--exclude= globs starting with =refs/= match full ref names (=refs/heads/*=, =refs/remotes/origin/*=); other globs continue matching short branch names
+- =kitline triage prune --remote <remote>= selects only =refs/remotes/<remote>/*= (falling back to =refs/heads/*= on mirror plans), deduplicates by short name, and leaves other remotes untouched
+- Local =kitline triage prune= refuses to delete any branch checked out in a linked worktree before creating backups or modifying refs unless =--skip-checked-out= is passed
 
 * 0.3.2
 
