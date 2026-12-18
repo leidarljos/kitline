@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -4025,4 +4026,664 @@ fn backups_prune_removes_old_backups_and_dead_scratch_only() {
     assert!(tests.exists());
     let _ = fs::remove_dir_all(&live);
     let _ = fs::remove_dir_all(&tests);
+}
+
+const PARTIAL_COLS: &[&str] = &[
+    "branch",
+    "sha",
+    "base",
+    "ahead",
+    "behind",
+    "author_old",
+    "author_new",
+    "author_new_epoch",
+    "grade",
+    "bucket",
+    "check",
+    "evidence",
+    "applies",
+    "builds",
+    "conflicts",
+    "dropped",
+    "reason",
+];
+
+fn run_triage(args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_kitline"))
+        .args(args)
+        .env("KITLINE_MIN_FREE_BYTES", "0")
+        .output()
+        .unwrap()
+}
+
+fn assert_triage_ok(out: &std::process::Output) {
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout {}\nstderr {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn partial_of(out: &Path) -> PathBuf {
+    let mut name = out.as_os_str().to_os_string();
+    name.push(".partial");
+    PathBuf::from(name)
+}
+
+fn org_cells(cells: &[String]) -> String {
+    let mut line = String::from("|");
+    for cell in cells {
+        line.push(' ');
+        line.push_str(cell);
+        line.push_str(" |");
+    }
+    line
+}
+
+fn partial_text(trunk: &str, cmd: &str, rows: &[Vec<String>]) -> String {
+    let mut buf = String::new();
+    buf.push_str("#+partial_version: 1\n");
+    buf.push_str(&format!("#+trunk_sha: {trunk}\n"));
+    buf.push_str(&format!("#+check_cmd: {cmd}\n"));
+    let cols: Vec<String> = PARTIAL_COLS.iter().map(|col| (*col).to_string()).collect();
+    buf.push_str(&org_cells(&cols));
+    buf.push('\n');
+    buf.push_str(&org_cells(&vec!["---".to_string(); PARTIAL_COLS.len()]));
+    buf.push('\n');
+    for row in rows {
+        assert_eq!(row.len(), PARTIAL_COLS.len());
+        buf.push_str(&org_cells(row));
+        buf.push('\n');
+    }
+    buf
+}
+
+fn open_row(
+    branch: &str,
+    sha: &str,
+    base: &str,
+    ahead: &str,
+    behind: &str,
+    evidence: &str,
+    builds: &str,
+) -> Vec<String> {
+    vec![
+        branch.to_string(),
+        sha.to_string(),
+        base.to_string(),
+        ahead.to_string(),
+        behind.to_string(),
+        "2020-01-01T00:00:00Z".to_string(),
+        "2020-01-02T00:00:00Z".to_string(),
+        "1".to_string(),
+        "open".to_string(),
+        "rest".to_string(),
+        String::new(),
+        evidence.to_string(),
+        "yes".to_string(),
+        builds.to_string(),
+        String::new(),
+        String::new(),
+        "applies".to_string(),
+    ]
+}
+
+fn tip_counts(repo: &Path, trunk: &str, tip: &str) -> (String, String, String) {
+    let base = git(repo, &["merge-base", trunk, tip]);
+    let ahead = git(repo, &["rev-list", "--count", &format!("{base}..{tip}")]);
+    let behind = git(repo, &["rev-list", "--count", &format!("{tip}..{trunk}")]);
+    (base, ahead, behind)
+}
+
+fn check_log_cmd(log: &Path) -> String {
+    let path = log.to_str().unwrap();
+    assert!(!path.contains('\''), "temp path is not shell-safe");
+    format!("echo \"$KITLINE_CHECK_BRANCH\" >> '{path}'")
+}
+
+fn drop_column(text: &str, column: &str) -> String {
+    let mut out = String::new();
+    let mut drop_at: Option<usize> = None;
+    for line in text.lines() {
+        if !line.starts_with('|') {
+            out.push_str(line);
+            out.push('\n');
+            if line.starts_with("* ") {
+                drop_at = None;
+            }
+            continue;
+        }
+        let got = cells(line);
+        if got.iter().any(|cell| cell == column) {
+            drop_at = got.iter().position(|cell| cell == column);
+        }
+        let Some(index) = drop_at else {
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        };
+        let mut rebuilt = String::from("|");
+        for (i, cell) in got.iter().enumerate() {
+            if i == index {
+                continue;
+            }
+            rebuilt.push(' ');
+            rebuilt.push_str(cell);
+            rebuilt.push_str(" |");
+        }
+        out.push_str(&rebuilt);
+        out.push('\n');
+    }
+    out
+}
+
+/// A cached `(branch, sha)` is not checked again. A new branch and a moved tip are.
+#[test]
+fn resume_reuses_a_cached_row_and_grades_the_rest() {
+    let root = tmp();
+    let repo = root.join("repo");
+    init_empty(&repo);
+    commit_file(&repo, "base.txt", "base\n", &["base"]);
+    let trunk = git(&repo, &["rev-parse", "HEAD"]);
+    git(&repo, &["checkout", "-q", "-b", "cached", &trunk]);
+    commit_file(&repo, "cached.txt", "cached\n", &["cached"]);
+    let cached = git(&repo, &["rev-parse", "HEAD"]);
+    git(&repo, &["checkout", "-q", "-b", "fresh", &trunk]);
+    commit_file(&repo, "fresh.txt", "fresh\n", &["fresh"]);
+    git(&repo, &["checkout", "-q", "-b", "moved", &trunk]);
+    commit_file(&repo, "moved.txt", "v1\n", &["moved v1"]);
+    let moved_old = git(&repo, &["rev-parse", "HEAD"]);
+    commit_file(&repo, "moved.txt", "v2\n", &["moved v2"]);
+    git(&repo, &["checkout", "-q", "main"]);
+
+    let (base, ahead, behind) = tip_counts(&repo, &trunk, &cached);
+    let log = root.join("checks.log");
+    let cmd = check_log_cmd(&log);
+    let plan = root.join("plan.org");
+    let partial = partial_of(&plan);
+    let mut body = partial_text(
+        &trunk,
+        &cmd,
+        &[
+            open_row(
+                "refs/heads/cached",
+                &cached,
+                &base,
+                &ahead,
+                &behind,
+                "from-partial",
+                "yes",
+            ),
+            open_row(
+                "refs/heads/moved",
+                &moved_old,
+                &base,
+                &ahead,
+                &behind,
+                "old-tip",
+                "yes",
+            ),
+        ],
+    )
+    .into_bytes();
+    body.extend_from_slice(b"| refs/heads/cut");
+    fs::write(&partial, body).unwrap();
+
+    let ran = run_triage(&[
+        "triage",
+        repo.to_str().unwrap(),
+        "--trunk",
+        "main",
+        "--jobs",
+        "2",
+        "--resume",
+        "--check-cmd",
+        &cmd,
+        "--out",
+        plan.to_str().unwrap(),
+    ]);
+    assert_triage_ok(&ran);
+    let err = String::from_utf8_lossy(&ran.stderr);
+    assert!(err.contains("ignoring truncated trailing line"), "{err}");
+    assert!(!partial.exists(), "partial plan was left behind");
+    let text = fs::read_to_string(&plan).unwrap();
+    let parsed = parse(&text);
+    let cached_row = parsed.rows.get("refs/heads/cached").unwrap();
+    assert_eq!(
+        cached_row.get("evidence").map(String::as_str),
+        Some("from-partial")
+    );
+    assert_eq!(cached_row.get("builds").map(String::as_str), Some("yes"));
+    assert_eq!(
+        cached_row.get("sha").map(String::as_str),
+        Some(cached.as_str())
+    );
+    let moved = parsed.rows.get("refs/heads/moved").unwrap();
+    assert_ne!(
+        moved.get("sha").map(String::as_str),
+        Some(moved_old.as_str())
+    );
+    assert_ne!(moved.get("evidence").map(String::as_str), Some("old-tip"));
+    let logged = fs::read_to_string(&log).unwrap_or_default();
+    assert!(
+        !logged.contains("refs/heads/cached"),
+        "cached row was checked again\n{logged}"
+    );
+    assert!(
+        logged.contains("refs/heads/fresh"),
+        "fresh branch was not graded\n{logged}"
+    );
+    assert!(
+        logged.contains("refs/heads/moved"),
+        "moved tip was not graded\n{logged}"
+    );
+}
+
+#[test]
+fn resume_ignores_a_stale_trunk() {
+    let root = tmp();
+    let repo = root.join("repo");
+    init_empty(&repo);
+    commit_file(&repo, "base.txt", "base\n", &["base"]);
+    let trunk = git(&repo, &["rev-parse", "HEAD"]);
+    git(&repo, &["checkout", "-q", "-b", "topic", &trunk]);
+    commit_file(&repo, "topic.txt", "topic\n", &["topic"]);
+    let topic = git(&repo, &["rev-parse", "HEAD"]);
+    git(&repo, &["checkout", "-q", "main"]);
+    let (base, ahead, behind) = tip_counts(&repo, &trunk, &topic);
+    let log = root.join("checks.log");
+    let cmd = check_log_cmd(&log);
+    let plan = root.join("plan.org");
+    let partial = partial_of(&plan);
+    fs::write(
+        &partial,
+        partial_text(
+            &"a".repeat(40),
+            &cmd,
+            &[open_row(
+                "refs/heads/topic",
+                &topic,
+                &base,
+                &ahead,
+                &behind,
+                "from-partial",
+                "yes",
+            )],
+        ),
+    )
+    .unwrap();
+    let ran = run_triage(&[
+        "triage",
+        repo.to_str().unwrap(),
+        "--trunk",
+        "main",
+        "--resume",
+        "--check-cmd",
+        &cmd,
+        "--out",
+        plan.to_str().unwrap(),
+    ]);
+    assert_triage_ok(&ran);
+    let err = String::from_utf8_lossy(&ran.stderr);
+    assert!(err.contains("ignoring stale partial plan"), "{err}");
+    assert!(!partial.exists());
+    let parsed = parse(&fs::read_to_string(&plan).unwrap());
+    assert_ne!(
+        parsed
+            .rows
+            .get("refs/heads/topic")
+            .unwrap()
+            .get("evidence")
+            .map(String::as_str),
+        Some("from-partial")
+    );
+    let logged = fs::read_to_string(&log).unwrap_or_default();
+    assert!(
+        logged.contains("refs/heads/topic"),
+        "stale partial skipped the grade\n{logged}"
+    );
+}
+
+#[test]
+fn check_cmd_sets_builds_and_the_land_verb() {
+    let root = tmp();
+    let repo = root.join("repo");
+    init_empty(&repo);
+    commit_file(&repo, "app.txt", "base\n", &["base"]);
+    let base = git(&repo, &["rev-parse", "HEAD"]);
+    branch_from(&repo, &base, "pass", "app.txt", "ok\n", &["pass"]);
+    branch_from(&repo, &base, "fail", "app.txt", "BROKEN\n", &["fail"]);
+    branch_from(
+        &repo,
+        &base,
+        "conflict",
+        "conflict.txt",
+        "side\n",
+        &["conflict"],
+    );
+    commit_file(&repo, "conflict.txt", "trunk\n", &["trunk side"]);
+
+    let plan = root.join("plan.org");
+    let capnp = root.join("plan.capnp");
+    let cmd = "! grep -q BROKEN app.txt";
+    let ran = run_triage(&[
+        "triage",
+        repo.to_str().unwrap(),
+        "--trunk",
+        "main",
+        "--jobs",
+        "2",
+        "--check-cmd",
+        cmd,
+        "--out",
+        plan.to_str().unwrap(),
+        "--capnp-out",
+        capnp.to_str().unwrap(),
+    ]);
+    assert_triage_ok(&ran);
+    let text = fs::read_to_string(&plan).unwrap();
+    let parsed = parse(&text);
+    assert_eq!(
+        parsed.header.get("check_cmd").map(String::as_str),
+        Some(cmd)
+    );
+    let row = |name: &str| parsed.rows.get(name).unwrap().clone();
+    let pass = row("refs/heads/pass");
+    let fail = row("refs/heads/fail");
+    let conflict = row("refs/heads/conflict");
+    let pass_behind: u64 = pass.get("behind").unwrap().parse().unwrap();
+    let fail_behind: u64 = fail.get("behind").unwrap().parse().unwrap();
+    assert!(pass_behind > 0, "pass is not diverged: {pass_behind}");
+    assert!(fail_behind > 0, "fail is not diverged: {fail_behind}");
+    assert_eq!(pass.get("applies").map(String::as_str), Some("yes"));
+    assert_eq!(pass.get("builds").map(String::as_str), Some("yes"));
+    assert_eq!(
+        parsed.section.get("refs/heads/pass").map(String::as_str),
+        Some("REST")
+    );
+    assert_eq!(fail.get("applies").map(String::as_str), Some("yes"));
+    assert_eq!(fail.get("builds").map(String::as_str), Some("no"));
+    assert_eq!(
+        parsed.section.get("refs/heads/fail").map(String::as_str),
+        Some("REST")
+    );
+    assert_eq!(conflict.get("applies").map(String::as_str), Some("no"));
+    assert_eq!(conflict.get("builds").map(String::as_str), Some("skip"));
+    assert_eq!(
+        parsed
+            .section
+            .get("refs/heads/conflict")
+            .map(String::as_str),
+        Some("REBASE")
+    );
+    assert!(text.contains("land refs/heads/pass"), "{text}");
+    assert!(text.contains("rebase refs/heads/fail"), "{text}");
+    assert!(text.contains("rebase refs/heads/conflict"), "{text}");
+    assert!(!text.contains("land refs/heads/fail"), "{text}");
+    assert!(!text.contains("land refs/heads/conflict"), "{text}");
+    assert_eq!(verify_bin(&plan).status.code(), Some(0));
+
+    let wire = kitline_core::wire::decode_triage_plan(&fs::read(&capnp).unwrap()).unwrap();
+    let builds = |name: &str| {
+        wire.rows
+            .iter()
+            .find(|row| row.branch == name.as_bytes())
+            .unwrap_or_else(|| panic!("missing {name}"))
+            .builds
+            .clone()
+    };
+    assert_eq!(builds("refs/heads/pass"), "yes");
+    assert_eq!(builds("refs/heads/fail"), "no");
+    assert_eq!(builds("refs/heads/conflict"), "skip");
+    assert_eq!(builds("refs/heads/main"), "");
+}
+
+/// A background sleep keeps the shell's stdout open. The timeout has to kill
+/// the process group, or `join` waits out the full 30 seconds.
+#[test]
+fn check_timeout_kills_a_background_sleep() {
+    let root = tmp();
+    let repo = root.join("repo");
+    init_empty(&repo);
+    commit_file(&repo, "app.txt", "base\n", &["base"]);
+    let base = git(&repo, &["rev-parse", "HEAD"]);
+    branch_from(&repo, &base, "slow", "app.txt", "slow\n", &["slow"]);
+    commit_file(&repo, "trunk.txt", "trunk\n", &["trunk moves"]);
+    let plan = root.join("plan.org");
+    let started = std::time::Instant::now();
+    let ran = run_triage(&[
+        "triage",
+        repo.to_str().unwrap(),
+        "--trunk",
+        "main",
+        "--jobs",
+        "2",
+        "--check-cmd",
+        "sleep 30 & wait",
+        "--check-timeout",
+        "1",
+        "--out",
+        plan.to_str().unwrap(),
+    ]);
+    let elapsed = started.elapsed();
+    assert_triage_ok(&ran);
+    assert!(
+        elapsed < std::time::Duration::from_secs(10),
+        "check-cmd hung for {elapsed:?}"
+    );
+    let parsed = parse(&fs::read_to_string(&plan).unwrap());
+    let slow = parsed.rows.get("refs/heads/slow").unwrap();
+    assert_eq!(slow.get("builds").map(String::as_str), Some("timeout"));
+    let behind: u64 = slow.get("behind").unwrap().parse().unwrap();
+    assert!(behind > 0, "slow is not diverged: {behind}");
+}
+
+/// The partial file published for `--resume` is mode `0o600` and already
+/// contains the reused row. A symlink at that path is refused.
+#[test]
+fn partial_plan_is_private_and_keeps_resumed_rows() {
+    let root = tmp();
+    let repo = root.join("repo");
+    init_empty(&repo);
+    commit_file(&repo, "base.txt", "base\n", &["base"]);
+    let trunk = git(&repo, &["rev-parse", "HEAD"]);
+    git(&repo, &["checkout", "-q", "-b", "cached", &trunk]);
+    commit_file(&repo, "cached.txt", "cached\n", &["cached"]);
+    let cached = git(&repo, &["rev-parse", "HEAD"]);
+    git(&repo, &["checkout", "-q", "-b", "fresh", &trunk]);
+    commit_file(&repo, "fresh.txt", "fresh\n", &["fresh"]);
+    git(&repo, &["checkout", "-q", "main"]);
+    commit_file(&repo, "trunk.txt", "trunk\n", &["trunk moves"]);
+    let trunk = git(&repo, &["rev-parse", "HEAD"]);
+    let (base, ahead, behind) = tip_counts(&repo, &trunk, &cached);
+    let plan = root.join("plan.org");
+    let partial = partial_of(&plan);
+    let cmd = "sleep 3";
+    fs::write(
+        &partial,
+        partial_text(
+            &trunk,
+            cmd,
+            &[open_row(
+                "refs/heads/cached",
+                &cached,
+                &base,
+                &ahead,
+                &behind,
+                "from-partial",
+                "yes",
+            )],
+        ),
+    )
+    .unwrap();
+    let before = fs::metadata(&partial).unwrap().ino();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_kitline"))
+        .args([
+            "triage",
+            repo.to_str().unwrap(),
+            "--trunk",
+            "main",
+            "--jobs",
+            "2",
+            "--resume",
+            "--check-cmd",
+            cmd,
+            "--check-timeout",
+            "30",
+            "--out",
+            plan.to_str().unwrap(),
+        ])
+        .env("KITLINE_MIN_FREE_BYTES", "0")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let mut saw = false;
+    while std::time::Instant::now() < deadline {
+        if let Ok(meta) = fs::metadata(&partial) {
+            if meta.ino() != before {
+                let mode = meta.permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600, "partial mode {mode:o}");
+                let text = fs::read_to_string(&partial).unwrap();
+                assert!(text.contains("from-partial"), "{text}");
+                assert!(text.contains("refs/heads/cached"), "{text}");
+                saw = true;
+                break;
+            }
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                panic!("triage exited before the private partial was observed: {status}");
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            Err(err) => panic!("try_wait: {err}"),
+        }
+    }
+    if !saw {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("replaced partial plan was not observed");
+    }
+    let out = child.wait_with_output().unwrap();
+    assert_triage_ok(&out);
+    assert!(!partial.exists(), "partial plan was left behind");
+    let parsed = parse(&fs::read_to_string(&plan).unwrap());
+    assert_eq!(
+        parsed
+            .rows
+            .get("refs/heads/cached")
+            .unwrap()
+            .get("evidence")
+            .map(String::as_str),
+        Some("from-partial")
+    );
+    assert_eq!(
+        parsed
+            .rows
+            .get("refs/heads/fresh")
+            .unwrap()
+            .get("builds")
+            .map(String::as_str),
+        Some("yes")
+    );
+}
+
+#[test]
+fn partial_symlink_is_refused() {
+    let root = tmp();
+    let repo = root.join("repo");
+    init_empty(&repo);
+    commit_file(&repo, "app.txt", "base\n", &["base"]);
+    let plan = root.join("plan.org");
+    let partial = partial_of(&plan);
+    let victim = root.join("victim");
+    fs::write(&victim, b"keep-me").unwrap();
+    std::os::unix::fs::symlink(&victim, &partial).unwrap();
+    let ran = run_triage(&[
+        "triage",
+        repo.to_str().unwrap(),
+        "--trunk",
+        "main",
+        "--out",
+        plan.to_str().unwrap(),
+    ]);
+    assert_ne!(ran.status.code(), Some(0));
+    let err = String::from_utf8_lossy(&ran.stderr);
+    assert!(err.contains("symlink"), "{err}");
+    assert_eq!(fs::read(&victim).unwrap(), b"keep-me");
+    assert!(partial.symlink_metadata().unwrap().file_type().is_symlink());
+}
+
+#[test]
+fn builds_column_is_optional_for_verify() {
+    let root = tmp();
+    let repo = root.join("repo");
+    init_empty(&repo);
+    commit_file(&repo, "app.txt", "base\n", &["base"]);
+    let base = git(&repo, &["rev-parse", "HEAD"]);
+    branch_from(&repo, &base, "topic", "topic.txt", "topic\n", &["topic"]);
+    let plan = root.join("plan.org");
+    let ran = run_triage(&[
+        "triage",
+        repo.to_str().unwrap(),
+        "--trunk",
+        "main",
+        "--out",
+        plan.to_str().unwrap(),
+    ]);
+    assert_triage_ok(&ran);
+    let text = fs::read_to_string(&plan).unwrap();
+    assert!(text.contains("| applies | builds |"), "{text}");
+    let parsed = parse(&text);
+    assert_eq!(
+        parsed
+            .rows
+            .get("refs/heads/topic")
+            .unwrap()
+            .get("builds")
+            .map(String::as_str),
+        Some("")
+    );
+    assert_eq!(verify_bin(&plan).status.code(), Some(0));
+    let stripped = drop_column(&text, "builds");
+    assert!(!stripped.contains("| builds |"), "{stripped}");
+    fs::write(&plan, &stripped).unwrap();
+    assert_eq!(
+        verify_bin(&plan).status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&verify_bin(&plan).stderr)
+    );
+}
+
+#[test]
+fn min_free_bytes_fails_before_scratch_work() {
+    let root = tmp();
+    let repo = root.join("repo");
+    init_empty(&repo);
+    commit_file(&repo, "app.txt", "base\n", &["base"]);
+    let plan = root.join("plan.org");
+    let ran = Command::new(env!("CARGO_BIN_EXE_kitline"))
+        .args([
+            "triage",
+            repo.to_str().unwrap(),
+            "--trunk",
+            "main",
+            "--out",
+            plan.to_str().unwrap(),
+        ])
+        .env("KITLINE_MIN_FREE_BYTES", u64::MAX.to_string())
+        .output()
+        .unwrap();
+    assert_ne!(ran.status.code(), Some(0));
+    let err = String::from_utf8_lossy(&ran.stderr);
+    assert!(err.contains("not enough free space"), "{err}");
+    assert!(err.contains("KITLINE_MIN_FREE_BYTES"), "{err}");
+    assert!(
+        !plan.exists(),
+        "plan was written after a tight-disk refusal"
+    );
 }
