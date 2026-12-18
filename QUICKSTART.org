@@ -8,6 +8,8 @@ Set KITLINE_INSTALL_DIR to choose a different directory.
 A bare clone, then a plan. =kitline triage= does not push.
 =kitline triage prune --apply= and =kitline land --push= push when
 those flags are set.
+=kitline restack BASE..TIP --onto NEW [--repo DIR] [--update-ref REF] [--allow-unstamped]=
+replays that range onto a new base.
 
 #+begin_src sh
 git clone --bare https://github.com/leidarljos/ljos.git /tmp/ljos.git
@@ -67,4 +69,12 @@ Kitline-Change. =kitline kit verify= checks that kit against a repo.
 #+begin_src sh
 kitline kit make BASE..TIP --out /tmp/kit --repo . --no-deed
 kitline kit verify /tmp/kit --repo . --no-deed
+#+end_src
+
+=kitline restack= replays =BASE..TIP= onto =NEW= and prints one round
+line per commit. =--update-ref= moves a ref to the new tip.
+=--allow-unstamped= replays a commit that has no Kitline-Change.
+
+#+begin_src sh
+kitline restack main..feature --onto origin/main --repo .
 #+end_src

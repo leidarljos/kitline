@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `kitline restack BASE..TIP --onto NEW` replays each commit onto a new base, keeps the author and the change id, and prints a round line per commit. The message stays as it was unless a repository `prepare-commit-msg` or `post-commit` hook rewrites it. It stops at the first conflict, and stops with an error when a commit's change ids disagree. `--update-ref` moves a ref to the new tip. `--allow-unstamped` replays a commit that has no change id and lists that change as `-`.
+
 ## 0.5.1 - 2026-12-18
 
 ### Fixed

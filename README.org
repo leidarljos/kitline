@@ -3,7 +3,7 @@
 
 [[file:assets/kitline-logo.png]]
 
-Triage, stamp, track, kit, and land are the commands a bot runs. See QUICKSTART.org.
+Triage, stamp, track, kit, land, and restack are the commands a bot runs. See QUICKSTART.org.
 
 * Install
 
@@ -133,6 +133,34 @@ with SLSA Provenance.
 The verifier and the packer keep private temporary directories
 (mode 0700) and remove them on error. Predictable =.tmp= paths
 are eliminated.
+
+* Restack
+
+=kitline restack BASE..TIP --onto NEW [--repo DIR] [--update-ref REF] [--allow-unstamped]=
+replays each commit of the range onto the new base, oldest first.
+Each commit keeps its author, its message, and its Kitline-Change line,
+unless a repository hook rewrites them.
+The replay is a =git cherry-pick=, so the repository's =prepare-commit-msg=
+and =post-commit= hooks still run, and they can rewrite the message or create a ref.
+The =pre-commit= and =commit-msg= hooks do not run.
+The committer comes from the repository config, from =GIT_COMMITTER_NAME= and
+=GIT_COMMITTER_EMAIL=, or from the operator config with =KITLINE_GIT_CONFIG=operator=.
+The hermetic default hides the global config, so a replay with no such identity
+stops with =Committer identity unknown=.
+The command prints one tab-separated round line per commit:
+change id, old commit, new commit, and status.
+Status is =unchanged= when the old and new commit have the same stable patch id,
+and =replayed= otherwise, which includes an empty commit.
+A commit whose change ids disagree stops the run with an error.
+A conflict stops the run, names that change, and leaves the checkout as it was.
+=--update-ref= moves a ref to the new tip, and refuses when that ref changed during the replay.
+Without it, kitline moves no ref.
+=--allow-unstamped= replays a commit that has no Kitline-Change and lists the change as =-=.
+=--repo= selects the repository. It defaults to the current directory.
+
+#+begin_src sh
+kitline restack main..feature --onto origin/main --repo .
+#+end_src
 
 * Triage backups
 

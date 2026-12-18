@@ -190,7 +190,7 @@ fn emit_track(res: &WireTrackResult, as_capnp: bool) -> i32 {
     0
 }
 
-fn stable_patch_id(repo: &Path, sha: &str) -> Result<Option<String>, String> {
+pub(crate) fn stable_patch_id(repo: &Path, sha: &str) -> Result<Option<String>, String> {
     let diff = crate::gitutil::git_raw(
         repo,
         &[

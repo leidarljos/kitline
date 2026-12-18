@@ -5,6 +5,7 @@ mod kit_cmd;
 mod land;
 mod model;
 mod plan;
+mod restack;
 mod scan;
 mod stamp;
 mod store;
@@ -25,6 +26,7 @@ kitline grades a pile of branches, lands them safely, stamps a change, and packs
   kitline kit provenance <kit-dir> [--builder URI]
   kitline stamp [-m TEXT | -F FILE] [--change-id ID | --from REV [--repo PATH]] [--capnp]
   kitline track [REV] [--repo PATH] [--strict] [--capnp]
+  kitline restack BASE..TIP --onto NEW [--repo DIR] [--update-ref REF] [--allow-unstamped]
   kitline --workspace FILE --report FILE --script FILE [--tickets] [--capnp-out FILE]
   kitline --version
 
@@ -47,6 +49,7 @@ select the heads in that snapshot. A glob that starts with `refs/` matches the f
 kit make writes kit.bundle, series.mbox, manifest.toml, MSG.txt, and SHA256SUMS.
 kit verify checks sums, bundle, mbox, git am, and revision (and freezes with --freeze).
 stamp prints a message carrying Kitline-Change. track prints that id (or patch-id fallback unless --strict).
+restack replays BASE..TIP onto NEW, keeps each change id, and prints a round line per commit.
 ";
 
 pub fn run() -> i32 {
@@ -65,6 +68,7 @@ pub fn run() -> i32 {
         "kit" => kit_cmd::run_kit(),
         "stamp" => stamp::run_stamp(),
         "track" => stamp::run_track(),
+        "restack" => restack::run(),
         "-h" | "--help" | "help" => {
             print!("{HELP}");
             0
