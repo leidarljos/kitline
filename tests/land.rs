@@ -429,10 +429,10 @@ fn baseline_check_rejects_only_new_failures() {
 fn pre_commit_hook_is_commit_failed() {
     let (scratch, repo) = seeded();
     let before = head(&repo);
+    add_branch(&repo, scratch.path(), "feat", "widget.txt", "widget\n");
     let hook = repo.join(".git/hooks/pre-commit");
     fs::write(&hook, "#!/bin/sh\necho refuse-pre-commit >&2\nexit 1\n").unwrap();
     fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
-    add_branch(&repo, scratch.path(), "feat", "widget.txt", "widget\n");
     let out = land(&repo, &["--branch", "feat"]);
     assert_code(&out, 1);
     let text = stdout(&out);
