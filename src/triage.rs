@@ -16,8 +16,8 @@
 //! Rows use full ref names. Git commands take the commit sha.
 //! Each graded row is appended to `<out>.partial` as soon as that head is
 //! graded, and the file is removed when the final plan is written.
-//! `--resume` reuses a row from that file when the branch tip, trunk,
-//! check command, and keep globs still match.
+//! `--resume` reuses a row from that file when the branch tip, trunk sha,
+//! trunk ref, check command, and keep globs still match.
 //! `triage verify` re-reads each ref and re-runs each DROP check.
 //! It rejects an ORDER that lists a parent after its child, and re-derives
 //! each run in RUNS.
@@ -425,7 +425,7 @@ struct TriageCli {
     /// Parallel worker threads for independent `git merge-tree` probes (1 = serial).
     #[arg(long = "jobs", default_value_t = default_jobs())]
     jobs: usize,
-    /// Reuse `<out>.partial` when its trunk, check command, and keep globs match.
+    /// Reuse `<out>.partial` when its trunk sha, trunk ref, check command, and keep globs match.
     #[arg(long)]
     resume: bool,
     /// Shell command run in a private checkout of a clean merge tree.
@@ -832,6 +832,9 @@ fn finish(result: Result<(), String>) -> i32 {
 }
 
 fn plan(cli: &TriageCli) -> Result<(), String> {
+    if cli.check_timeout == 0 {
+        return Err("check-timeout must be greater than 0".into());
+    }
     if let Some(cmd) = &cli.check_cmd {
         if cmd.contains(['\n', '\r']) {
             return Err("check command contains a newline".into());
@@ -872,7 +875,10 @@ fn plan(cli: &TriageCli) -> Result<(), String> {
     let snap = snapshot(&heads);
     let marks = trunk_marks(&work_repo, &trunk_sha)?;
     let merge_drivers = configured_merge_drivers(&work_repo)?;
-    let (meta, resumed) = load_resumed(cli, &trunk_sha)?;
+    let trunk_name = std::str::from_utf8(&trunk_ref)
+        .map_err(|_| "trunk ref is not utf-8".to_string())?
+        .to_string();
+    let (meta, resumed) = load_resumed(cli, &trunk_sha, &trunk_name)?;
     let pending = pending_heads(&heads, &resumed);
     // Patch-id of every reachable commit is independent of merge-tree. Run
     // them together; the patch pass is the longer of the two on a large repo.
@@ -6635,16 +6641,18 @@ fn parse_log(bytes: &[u8]) -> Result<Vec<Logged>, String> {
 #[derive(Clone)]
 struct PartialMeta {
     trunk_sha: String,
+    trunk_ref: String,
     check_cmd: String,
     keep: Vec<String>,
 }
 
 impl PartialMeta {
-    fn new(trunk_sha: &str, check_cmd: &str, keep: &[String]) -> Self {
+    fn new(trunk_sha: &str, trunk_ref: &str, check_cmd: &str, keep: &[String]) -> Self {
         let mut keep = keep.to_vec();
         keep.sort();
         Self {
             trunk_sha: trunk_sha.to_string(),
+            trunk_ref: trunk_ref.to_string(),
             check_cmd: check_cmd.to_string(),
             keep,
         }
@@ -6757,8 +6765,17 @@ fn resume_map(rows: Vec<Row>) -> ResumedRows {
     map
 }
 
-fn load_resumed(cli: &TriageCli, trunk_sha: &str) -> Result<(PartialMeta, ResumedRows), String> {
-    let meta = PartialMeta::new(trunk_sha, cli.check_cmd.as_deref().unwrap_or(""), &cli.keep);
+fn load_resumed(
+    cli: &TriageCli,
+    trunk_sha: &str,
+    trunk_ref: &str,
+) -> Result<(PartialMeta, ResumedRows), String> {
+    let meta = PartialMeta::new(
+        trunk_sha,
+        trunk_ref,
+        cli.check_cmd.as_deref().unwrap_or(""),
+        &cli.keep,
+    );
     if !cli.resume {
         return Ok((meta, HashMap::new()));
     }
@@ -6854,6 +6871,10 @@ fn render_partial_header(meta: &PartialMeta) -> String {
         escape_cell(meta.trunk_sha.as_bytes())
     ));
     buf.push_str(&format!(
+        "#+trunk_ref: {}\n",
+        escape_cell(meta.trunk_ref.as_bytes())
+    ));
+    buf.push_str(&format!(
         "#+check_cmd: {}\n",
         escape_cell(meta.check_cmd.as_bytes())
     ));
@@ -6894,6 +6915,17 @@ fn partial_row(row: &Row) -> String {
 }
 
 fn load_partial(path: &Path, expect: &PartialMeta) -> Result<PartialRead, String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err("partial plan: refusing to read a symlink".into());
+        }
+        Ok(meta) if !meta.is_file() => {
+            return Err("partial plan: refusing to read a non-regular file".into());
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(PartialRead::Absent),
+        Err(err) => return Err(format!("partial plan: {err}")),
+    }
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(PartialRead::Absent),
@@ -6905,47 +6937,51 @@ fn load_partial(path: &Path, expect: &PartialMeta) -> Result<PartialRead, String
     Ok(parse_partial(&text, expect))
 }
 
-fn note_partial_key(
-    key: &str,
-    text: String,
-    version: &mut Option<String>,
-    trunk: &mut Option<String>,
-    check: &mut Option<String>,
-    saw_check: &mut bool,
-    keep: &mut Vec<String>,
-) {
+struct PartialFields {
+    version: Option<String>,
+    trunk: Option<String>,
+    trunk_ref: Option<String>,
+    check: Option<String>,
+    saw_check: bool,
+    keep: Vec<String>,
+}
+
+fn note_partial_key(key: &str, text: String, fields: &mut PartialFields) {
     match key {
-        "partial_version" => *version = Some(text),
-        "trunk_sha" => *trunk = Some(text),
+        "partial_version" => fields.version = Some(text),
+        "trunk_sha" => fields.trunk = Some(text),
+        "trunk_ref" => fields.trunk_ref = Some(text),
         "check_cmd" => {
-            *saw_check = true;
-            *check = Some(text);
+            fields.saw_check = true;
+            fields.check = Some(text);
         }
-        "keep" => keep.push(text),
+        "keep" => fields.keep.push(text),
         _ => {}
     }
 }
 
-fn stale_meta(
-    version: &Option<String>,
-    trunk: &Option<String>,
-    check: &Option<String>,
-    saw_check: bool,
-    keep: &mut Vec<String>,
-    expect: &PartialMeta,
-) -> Option<String> {
-    let version = version.clone().unwrap_or_default();
+fn stale_meta(fields: &mut PartialFields, expect: &PartialMeta) -> Option<String> {
+    let version = fields.version.clone().unwrap_or_default();
     if version != "1" {
         return Some(format!("partial_version {version}"));
     }
-    if trunk.as_deref() != Some(expect.trunk_sha.as_str()) {
-        return Some(format!("trunk_sha {}", trunk.clone().unwrap_or_default()));
+    if fields.trunk.as_deref() != Some(expect.trunk_sha.as_str()) {
+        return Some(format!(
+            "trunk_sha {}",
+            fields.trunk.clone().unwrap_or_default()
+        ));
     }
-    if !saw_check || check.as_deref() != Some(expect.check_cmd.as_str()) {
+    if fields.trunk_ref.as_deref() != Some(expect.trunk_ref.as_str()) {
+        return Some(format!(
+            "trunk_ref {}",
+            fields.trunk_ref.clone().unwrap_or_default()
+        ));
+    }
+    if !fields.saw_check || fields.check.as_deref() != Some(expect.check_cmd.as_str()) {
         return Some("check_cmd".to_string());
     }
-    keep.sort();
-    if keep != &expect.keep {
+    fields.keep.sort();
+    if fields.keep != expect.keep {
         return Some("keep".to_string());
     }
     None
@@ -6963,11 +6999,14 @@ fn split_trailing(text: &str) -> (&str, bool) {
 
 fn parse_partial(text: &str, expect: &PartialMeta) -> PartialRead {
     let (complete, mut truncated) = split_trailing(text);
-    let mut version = None;
-    let mut trunk = None;
-    let mut check = None;
-    let mut saw_check = false;
-    let mut keep = Vec::new();
+    let mut fields = PartialFields {
+        version: None,
+        trunk: None,
+        trunk_ref: None,
+        check: None,
+        saw_check: false,
+        keep: Vec::new(),
+    };
     let mut header: Vec<String> = Vec::new();
     let mut data: Vec<String> = Vec::new();
     for line in complete.lines() {
@@ -6978,15 +7017,7 @@ fn parse_partial(text: &str, expect: &PartialMeta) -> PartialRead {
                     Ok(text) => text,
                     Err(err) => return PartialRead::Stale(err),
                 };
-                note_partial_key(
-                    key,
-                    text,
-                    &mut version,
-                    &mut trunk,
-                    &mut check,
-                    &mut saw_check,
-                    &mut keep,
-                );
+                note_partial_key(key, text, &mut fields);
             }
             continue;
         }
@@ -7003,7 +7034,7 @@ fn parse_partial(text: &str, expect: &PartialMeta) -> PartialRead {
         }
         data.push(line.to_string());
     }
-    if let Some(why) = stale_meta(&version, &trunk, &check, saw_check, &mut keep, expect) {
+    if let Some(why) = stale_meta(&mut fields, expect) {
         return PartialRead::Stale(why);
     }
     for &col in PARTIAL_COLS {
@@ -7327,10 +7358,8 @@ fn parse_human_bytes(text: &str) -> Option<u64> {
     Some(bytes.round() as u64)
 }
 
-#[cfg_attr(
-    all(target_os = "linux", target_pointer_width = "64"),
-    allow(dead_code)
-)]
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+#[allow(dead_code)]
 fn parse_stat_free(text: &str) -> Option<u64> {
     let mut parts = text.split_whitespace();
     let avail: u64 = parts.next()?.parse().ok()?;
@@ -7403,13 +7432,104 @@ extern "C" {
     fn statvfs(path: *const std::os::raw::c_char, buf: *mut StatVfs) -> i32;
 }
 
+/// Available bytes from one `df -k -P` report.
+///
+/// POSIX `-P` prints `Filesystem`, `1024-blocks`, `Used`, `Available`,
+/// `Capacity`, and `Mounted on`. The filesystem name and the mount point may
+/// contain spaces, and a long name may wrap onto the next line. A `%` inside
+/// the filesystem name is not the capacity column: capacity is the first
+/// `NN%` preceded by the block count, used count, and available count. A
+/// negative available count is reported as zero bytes.
+#[cfg_attr(
+    all(target_os = "linux", target_pointer_width = "64"),
+    allow(dead_code)
+)]
+fn parse_df_pk_free(text: &str) -> Option<u64> {
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let start = if available_df_bytes(lines[0]).is_some() {
+        0
+    } else {
+        1
+    };
+    let mut joined = String::new();
+    for line in &lines[start..] {
+        if !joined.is_empty() {
+            joined.push(' ');
+        }
+        joined.push_str(line);
+        if let Some(bytes) = available_df_bytes(&joined) {
+            return Some(bytes);
+        }
+    }
+    None
+}
+
+#[cfg_attr(
+    all(target_os = "linux", target_pointer_width = "64"),
+    allow(dead_code)
+)]
+fn is_df_capacity(field: &str) -> bool {
+    let Some(number) = field.strip_suffix('%') else {
+        return false;
+    };
+    !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+#[cfg_attr(
+    all(target_os = "linux", target_pointer_width = "64"),
+    allow(dead_code)
+)]
+fn available_df_bytes(record: &str) -> Option<u64> {
+    let fields: Vec<&str> = record.split_whitespace().collect();
+    for cap in 3..fields.len() {
+        if !is_df_capacity(fields[cap]) {
+            continue;
+        }
+        if fields[cap - 3].parse::<u64>().is_err() || fields[cap - 2].parse::<u64>().is_err() {
+            continue;
+        }
+        let Some(avail) = df_available_kib(fields[cap - 1]) else {
+            continue;
+        };
+        return Some(avail.saturating_mul(1024));
+    }
+    None
+}
+
+/// Signed `Available` count in KiB. A negative count is zero; a non-negative
+/// count becomes `u64`. A token that `i128` cannot parse falls back to `u64`.
+#[cfg_attr(
+    all(target_os = "linux", target_pointer_width = "64"),
+    allow(dead_code)
+)]
+fn df_available_kib(field: &str) -> Option<u64> {
+    if let Ok(value) = field.parse::<i128>() {
+        if value < 0 {
+            return Some(0);
+        }
+        return u64::try_from(value).ok();
+    }
+    field.parse().ok()
+}
+
 #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
 fn free_bytes(path: &Path) -> Result<u64, String> {
     let text = path
         .to_str()
         .ok_or_else(|| "temp path is not utf-8".to_string())?;
-    let out = Command::new("stat")
-        .args(["-f", "-c", "%a %S", text])
+    if text.is_empty() || text.starts_with('-') || text.contains('\0') {
+        return Err(format!("free space in {text}: path is not a df operand"));
+    }
+    let out = Command::new("df")
+        .args(["-k", "-P", text])
+        .env("LC_ALL", "C")
         .output()
         .map_err(|e| format!("free space in {text}: {e}"))?;
     if !out.status.success() {
@@ -7417,7 +7537,7 @@ fn free_bytes(path: &Path) -> Result<u64, String> {
         return Err(format!("free space in {text}: {}", err.trim()));
     }
     let got = String::from_utf8_lossy(&out.stdout);
-    parse_stat_free(&got).ok_or_else(|| format!("free space in {text}: {}", got.trim()))
+    parse_df_pk_free(&got).ok_or_else(|| format!("free space in {text}: {}", got.trim()))
 }
 
 #[cfg(test)]
@@ -7525,7 +7645,12 @@ mod rule_tests {
     }
 
     fn sample_meta() -> PartialMeta {
-        PartialMeta::new(&"c".repeat(40), "echo ok", &["grade/keep/*".to_string()])
+        PartialMeta::new(
+            &"c".repeat(40),
+            "refs/heads/main",
+            "echo ok",
+            &["grade/keep/*".to_string()],
+        )
     }
 
     #[test]
@@ -7725,6 +7850,7 @@ mod rule_tests {
         assert!(text.contains("refs/heads/one"), "{text}");
         assert!(text.contains("refs/heads/two"), "{text}");
         assert!(text.contains("#+partial_version: 1"), "{text}");
+        assert!(text.contains("#+trunk_ref: refs/heads/main"), "{text}");
         partial.finish().unwrap();
         assert!(!path.exists());
         let _ = fs::remove_dir_all(&dir);
@@ -7826,6 +7952,49 @@ mod rule_tests {
             PartialRead::Absent => panic!("partial file disappeared"),
             PartialRead::Ready { .. } => panic!("trunk mismatch was accepted"),
         }
+        let mut other_ref = meta.clone();
+        other_ref.trunk_ref = "refs/heads/develop".to_string();
+        match load_partial(&path, &other_ref).unwrap() {
+            PartialRead::Stale(why) => assert!(why.contains("trunk_ref"), "{why}"),
+            PartialRead::Absent => panic!("partial file disappeared"),
+            PartialRead::Ready { .. } => panic!("trunk ref mismatch was accepted"),
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_partial_refuses_a_symlink() {
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("kitline-partial-link-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("real.partial");
+        fs::write(&real, b"secret").unwrap();
+        let path = dir.join("plan.org.partial");
+        symlink(&real, &path).unwrap();
+        let Err(err) = load_partial(&path, &sample_meta()) else {
+            panic!("expected symlink rejection");
+        };
+        assert!(err.contains("refusing to read a symlink"), "{err}");
+        assert_eq!(fs::read(&real).unwrap(), b"secret");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_partial_refuses_a_non_regular_file() {
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("kitline-partial-dir-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("plan.org.partial");
+        fs::create_dir(&path).unwrap();
+        let Err(err) = load_partial(&path, &sample_meta()) else {
+            panic!("expected non-regular rejection");
+        };
+        assert!(err.contains("refusing to read a non-regular file"), "{err}");
+        assert!(path.is_dir());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -7947,6 +8116,87 @@ mod rule_tests {
             got.abs_diff(expected) <= 64 * 1024 * 1024,
             "got {got}, stat reported {expected}"
         );
+    }
+
+    #[test]
+    fn parse_df_pk_free_reads_gnu_and_bsd_rows() {
+        let gnu = "\
+Filesystem     1024-blocks      Used Available Capacity Mounted on
+/dev/nvme0n1p2   975644672 123456789 800000000      14% /
+";
+        assert_eq!(parse_df_pk_free(gnu), Some(800_000_000 * 1024));
+
+        let macos = "\
+Filesystem 1024-blocks    Used Available Capacity  Mounted on
+/dev/disk3s1s1 489620264 11234567  45000000    20%    /System/Volumes/Data
+";
+        assert_eq!(parse_df_pk_free(macos), Some(45_000_000 * 1024));
+
+        let spaced = "\
+Filesystem 1024-blocks Used Available Capacity Mounted on
+/dev/disk3s1s1 100 40 50 45% /Volumes/My Disk
+";
+        assert_eq!(parse_df_pk_free(spaced), Some(50 * 1024));
+
+        let name_spaces = "\
+Filesystem 1024-blocks Used Available Capacity Mounted on
+My Volume 1000 100 800 12% /mnt/data
+";
+        assert_eq!(parse_df_pk_free(name_spaces), Some(800 * 1024));
+
+        let wrapped = "\
+Filesystem     1024-blocks  Used Available Capacity Mounted on
+/dev/mapper/vg-very-long-name
+                 1024000  1000    900000      1% /mnt/data
+";
+        assert_eq!(parse_df_pk_free(wrapped), Some(900_000 * 1024));
+
+        let wrapped_mount = "\
+Filesystem 1024-blocks Used Available Capacity Mounted on
+/dev/disk3s1s1
+   100 40 50 45% /Volumes/My Disk
+";
+        assert_eq!(parse_df_pk_free(wrapped_mount), Some(50 * 1024));
+
+        // `df -k` without `-P` adds an iused percentage. Capacity is the first one.
+        let macos_iused = "\
+Filesystem   1024-blocks      Used Available Capacity iused    ifree %iused  Mounted on
+/dev/disk3s1s1  489620264  23456789 450000000    5%  1234  5678    1%   /Volumes/My Disk
+";
+        assert_eq!(parse_df_pk_free(macos_iused), Some(450_000_000 * 1024));
+
+        assert_eq!(
+            parse_df_pk_free("Filesystem 1024-blocks Used Available Capacity Mounted on\n"),
+            None
+        );
+        assert_eq!(parse_df_pk_free(""), None);
+        assert_eq!(parse_df_pk_free("not a df report\n"), None);
+
+        let negative = "\
+Filesystem 1024-blocks Used Available Capacity Mounted on
+/dev/ada0p2 1000000 1020000 -20000 102% /tmp
+";
+        assert_eq!(parse_df_pk_free(negative), Some(0));
+        assert_eq!(
+            parse_df_pk_free("/dev/ada0p2 1000000 1020000 -20000 102% /tmp"),
+            Some(0)
+        );
+
+        let percent_name = "\
+Filesystem 1024-blocks Used Available Capacity Mounted on
+Disk 1 50% 2048 1024 512 67% /mnt/x
+";
+        assert_eq!(parse_df_pk_free(percent_name), Some(512 * 1024));
+        assert_eq!(
+            parse_df_pk_free("Disk 1 50% 2048 1024 512 67% /mnt/x"),
+            Some(512 * 1024)
+        );
+        let percent_wrapped = "\
+Filesystem 1024-blocks Used Available Capacity Mounted on
+Disk 1 50%
+  2048 1024 512 67% /mnt/x
+";
+        assert_eq!(parse_df_pk_free(percent_wrapped), Some(512 * 1024));
     }
 }
 

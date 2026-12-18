@@ -838,6 +838,440 @@ fn plan_octal_400_is_rejected_without_panic() {
     assert!(err.contains("out of range"), "{err}");
 }
 
+#[test]
+fn bare_repository_advances_the_trunk_ref() {
+    let (scratch, repo) = seeded();
+    add_branch(&repo, scratch.path(), "feat", "widget.txt", "widget\n");
+    let bare = scratch.path().join("bare.git");
+    git(
+        scratch.path(),
+        &[
+            "clone",
+            "--bare",
+            "-q",
+            repo.to_str().unwrap(),
+            bare.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(git(&bare, &["rev-parse", "--is-bare-repository"]), "true");
+    assert_eq!(git(&bare, &["symbolic-ref", "HEAD"]), "refs/heads/main");
+    git(&bare, &["config", "user.name", "Test User"]);
+    git(&bare, &["config", "user.email", "test@example.invalid"]);
+    git(&bare, &["config", "commit.gpgsign", "false"]);
+    let before = git(&bare, &["rev-parse", "refs/heads/main"]);
+    let out = land(&bare, &["--branch", "feat"]);
+    assert_code(&out, 0);
+    let text = stdout(&out);
+    assert!(text.contains("LANDED"), "{text}");
+    let after = git(&bare, &["rev-parse", "refs/heads/main"]);
+    assert_ne!(after, before);
+    assert_eq!(git(&bare, &["rev-parse", "HEAD"]), after);
+    assert_eq!(show_file(&bare, "HEAD:widget.txt"), "widget\n");
+}
+
+#[test]
+fn push_then_local_trunk_failure_keeps_the_local_tip() {
+    let (scratch, repo) = seeded();
+    let before = head(&repo);
+    add_branch(&repo, scratch.path(), "feat", "widget.txt", "widget\n");
+    add_branch(&repo, scratch.path(), "later", "later.txt", "later\n");
+    let bare = bare_remote(scratch.path(), "accept.git", "#!/bin/sh\nexit 0\n");
+    git(&repo, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    let wrapper = scratch.path().join("git-ff-only-fails");
+    let quoted = shell_quote(&real_git());
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nprev=\nfor arg in \"$@\"; do\n  if [ \"$prev\" = merge ] && [ \"$arg\" = --ff-only ]; then\n    echo ff-only refused >&2\n    exit 1\n  fi\n  prev=$arg\ndone\nexec {quoted} \"$@\"\n",
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    let out = land_git(
+        &repo,
+        &[
+            "--branch", "feat", "--branch", "later", "--push", "--remote", "origin",
+        ],
+        &wrapper,
+    );
+    assert_code(&out, 1);
+    let text = stdout(&out);
+    assert!(text.contains("COMMIT-FAILED"), "{text}");
+    assert!(text.contains("remote advanced to "), "{text}");
+    assert!(
+        text.contains(&format!("local trunk stayed at {before}")),
+        "{text}"
+    );
+    assert!(text.contains(&format!("trunk_after {before}")), "{text}");
+    assert!(!text.contains("LANDED"), "{text}");
+    assert!(!text.contains("later"), "{text}");
+    assert_eq!(head(&repo), before);
+    let remote_sha = text
+        .split("remote advanced to ")
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap();
+    assert_ne!(remote_sha, before);
+    let listed = git(&repo, &["ls-remote", "origin", "refs/heads/main"]);
+    assert!(listed.starts_with(remote_sha), "{listed} vs {remote_sha}");
+    let missing = Command::new("git")
+        .args(["cat-file", "-e", "HEAD:later.txt"])
+        .current_dir(&repo)
+        .status()
+        .unwrap();
+    assert!(!missing.success(), "later branch was landed");
+}
+
+#[test]
+fn git_add_failure_after_a_hook_is_unresolved() {
+    let (scratch, repo) = seeded();
+    let before = head(&repo);
+    add_branch(&repo, scratch.path(), "feat", "widget.txt", "widget\n");
+    let hook = scratch.path().join("hook.sh");
+    fs::write(
+        &hook,
+        "#!/bin/sh\nidx=$(git rev-parse --path-format=absolute --git-path index)\nrm -rf \"$idx\"\nmkdir \"$idx\"\nexit 0\n",
+    )
+    .unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    let out = land(
+        &repo,
+        &["--branch", "feat", "--hook", hook.to_str().unwrap()],
+    );
+    assert_code(&out, 1);
+    let text = stdout(&out);
+    assert!(text.contains("UNRESOLVED"), "{text}");
+    assert!(text.contains("git add"), "{text}");
+    assert!(!text.contains("LANDED"), "{text}");
+    assert_eq!(head(&repo), before);
+}
+
+#[test]
+fn check_cmd_receives_the_branch_sha() {
+    let (scratch, repo) = seeded();
+    add_branch(&repo, scratch.path(), "feat", "widget.txt", "widget\n");
+    let sha = git(&repo, &["rev-parse", "feat"]);
+    let log = scratch.path().join("seen-sha.txt");
+    assert!(!log.display().to_string().contains('\''));
+    let cmd = format!("printf '%s\\n' \"$KITLINE_LAND_SHA\" > '{}'", log.display());
+    let out = land(&repo, &["--branch", "feat", "--check-cmd", &cmd]);
+    assert_code(&out, 0);
+    assert_eq!(fs::read_to_string(&log).unwrap(), format!("{sha}\n"));
+}
+
+#[test]
+fn per_branch_hook_prefers_the_full_ref_name() {
+    let (scratch, repo) = seeded();
+    checkout_new(&repo, "feature/foo");
+    commit_file(&repo, scratch.path(), "a.txt", "a\n", "feat: feature/foo\n");
+    checkout(&repo, "main");
+    let dir = scratch.path().join("hooks");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("foo.sh"),
+        "#!/bin/sh\nprintf 'WRONG\\n' >> \"$KITLINE_LAND_WORKTREE/hooked.txt\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("feature__foo"),
+        "#!/bin/sh\nprintf 'RIGHT\\n' >> \"$KITLINE_LAND_WORKTREE/hooked.txt\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(dir.join("foo.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(dir.join("feature__foo"), fs::Permissions::from_mode(0o755)).unwrap();
+    let out = land(
+        &repo,
+        &[
+            "--hooks-dir",
+            dir.to_str().unwrap(),
+            "--branch",
+            "feature/foo",
+        ],
+    );
+    assert_code(&out, 0);
+    assert_eq!(show_file(&repo, "HEAD:hooked.txt"), "RIGHT\n");
+}
+
+#[test]
+fn modify_delete_answer_removes_the_file() {
+    let (scratch, repo) = seeded();
+    commit_file(&repo, scratch.path(), "f.txt", "base\n", "chore: add f\n");
+    checkout_new(&repo, "feat");
+    git(&repo, &["rm", "-q", "f.txt"]);
+    commit_index(&repo, scratch.path(), "feat: delete f\n");
+    checkout(&repo, "main");
+    commit_file(&repo, scratch.path(), "f.txt", "ours\n", "feat: ours\n");
+    let answers = scratch.path().join("answers.toml");
+    let body = format!(
+        "[[answer]]\nbranch = \"feat\"\nfile = \"f.txt\"\nours_sha256 = \"{}\"\ntheirs_sha256 = \"{}\"\nresolution = \"\"\ndelete = true\n",
+        sha256_hex(b"ours\n"),
+        sha256_hex(b"")
+    );
+    fs::write(&answers, body).unwrap();
+    let out = land(
+        &repo,
+        &["--branch", "feat", "--answers", answers.to_str().unwrap()],
+    );
+    assert_code(&out, 0);
+    assert!(stdout(&out).contains("LANDED"), "{}", combined(&out));
+    let missing = Command::new("git")
+        .args(["cat-file", "-e", "HEAD:f.txt"])
+        .current_dir(&repo)
+        .status()
+        .unwrap();
+    assert!(!missing.success(), "deleted file is still on the trunk");
+}
+
+#[test]
+fn delete_answer_with_a_resolution_is_unresolved() {
+    let (scratch, repo) = seeded();
+    commit_file(&repo, scratch.path(), "f.txt", "base\n", "chore: add f\n");
+    checkout_new(&repo, "feat");
+    git(&repo, &["rm", "-q", "f.txt"]);
+    commit_index(&repo, scratch.path(), "feat: delete f\n");
+    checkout(&repo, "main");
+    commit_file(&repo, scratch.path(), "f.txt", "ours\n", "feat: ours\n");
+    let tip = head(&repo);
+    let answers = scratch.path().join("answers.toml");
+    let body = format!(
+        "[[answer]]\nbranch = \"feat\"\nfile = \"f.txt\"\nours_sha256 = \"{}\"\ntheirs_sha256 = \"{}\"\nresolution = \"nope\\n\"\ndelete = true\n",
+        sha256_hex(b"ours\n"),
+        sha256_hex(b"")
+    );
+    fs::write(&answers, body).unwrap();
+    let out = land(
+        &repo,
+        &["--branch", "feat", "--answers", answers.to_str().unwrap()],
+    );
+    assert_code(&out, 1);
+    let text = stdout(&out);
+    assert!(text.contains("UNRESOLVED"), "{text}");
+    assert!(
+        text.contains("delete answer cannot include a resolution"),
+        "{text}"
+    );
+    assert!(!text.contains("LANDED"), "{text}");
+    assert_eq!(head(&repo), tip);
+    assert_eq!(show_file(&repo, "HEAD:f.txt"), "ours\n");
+}
+
+#[test]
+fn empty_resolution_writes_an_empty_file() {
+    let (scratch, repo) = diverged("merge");
+    let answers = scratch.path().join("answers.toml");
+    let body = format!(
+        "[[answer]]\nbranch = \"feat\"\nfile = \"f.txt\"\nours_sha256 = \"{}\"\ntheirs_sha256 = \"{}\"\nresolution = \"\"\n",
+        sha256_hex(b"ours\n"),
+        sha256_hex(b"theirs\n")
+    );
+    fs::write(&answers, body).unwrap();
+    let out = land(
+        &repo,
+        &["--branch", "feat", "--answers", answers.to_str().unwrap()],
+    );
+    assert_code(&out, 0);
+    assert!(stdout(&out).contains("LANDED"), "{}", combined(&out));
+    assert_eq!(show_file(&repo, "HEAD:f.txt"), "");
+    let present = Command::new("git")
+        .args(["cat-file", "-e", "HEAD:f.txt"])
+        .current_dir(&repo)
+        .status()
+        .unwrap();
+    assert!(present.success(), "empty resolution deleted the file");
+}
+
+#[test]
+fn omitted_resolution_without_delete_exits_2() {
+    let (scratch, repo) = diverged("merge");
+    let before = head(&repo);
+    let answers = scratch.path().join("answers.toml");
+    let body = format!(
+        "[[answer]]\nbranch = \"feat\"\nfile = \"f.txt\"\nours_sha256 = \"{}\"\ntheirs_sha256 = \"{}\"\ndelete = false\n",
+        sha256_hex(b"ours\n"),
+        sha256_hex(b"theirs\n")
+    );
+    fs::write(&answers, body).unwrap();
+    let out = land(
+        &repo,
+        &["--branch", "feat", "--answers", answers.to_str().unwrap()],
+    );
+    assert_code(&out, 2);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("resolution"), "{err}");
+    assert!(!stdout(&out).contains("LANDED"), "{}", combined(&out));
+    assert_eq!(head(&repo), before);
+    assert_eq!(show_file(&repo, "HEAD:f.txt"), "ours\n");
+}
+
+#[test]
+fn omitted_resolution_deletes_a_modify_delete_file() {
+    let (scratch, repo) = seeded();
+    commit_file(&repo, scratch.path(), "f.txt", "base\n", "chore: add f\n");
+    checkout_new(&repo, "feat");
+    git(&repo, &["rm", "-q", "f.txt"]);
+    commit_index(&repo, scratch.path(), "feat: delete f\n");
+    checkout(&repo, "main");
+    commit_file(&repo, scratch.path(), "f.txt", "ours\n", "feat: ours\n");
+    let answers = scratch.path().join("answers.toml");
+    let body = format!(
+        "[[answer]]\nbranch = \"feat\"\nfile = \"f.txt\"\nours_sha256 = \"{}\"\ntheirs_sha256 = \"{}\"\ndelete = true\n",
+        sha256_hex(b"ours\n"),
+        sha256_hex(b"")
+    );
+    fs::write(&answers, body).unwrap();
+    let out = land(
+        &repo,
+        &["--branch", "feat", "--answers", answers.to_str().unwrap()],
+    );
+    assert_code(&out, 0);
+    assert!(stdout(&out).contains("LANDED"), "{}", combined(&out));
+    let missing = Command::new("git")
+        .args(["cat-file", "-e", "HEAD:f.txt"])
+        .current_dir(&repo)
+        .status()
+        .unwrap();
+    assert!(!missing.success(), "deleted file is still on the trunk");
+}
+
+#[test]
+fn delete_answer_drops_a_file_the_branch_modified() {
+    let (scratch, repo) = seeded();
+    commit_file(&repo, scratch.path(), "f.txt", "base\n", "chore: add f\n");
+    checkout_new(&repo, "feat");
+    commit_file(&repo, scratch.path(), "f.txt", "theirs\n", "feat: theirs\n");
+    commit_file(
+        &repo,
+        scratch.path(),
+        "widget.txt",
+        "widget\n",
+        "feat: widget\n",
+    );
+    checkout(&repo, "main");
+    git(&repo, &["rm", "-q", "f.txt"]);
+    commit_index(&repo, scratch.path(), "feat: delete f\n");
+    let answers = scratch.path().join("answers.toml");
+    let body = format!(
+        "[[answer]]\nbranch = \"feat\"\nfile = \"f.txt\"\nours_sha256 = \"{}\"\ntheirs_sha256 = \"{}\"\ndelete = true\n",
+        sha256_hex(b""),
+        sha256_hex(b"theirs\n")
+    );
+    fs::write(&answers, body).unwrap();
+    let out = land(
+        &repo,
+        &["--branch", "feat", "--answers", answers.to_str().unwrap()],
+    );
+    assert_code(&out, 0);
+    assert!(stdout(&out).contains("LANDED"), "{}", combined(&out));
+    assert_eq!(show_file(&repo, "HEAD:widget.txt"), "widget\n");
+    let missing = Command::new("git")
+        .args(["cat-file", "-e", "HEAD:f.txt"])
+        .current_dir(&repo)
+        .status()
+        .unwrap();
+    assert!(!missing.success(), "branch modification was restored");
+}
+
+#[test]
+fn delete_on_a_text_hunk_is_unresolved() {
+    let (scratch, repo) = diverged("merge");
+    let before = head(&repo);
+    let answers = scratch.path().join("answers.toml");
+    let body = format!(
+        "[[answer]]\nbranch = \"feat\"\nfile = \"f.txt\"\nours_sha256 = \"{}\"\ntheirs_sha256 = \"{}\"\nresolution = \"\"\ndelete = true\n",
+        sha256_hex(b"ours\n"),
+        sha256_hex(b"theirs\n")
+    );
+    fs::write(&answers, body).unwrap();
+    let out = land(
+        &repo,
+        &["--branch", "feat", "--answers", answers.to_str().unwrap()],
+    );
+    assert_code(&out, 1);
+    let text = stdout(&out);
+    assert!(text.contains("UNRESOLVED"), "{text}");
+    assert!(text.contains("not a text hunk"), "{text}");
+    assert!(!text.contains("LANDED"), "{text}");
+    assert_eq!(head(&repo), before);
+    assert_eq!(show_file(&repo, "HEAD:f.txt"), "ours\n");
+}
+
+#[test]
+fn empty_resolution_on_modify_delete_writes_an_empty_file() {
+    let (scratch, repo) = seeded();
+    commit_file(&repo, scratch.path(), "f.txt", "base\n", "chore: add f\n");
+    checkout_new(&repo, "feat");
+    git(&repo, &["rm", "-q", "f.txt"]);
+    commit_index(&repo, scratch.path(), "feat: delete f\n");
+    checkout(&repo, "main");
+    commit_file(&repo, scratch.path(), "f.txt", "ours\n", "feat: ours\n");
+    let answers = scratch.path().join("answers.toml");
+    let body = format!(
+        "[[answer]]\nbranch = \"feat\"\nfile = \"f.txt\"\nours_sha256 = \"{}\"\ntheirs_sha256 = \"{}\"\nresolution = \"\"\ndelete = false\n",
+        sha256_hex(b"ours\n"),
+        sha256_hex(b"")
+    );
+    fs::write(&answers, body).unwrap();
+    let out = land(
+        &repo,
+        &["--branch", "feat", "--answers", answers.to_str().unwrap()],
+    );
+    assert_code(&out, 0);
+    assert!(stdout(&out).contains("LANDED"), "{}", combined(&out));
+    assert_eq!(show_file(&repo, "HEAD:f.txt"), "");
+    let present = Command::new("git")
+        .args(["cat-file", "-e", "HEAD:f.txt"])
+        .current_dir(&repo)
+        .status()
+        .unwrap();
+    assert!(present.success(), "empty resolution deleted the file");
+}
+
+fn land_git(repo: &Path, args: &[&str], git_bin: &Path) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_kitline"))
+        .arg("land")
+        .arg("--repo")
+        .arg(repo)
+        .args(args)
+        .env("KITLINE_GIT", git_bin)
+        .output()
+        .unwrap()
+}
+
+fn real_git() -> PathBuf {
+    if let Some(path) = std::env::var_os("KITLINE_GIT").filter(|path| !path.is_empty()) {
+        return PathBuf::from(path);
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            let candidate = dir.join("git");
+            if is_executable(&candidate) {
+                return candidate;
+            }
+        }
+    }
+    for candidate in ["/usr/bin/git", "/bin/git"] {
+        let path = Path::new(candidate);
+        if is_executable(path) {
+            return path.to_path_buf();
+        }
+    }
+    panic!("git executable not found");
+}
+
+fn is_executable(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    meta.is_file() && meta.permissions().mode() & 0o111 != 0
+}
+
+fn shell_quote(path: &Path) -> String {
+    let text = path.to_str().expect("git path is utf-8");
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
 fn bare_remote(scratch: &Path, name: &str, hook: &str) -> PathBuf {
     let bare = scratch.join(name);
     git(scratch, &["init", "--bare", "-q", bare.to_str().unwrap()]);
