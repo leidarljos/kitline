@@ -23,8 +23,9 @@ pub use deedar::DeedId;
 pub use error::{Error, Result};
 pub use forge::{LandedSha, ReviewHandle, ReviewedHead, SetId};
 pub use gitcmd::{
-    git_timeout, wait_output_with_timeout, wait_pipeline_with_timeout, PipelineOutput, TimedOutput,
-    DEFAULT_GIT_TIMEOUT_SECS, GIT_TIMEOUT_ENV,
+    git_timeout, set_process_group, wait_output_with_timeout, wait_pgrp_output_with_timeout,
+    wait_pipeline_with_timeout, PipelineOutput, TimedOutput, DEFAULT_GIT_TIMEOUT_SECS,
+    GIT_TIMEOUT_ENV,
 };
 pub use kit::{
     default_deedar_store, kit_check, kit_diff, kit_freeze, kit_make, kit_pack, kit_provenance,
