@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.1 - 2026-12-18
+
+### Fixed
+
+- `kitline land` requires `resolution` when `delete` is false (exiting 2 instead of silently replacing hunks or truncating files), allows `delete = true` with `resolution` omitted for modify/delete conflicts, handles bare-repository trunk advancement, halts cleanly when local trunk sync fails after `--push`, checks `git add -A` after hooks, exports `KITLINE_LAND_SHA` to `--check-cmd`, prefers full-ref hook names over basenames, sets `GIT_TERMINAL_PROMPT=0`, follows symlinked temp parents in `atomic_write`, and handles 7-char conflict markers vs Setext headings cleanly.
+- `kitline triage` rejects `--check-timeout 0`, records `#+trunk_ref:` in partial plans to invalidate stale resumes across same-SHA trunk switches, refuses symlinks and non-regular files in `load_partial`, and parses `df -k -P` on non-Linux hosts with `LC_ALL=C`, negative BSD available counts, and `%` tokens in filesystem names.
+
 ## 0.5.0 - 2026-12-18
 
 ### Added
