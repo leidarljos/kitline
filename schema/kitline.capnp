@@ -54,6 +54,7 @@ struct TriageRow {
   conflicts @13 :Text;
   dropped @14 :Text;
   reason @15 :Text;
+  builds @16 :Text;
 }
 
 struct TriagePlan {
@@ -136,4 +137,29 @@ struct PlanReport {
   manuals @9 :List(Text);
   script @10 :Text;
   writeScript @11 :Bool;
+}
+
+enum LandVerdict {
+  landed @0;
+  notUseful @1;
+  unresolved @2;
+  testFailed @3;
+  commitFailed @4;
+  pushFailed @5;
+}
+
+struct LandRow {
+  branch @0 :Text;
+  verdict @1 :LandVerdict;
+  commitSha @2 :Text;
+  detail @3 :Text;
+}
+
+struct LandReport {
+  repo @0 :Text;
+  trunk @1 :Text;
+  remote @2 :Text;
+  trunkBefore @3 :Text;
+  trunkAfter @4 :Text;
+  rows @5 :List(LandRow);
 }

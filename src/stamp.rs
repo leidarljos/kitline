@@ -217,19 +217,14 @@ fn stable_patch_id(repo: &Path, sha: &str) -> Result<Option<String>, String> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|e| format!("patch-id: {e}"))?;
-    {
-        let mut stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| "patch-id: stdin unavailable".to_string())?;
-        stdin
-            .write_all(&diff.stdout)
-            .map_err(|e| format!("patch-id: {e}"))?;
-    }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("patch-id: {e}"))?;
+    let child = cmd.spawn().map_err(|e| format!("patch-id: {e}"))?;
+    let out = kitline_core::wait_output_with_timeout(
+        child,
+        Some(&diff.stdout),
+        kitline_core::git_timeout(),
+        "patch-id",
+    )
+    .map_err(|e| format!("patch-id: {e}"))?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }

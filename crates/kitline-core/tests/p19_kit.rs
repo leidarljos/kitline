@@ -641,3 +641,142 @@ fn kit_diff_classifies_rebased_modified_added_and_provenance_attests_files() {
     assert!(prov.contains("\"kit.bundle\""), "{prov}");
     assert!(prov.contains(&cid3.to_string()), "{prov}");
 }
+
+fn private_names(root: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for ent in rd.flatten() {
+            let name = ent.file_name().to_string_lossy().into_owned();
+            if name == ".git" {
+                continue;
+            }
+            let path = ent.path();
+            if name.starts_with(".kitline-")
+                || name.starts_with("kitline-kit-")
+                || (name.starts_with('.') && name.contains(".tmp"))
+            {
+                out.push(path.display().to_string());
+            }
+            if path.is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+    out
+}
+
+fn sha256_file(path: &Path) -> String {
+    let out = std::process::Command::new("sha256sum")
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_string()
+}
+
+#[test]
+fn private_temps_are_removed_after_verify() {
+    let root = common::Tmp::new();
+    let scratch = root.path().join("isolated-tmp");
+    std::fs::create_dir_all(&scratch).unwrap();
+    common::reexec(
+        "private_temps_are_removed_after_verify_inner",
+        &[("TMPDIR", scratch.to_str().unwrap())],
+    );
+    let left = private_names(&scratch);
+    assert!(left.is_empty(), "{left:?}");
+}
+
+#[test]
+#[ignore]
+fn private_temps_are_removed_after_verify_inner() {
+    let root = common::Tmp::new();
+    let repo = common::repo(root.path());
+    common::write(&repo.path, "f", "a\n");
+    common::commit(
+        &repo.path,
+        "base\n",
+        "2020-01-01T00:00:00+0000",
+        "2020-01-01T00:00:00+0000",
+    );
+    let base = common::head(&repo.path);
+    common::write(&repo.path, "f", "a\nb\n");
+    commit_with_id(
+        &repo.path,
+        "first\n",
+        "2020-01-02T00:00:00+0000",
+        "2020-01-02T00:00:00+0000",
+    );
+    let tip = common::head(&repo.path);
+    let out = root.path().join("kit");
+    let store = root.path().join("store");
+
+    let made = kit_make(&repo.path, &format!("{base}..{tip}"), &out, &store, None).unwrap();
+    let checked = kit_verify(&repo.path, &out, &store).unwrap();
+    assert!(identical(&made.revision, &checked));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for name in [
+            "MSG.txt",
+            "manifest.toml",
+            "series.mbox",
+            "SHA256SUMS",
+            "kit.bundle",
+        ] {
+            let mode = std::fs::metadata(out.join(name))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "{name}");
+        }
+    }
+    let after_ok = private_names(root.path());
+    assert!(after_ok.is_empty(), "{after_ok:?}");
+    let after_tmp = private_names(&std::env::temp_dir());
+    assert!(after_tmp.is_empty(), "{after_tmp:?}");
+
+    let sums = out.join("SHA256SUMS");
+    let original = std::fs::read_to_string(&sums).unwrap();
+    std::fs::write(&sums, "00".repeat(32) + "  kit.bundle\n").unwrap();
+    assert!(kit_verify(&repo.path, &out, &store).is_err());
+    std::fs::write(&sums, &original).unwrap();
+
+    let bundle = out.join("kit.bundle");
+    let mut bytes = std::fs::read(&bundle).unwrap();
+    let i = bytes.len() / 2;
+    bytes[i] ^= 0x01;
+    std::fs::write(&bundle, &bytes).unwrap();
+    let hex = sha256_file(&bundle);
+    let mut lines = String::new();
+    for line in original.lines() {
+        if let Some((_, name)) = line.split_once("  ") {
+            if name == "kit.bundle" {
+                lines.push_str(&hex);
+                lines.push_str("  kit.bundle\n");
+                continue;
+            }
+        }
+        lines.push_str(line);
+        lines.push('\n');
+    }
+    std::fs::write(&sums, lines).unwrap();
+    assert!(kit_verify(&repo.path, &out, &store).is_err());
+    let after_fail = private_names(root.path());
+    assert!(after_fail.is_empty(), "{after_fail:?}");
+    let after_fail_tmp = private_names(&std::env::temp_dir());
+    assert!(after_fail_tmp.is_empty(), "{after_fail_tmp:?}");
+}

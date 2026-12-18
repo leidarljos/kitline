@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.5.0 - 2026-12-18
+
+### Added
+
+- `kitline land` squash-applies a head in an isolated worktree. Conflict answers are keyed by `(file, ours_sha256, theirs_sha256)`, and an answer that does not match the conflict is rejected as `STALE-ANSWER`. Post-splice hooks run from a snapshot taken before the splice. `--check-cmd` is compared with a baseline of the same command. The commit is verified, and `--push` pushes that commit after the check. Reports are Cap'n Proto or JSON. The verdict is `LANDED`, `NOT-USEFUL`, `UNRESOLVED`, `TEST-FAILED`, `COMMIT-FAILED`, or `PUSH-FAILED`.
+- `kitline triage --check-cmd` runs a shell command in a private checkout of a clean merge tree. `--check-timeout` bounds each branch (default 300 seconds, `KITLINE_CHECK_TIMEOUT_SECS`). The result is a `builds` column and the `TriageRow.builds` Cap'n Proto field, apart from the textual `applies` and `conflicts` columns. With no command, the `builds` cell is empty.
+- `kitline triage --resume` streams each graded row to `<out>.partial` as that head finishes, and removes the file when the plan is written. A later run reuses a row when the branch, sha, trunk, check command, and keep globs match, including a truncated last line. `KITLINE_MIN_FREE_BYTES` is the free-space floor checked before the run.
+
+### Changed
+
+- The received-kit verifier and packer keep intermediates in private temporary directories (mode `0700`) and remove those directories on error paths. Predictable `.tmp` paths are eliminated.
+
+### Fixed
+
+- `kitline stamp` feeds a large diff without deadlocking the pipe. Shared Git hook-guard compatibility is verified end-to-end.
+
 ## 0.4.1 - 2026-12-17
 
 ### Changed

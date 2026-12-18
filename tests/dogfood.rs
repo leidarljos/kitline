@@ -1,6 +1,7 @@
 use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -920,5 +921,200 @@ fn triage_handles_partial_clone_in_place_and_emits_capnp() {
             .any(|r| r.branch == b"refs/remotes/origin/feature"),
         "{:?}",
         wire.rows
+    );
+}
+
+fn real_git() -> &'static str {
+    if Path::new("/usr/bin/git").is_file() {
+        "/usr/bin/git"
+    } else {
+        "git"
+    }
+}
+
+fn hook_guard(dir: &Path) -> PathBuf {
+    let path = dir.join("git-hook-guard");
+    let script = format!(
+        r#"#!/bin/sh
+if [ -n "${{GIT_CONFIG_GLOBAL:-}}" ] || [ -n "${{GIT_CONFIG_SYSTEM:-}}" ] || [ -n "${{GIT_CONFIG_NOSYSTEM:-}}" ]; then
+  echo "refused git config override" >&2
+  exit 97
+fi
+prev=
+for arg in "$@"; do
+  low=$(printf '%s' "$arg" | tr 'A-Z' 'a-z')
+  case "$low" in
+    -ccore.hookspath*)
+      echo "refused hooksPath override" >&2
+      exit 97
+      ;;
+  esac
+  case "$prev" in
+    -c)
+      case "$low" in
+        core.hookspath*)
+          echo "refused hooksPath override" >&2
+          exit 97
+          ;;
+      esac
+      ;;
+  esac
+  case "$arg" in
+    -c) prev=-c ;;
+    *) prev= ;;
+  esac
+done
+exec {git} "$@"
+"#,
+        git = real_git()
+    );
+    fs::write(&path, script).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+fn guarded(bin: &str, guard: &Path, args: &[&str]) -> std::process::Output {
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
+        .env("KITLINE_GIT", guard)
+        .env_remove("KITLINE_GIT_CONFIG")
+        .env_remove("GIT_CONFIG_GLOBAL")
+        .env_remove("GIT_CONFIG_SYSTEM")
+        .env_remove("GIT_CONFIG_NOSYSTEM");
+    cmd.output().unwrap()
+}
+
+#[test]
+fn hook_guard_allows_stamp_track_and_kit() {
+    let root = tmp();
+    let repo = root.join("repo");
+    init(&repo);
+    commit_file(&repo, "README", "one\n", "base", "2020-01-01T00:00:00Z");
+    let base = git(&repo, &["rev-parse", "HEAD"]);
+    let guard = hook_guard(&root);
+    let bin = env!("CARGO_BIN_EXE_kitline");
+
+    let stamped = guarded(bin, &guard, &["stamp", "-m", "feat: guarded"]);
+    assert_eq!(
+        stamped.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&stamped.stderr)
+    );
+    let message = String::from_utf8(stamped.stdout).unwrap();
+    assert!(message.contains("feat: guarded"), "{message}");
+    let id = message
+        .lines()
+        .find_map(|line| line.strip_prefix("Kitline-Change: "))
+        .expect(&message)
+        .trim()
+        .to_string();
+    let msg_path = root.join("msg.txt");
+    fs::write(&msg_path, &message).unwrap();
+    fs::write(repo.join("feature.txt"), "guarded\n").unwrap();
+    git(&repo, &["add", "feature.txt"]);
+    git(&repo, &["commit", "-q", "-F", msg_path.to_str().unwrap()]);
+    let tip = git(&repo, &["rev-parse", "HEAD"]);
+
+    let carried = guarded(
+        bin,
+        &guard,
+        &[
+            "stamp",
+            "--from",
+            "HEAD",
+            "--repo",
+            repo.to_str().unwrap(),
+            "-m",
+            "feat: from",
+        ],
+    );
+    assert_eq!(
+        carried.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&carried.stderr)
+    );
+    let carried_text = String::from_utf8(carried.stdout).unwrap();
+    assert!(
+        carried_text.contains(&format!("Kitline-Change: {id}")),
+        "{carried_text}"
+    );
+
+    let tracked = guarded(
+        bin,
+        &guard,
+        &["track", "HEAD", "--repo", repo.to_str().unwrap()],
+    );
+    assert_eq!(
+        tracked.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&tracked.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&tracked.stdout).trim(), id);
+
+    commit_file(
+        &repo,
+        "plain.txt",
+        "plain\n",
+        "plain change",
+        "2020-01-02T00:00:00Z",
+    );
+    let fallback = guarded(
+        bin,
+        &guard,
+        &["track", "HEAD", "--repo", repo.to_str().unwrap()],
+    );
+    assert_eq!(
+        fallback.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&fallback.stderr)
+    );
+    let fb = String::from_utf8_lossy(&fallback.stdout).trim().to_string();
+    assert!(
+        fb.starts_with("patch-id:") && fb.len() == "patch-id:".len() + 40,
+        "{fb}"
+    );
+
+    let kit_dir = root.join("kit");
+    let made = guarded(
+        bin,
+        &guard,
+        &[
+            "kit",
+            "make",
+            &format!("{base}..{tip}"),
+            "--repo",
+            repo.to_str().unwrap(),
+            "--out",
+            kit_dir.to_str().unwrap(),
+            "--no-deed",
+        ],
+    );
+    assert_eq!(
+        made.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&made.stderr)
+    );
+    let checked = guarded(
+        bin,
+        &guard,
+        &[
+            "kit",
+            "verify",
+            kit_dir.to_str().unwrap(),
+            "--repo",
+            repo.to_str().unwrap(),
+            "--no-deed",
+        ],
+    );
+    assert_eq!(
+        checked.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&checked.stderr)
     );
 }

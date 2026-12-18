@@ -2,6 +2,7 @@ mod emit;
 mod gitutil;
 mod gixview;
 mod kit_cmd;
+mod land;
 mod model;
 mod plan;
 mod scan;
@@ -10,13 +11,14 @@ mod store;
 mod triage;
 
 const HELP: &str = "\
-kitline grades a pile of branches, stamps a change, and packs or verifies a kit.
+kitline grades a pile of branches, lands them safely, stamps a change, and packs or verifies a kit.
 
-  kitline triage <repo> [--trunk main] [--out plan.org] [--keep GLOB] [--capnp | --capnp-out FILE]
+  kitline triage <repo> [--trunk main] [--out plan.org] [--keep GLOB] [--resume] [--check-cmd CMD] [--check-timeout SECS] [--capnp | --capnp-out FILE]
   kitline triage verify <plan.org>
   kitline triage check <repo> [--trunk main] [--keep GLOB]...
   kitline triage prune <plan.org> [--remote NAME] [--chunk N] [--local-only] [--skip-checked-out] [--bundle FILE] [--manifest FILE] [--backup-dir DIR] [--full-bundle | --no-bundle] [--apply]
   kitline triage backups [--dir DIR] [--prune] [--apply] [--max-age DAYS] [--max-mb N] [--keep N] [--all] [--include-scratch]
+  kitline land [--repo PATH] [--trunk main] [--remote origin] [--plan plan.org | --branch REF]... [--answers FILE] [--hook FILE] [--hooks-dir DIR] [--check-cmd CMD] [--check-timeout SECS] [--baseline FILE] [--push] [--stop-on-error] [--dump-conflicts DIR] [--out FILE] [--json | --capnp | --capnp-out FILE]
   kitline kit make <base..tip> --out <dir> [--repo PATH] [--store PATH | --no-deed] [--capnp]
   kitline kit verify <kit-dir> [--repo PATH] [--store PATH | --no-deed] [--freeze] [--capnp]
   kitline kit diff <kit-a> <kit-b> [--json]
@@ -26,8 +28,15 @@ kitline grades a pile of branches, stamps a change, and packs or verifies a kit.
   kitline --workspace FILE --report FILE --script FILE [--tickets] [--capnp-out FILE]
   kitline --version
 
-triage writes plan.org. DROP is already upstream. STACKS groups the
-rest. ORDER lists them parent before child.
+triage writes plan.org with KEEP, DROP, REBASE, REST, UNSORTED, STACKS, ORDER,
+and RUNS. DROP is already upstream. STACKS groups the rest. ORDER lists them
+parent before child. --check-cmd runs a build check on clean merge trees into
+the builds column, separate from textual applies/conflicts. --resume continues
+from <out>.partial for matching (branch, sha) rows.
+land squash-applies branches in a disposable worktree with hash-keyed conflict
+splicing (STALE-ANSWER on hash mismatch), snapshotted hooks, baseline-compared
+checks, and verified commit/push. Verdicts: LANDED, NOT-USEFUL, UNRESOLVED,
+TEST-FAILED, COMMIT-FAILED, PUSH-FAILED.
 prune writes a manifest of the heads it deletes. A head already on the trunk
 adds no bundle. Any other head is stored as a thin bundle against that trunk.
 `--full-bundle` writes the old self-contained bundle. backups lists those
@@ -52,6 +61,7 @@ pub fn run() -> i32 {
     };
     match first {
         "triage" => triage::run(),
+        "land" => land::run_land(),
         "kit" => kit_cmd::run_kit(),
         "stamp" => stamp::run_stamp(),
         "track" => stamp::run_track(),

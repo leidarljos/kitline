@@ -5,14 +5,21 @@ One command installs a prebuilt kitline: curl -fsSL https://github.com/leidarljo
 The script checks SHA256SUMS, then copies the binary to $HOME/.local/bin.
 Set KITLINE_INSTALL_DIR to choose a different directory.
 
-A bare clone, then a plan. kitline does not push.
+A bare clone, then a plan. =kitline triage= does not push.
+=kitline triage prune --apply= and =kitline land --push= push when
+those flags are set.
 
 #+begin_src sh
 git clone --bare https://github.com/leidarljos/ljos.git /tmp/ljos.git
 kitline triage /tmp/ljos.git --trunk main --out plan.org
 #+end_src
 
-plan.org has DROP, STACKS, and ORDER. Parents land before children.
+plan.org lists KEEP, DROP, REBASE, REST, UNSORTED, STACKS, and ORDER.
+RUNS names a copy-run when one exists. Parents land before children.
+=--check-cmd= fills the =builds= column from a command run in a
+private checkout of the clean merge tree, apart from =applies= and
+=conflicts=. =--resume= continues from =<out>.partial= when the
+branch, sha, trunk, check command, and keep globs match.
 
 #+begin_src sh
 rm -rf /tmp/kitline-qs
@@ -30,7 +37,34 @@ kitline track HEAD
 #+end_src
 
 verify re-checks every DROP row, parent-before-child order, cited
-commits, each branch tip, the ahead and behind counts, and the snapshot.
+commits, each branch tip, the ahead and behind counts, each run in
+RUNS, and the snapshot.
 =#+include= and =#+exclude= select the heads in that snapshot.
+A glob that starts with =refs/= matches the full ref name
+(=refs/heads/*=, =refs/remotes/origin/*=). Any other glob matches
+the short branch name.
 stamp prints a message carrying Kitline-Change. Commit that message,
 then track prints the id.
+
+=kitline triage check= fails when a non-KEEP head remains, or when a
+literal =--keep= name is missing.
+
+#+begin_src sh
+kitline triage check . --trunk main
+#+end_src
+
+=kitline land= squash-applies a head in an isolated worktree. Conflict
+answers are keyed by =(file, ours_sha256, theirs_sha256)=. =--push=
+pushes the verified commit.
+
+#+begin_src sh
+kitline land --plan plan.org --check-cmd "make test" --push
+#+end_src
+
+=kitline kit make= packs a =BASE..TIP= range whose commits carry
+Kitline-Change. =kitline kit verify= checks that kit against a repo.
+
+#+begin_src sh
+kitline kit make BASE..TIP --out /tmp/kit --repo . --no-deed
+kitline kit verify /tmp/kit --repo . --no-deed
+#+end_src

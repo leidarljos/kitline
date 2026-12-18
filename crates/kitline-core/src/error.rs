@@ -18,6 +18,8 @@ pub enum Error {
     Merge(String),
     /// A commit with no tree change, named by its object id.
     Empty(String),
+    /// A subprocess exceeded its timeout.
+    Timeout(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -35,6 +37,7 @@ impl fmt::Display for Error {
             Self::Deed(s) => write!(f, "deed: {s}"),
             Self::Merge(commit) => write!(f, "merge commit {commit}"),
             Self::Empty(commit) => write!(f, "empty commit {commit}"),
+            Self::Timeout(msg) => write!(f, "{msg}"),
         }
     }
 }

@@ -213,6 +213,12 @@ mod tests {
         assert_eq!(args.len(), PINNED.len() * 2);
         assert!(args.windows(2).any(|w| w == ["-c", "core.quotePath=true"]));
         assert!(!args.iter().any(|v| v.starts_with("core.fsmonitor=")));
+        assert!(
+            !args
+                .iter()
+                .any(|v| v.to_ascii_lowercase().contains("hookspath")),
+            "operator mode must not override core.hooksPath"
+        );
     }
 
     #[test]

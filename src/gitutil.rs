@@ -78,7 +78,7 @@ pub fn rev(dir: &Path, spec: &str) -> Option<String> {
     if let Some(got) = store::rev(dir, spec) {
         return got;
     }
-    ok(dir, &["rev-parse", "--verify", spec])
+    ok(dir, &["rev-parse", "--verify", "--end-of-options", spec])
 }
 
 pub fn tree_of(dir: &Path, spec: &str) -> Option<String> {

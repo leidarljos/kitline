@@ -116,6 +116,7 @@ pub struct WireTriageRow {
     pub conflicts: String,
     pub dropped: String,
     pub reason: String,
+    pub builds: String,
 }
 
 /// Wire payload for `kitline triage --capnp` / `--capnp-out`.
@@ -134,6 +135,63 @@ pub struct WireTriagePlan {
     pub order_count: u64,
     pub runs_count: u64,
     pub order_lines: Vec<String>,
+}
+
+/// Outcome of trying to land one graded head.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WireLandVerdict {
+    Landed,
+    NotUseful,
+    Unresolved,
+    TestFailed,
+    CommitFailed,
+    PushFailed,
+}
+
+impl From<WireLandVerdict> for kitline_capnp::LandVerdict {
+    fn from(value: WireLandVerdict) -> Self {
+        match value {
+            WireLandVerdict::Landed => Self::Landed,
+            WireLandVerdict::NotUseful => Self::NotUseful,
+            WireLandVerdict::Unresolved => Self::Unresolved,
+            WireLandVerdict::TestFailed => Self::TestFailed,
+            WireLandVerdict::CommitFailed => Self::CommitFailed,
+            WireLandVerdict::PushFailed => Self::PushFailed,
+        }
+    }
+}
+
+impl From<kitline_capnp::LandVerdict> for WireLandVerdict {
+    fn from(value: kitline_capnp::LandVerdict) -> Self {
+        match value {
+            kitline_capnp::LandVerdict::Landed => Self::Landed,
+            kitline_capnp::LandVerdict::NotUseful => Self::NotUseful,
+            kitline_capnp::LandVerdict::Unresolved => Self::Unresolved,
+            kitline_capnp::LandVerdict::TestFailed => Self::TestFailed,
+            kitline_capnp::LandVerdict::CommitFailed => Self::CommitFailed,
+            kitline_capnp::LandVerdict::PushFailed => Self::PushFailed,
+        }
+    }
+}
+
+/// One branch in a landing report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireLandRow {
+    pub branch: String,
+    pub verdict: WireLandVerdict,
+    pub commit_sha: String,
+    pub detail: String,
+}
+
+/// Wire payload for a landing report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireLandReport {
+    pub repo: String,
+    pub trunk: String,
+    pub remote: String,
+    pub trunk_before: String,
+    pub trunk_after: String,
+    pub rows: Vec<WireLandRow>,
 }
 
 /// One node in a workspace landing `PlanReport`.
@@ -367,6 +425,7 @@ pub fn encode_triage_plan(value: &WireTriagePlan) -> Vec<u8> {
                 dst.set_conflicts(&row.conflicts);
                 dst.set_dropped(&row.dropped);
                 dst.set_reason(&row.reason);
+                dst.set_builds(&row.builds);
             }
         }
         root.set_stacks(value.stacks);
@@ -409,6 +468,7 @@ pub fn decode_triage_plan(bytes: &[u8]) -> Result<WireTriagePlan> {
             conflicts: read_text(r.get_conflicts())?,
             dropped: read_text(r.get_dropped())?,
             reason: read_text(r.get_reason())?,
+            builds: read_text(r.get_builds())?,
         });
     }
     Ok(WireTriagePlan {
@@ -425,6 +485,57 @@ pub fn decode_triage_plan(bytes: &[u8]) -> Result<WireTriagePlan> {
         order_count: root.get_order_count(),
         runs_count: root.get_runs_count(),
         order_lines: read_text_list(root.get_order_lines())?,
+    })
+}
+
+pub fn encode_land_report(value: &WireLandReport) -> Vec<u8> {
+    let mut msg = Builder::new_default();
+    {
+        let mut root = msg.init_root::<kitline_capnp::land_report::Builder<'_>>();
+        root.set_repo(&value.repo);
+        root.set_trunk(&value.trunk);
+        root.set_remote(&value.remote);
+        root.set_trunk_before(&value.trunk_before);
+        root.set_trunk_after(&value.trunk_after);
+        {
+            let mut rows = root.reborrow().init_rows(value.rows.len() as u32);
+            for (idx, row) in value.rows.iter().enumerate() {
+                let mut dst = rows.reborrow().get(idx as u32);
+                dst.set_branch(&row.branch);
+                dst.set_verdict(row.verdict.into());
+                dst.set_commit_sha(&row.commit_sha);
+                dst.set_detail(&row.detail);
+            }
+        }
+    }
+    serialize::write_message_to_words(&msg)
+}
+
+pub fn decode_land_report(bytes: &[u8]) -> Result<WireLandReport> {
+    let mut slice = bytes;
+    let reader = serialize::read_message_from_flat_slice(&mut slice, ReaderOptions::new())
+        .map_err(capnp_err)?;
+    let root = reader
+        .get_root::<kitline_capnp::land_report::Reader<'_>>()
+        .map_err(capnp_err)?;
+    let rows_reader = root.get_rows().map_err(capnp_err)?;
+    let mut rows = Vec::with_capacity(rows_reader.len() as usize);
+    for idx in 0..rows_reader.len() {
+        let r = rows_reader.get(idx);
+        rows.push(WireLandRow {
+            branch: read_text(r.get_branch())?,
+            verdict: r.get_verdict().map_err(enum_err)?.into(),
+            commit_sha: read_text(r.get_commit_sha())?,
+            detail: read_text(r.get_detail())?,
+        });
+    }
+    Ok(WireLandReport {
+        repo: read_text(root.get_repo())?,
+        trunk: read_text(root.get_trunk())?,
+        remote: read_text(root.get_remote())?,
+        trunk_before: read_text(root.get_trunk_before())?,
+        trunk_after: read_text(root.get_trunk_after())?,
+        rows,
     })
 }
 
@@ -690,6 +801,7 @@ mod tests {
                 conflicts: String::new(),
                 dropped: String::new(),
                 reason: "applies".into(),
+                builds: "ci/linux".into(),
             }],
             stacks: 1,
             order_count: 1,
@@ -761,6 +873,71 @@ mod tests {
         assert_eq!(
             decode_plan_report(&encode_plan_report(&report)).unwrap(),
             report
+        );
+    }
+
+    #[test]
+    fn land_report_roundtrip() {
+        let report = WireLandReport {
+            repo: "/tmp/repo".into(),
+            trunk: "main".into(),
+            remote: "origin".into(),
+            trunk_before: "a".repeat(40),
+            trunk_after: "b".repeat(40),
+            rows: vec![
+                WireLandRow {
+                    branch: "refs/heads/feat".into(),
+                    verdict: WireLandVerdict::Landed,
+                    commit_sha: "c".repeat(40),
+                    detail: String::new(),
+                },
+                WireLandRow {
+                    branch: "refs/heads/wip".into(),
+                    verdict: WireLandVerdict::NotUseful,
+                    commit_sha: String::new(),
+                    detail: "empty".into(),
+                },
+                WireLandRow {
+                    branch: "refs/heads/open".into(),
+                    verdict: WireLandVerdict::Unresolved,
+                    commit_sha: String::new(),
+                    detail: "conflict".into(),
+                },
+                WireLandRow {
+                    branch: "refs/heads/red".into(),
+                    verdict: WireLandVerdict::TestFailed,
+                    commit_sha: String::new(),
+                    detail: "test failed".into(),
+                },
+                WireLandRow {
+                    branch: "refs/heads/commit".into(),
+                    verdict: WireLandVerdict::CommitFailed,
+                    commit_sha: String::new(),
+                    detail: "commit failed".into(),
+                },
+                WireLandRow {
+                    branch: "refs/heads/push".into(),
+                    verdict: WireLandVerdict::PushFailed,
+                    commit_sha: "d".repeat(40),
+                    detail: "push failed".into(),
+                },
+            ],
+        };
+        assert_eq!(
+            decode_land_report(&encode_land_report(&report)).unwrap(),
+            report
+        );
+        let empty = WireLandReport {
+            repo: String::new(),
+            trunk: "main".into(),
+            remote: String::new(),
+            trunk_before: String::new(),
+            trunk_after: String::new(),
+            rows: Vec::new(),
+        };
+        assert_eq!(
+            decode_land_report(&encode_land_report(&empty)).unwrap(),
+            empty
         );
     }
 }

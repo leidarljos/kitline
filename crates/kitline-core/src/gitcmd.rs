@@ -1,6 +1,6 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
@@ -11,12 +11,14 @@ pub const GIT_TIMEOUT_ENV: &str = "KITLINE_GIT_TIMEOUT_SECS";
 pub const DEFAULT_GIT_TIMEOUT_SECS: u64 = 120;
 const WAIT_BACKOFF_MS: &[u64] = &[1, 2, 4, 8, 20];
 
+#[derive(Debug)]
 pub struct TimedOutput {
     pub status: ExitStatus,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
 }
 
+#[derive(Debug)]
 pub struct PipelineOutput {
     pub left: TimedOutput,
     pub right: TimedOutput,
@@ -70,10 +72,47 @@ fn join_feeder(
     }
 }
 
+/// Put a child process into its own process group on Unix so a timeout
+/// can terminate the entire spawned tree (shells + grandchildren).
+pub fn set_process_group(cmd: &mut Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        CommandExt::process_group(cmd, 0);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = cmd;
+    }
+}
+
+#[cfg(unix)]
+fn kill_process_group(pid: u32) {
+    const SIGKILL: i32 = 9;
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    let Ok(pid) = i32::try_from(pid) else {
+        return;
+    };
+    if pid <= 0 {
+        return;
+    }
+    // SAFETY: `pid` is this child's id and fits in `i32`. The negative
+    // value selects the process group from `set_process_group`.
+    unsafe {
+        kill(-pid, SIGKILL);
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_process_group(_pid: u32) {}
+
 fn poll_child_until(
     child: &mut Child,
     timeout: Duration,
     label: &str,
+    kill_pgrp: bool,
 ) -> std::io::Result<ExitStatus> {
     let deadline = Instant::now() + timeout;
     let mut step = 0usize;
@@ -89,6 +128,9 @@ fn poll_child_until(
         }
         let now = Instant::now();
         if now >= deadline {
+            if kill_pgrp {
+                kill_process_group(child.id());
+            }
             let _ = child.kill();
             let _ = child.wait();
             return Err(std::io::Error::new(
@@ -168,13 +210,12 @@ fn poll_pair_until(
     }
 }
 
-/// Wait for a spawned child with concurrent stdin feeding and stdout/stderr draining.
-/// Kills and reaps the child if `timeout` elapses.
-pub fn wait_output_with_timeout(
+fn wait_output_inner(
     mut child: Child,
     stdin: Option<&[u8]>,
     timeout: Duration,
     label: &str,
+    kill_pgrp: bool,
 ) -> std::io::Result<TimedOutput> {
     let stdin_pipe = child.stdin.take();
     let stdout_pipe = child.stdout.take();
@@ -199,7 +240,7 @@ pub fn wait_output_with_timeout(
         let out_reader = spawn_drain(scope, stdout_pipe);
         let err_reader = spawn_drain(scope, stderr_pipe);
 
-        let status = poll_child_until(&mut child, timeout, label);
+        let status = poll_child_until(&mut child, timeout, label, kill_pgrp);
 
         stdin_err = join_feeder(feeder);
         stdout_res = join_drain(out_reader);
@@ -219,6 +260,38 @@ pub fn wait_output_with_timeout(
         status,
         stdout,
         stderr,
+    })
+}
+
+/// Wait for a spawned child with concurrent stdin feeding and stdout/stderr draining.
+/// Kills and reaps the child if `timeout` elapses.
+pub fn wait_output_with_timeout(
+    child: Child,
+    stdin: Option<&[u8]>,
+    timeout: Duration,
+    label: &str,
+) -> std::io::Result<TimedOutput> {
+    wait_output_inner(child, stdin, timeout, label, false)
+}
+
+/// Like [`wait_output_with_timeout`], but on timeout kills the child's
+/// entire process group (`-pid`, `SIGKILL` on Unix) before draining pipes so
+/// grandchildren inheriting stdout/stderr cannot hang the timeout.
+/// Call ONLY on a `Child` spawned from a `Command` configured with
+/// [`set_process_group`].
+pub fn wait_pgrp_output_with_timeout(
+    child: Child,
+    stdin_bytes: Option<&[u8]>,
+    timeout: Duration,
+    label: &str,
+) -> Result<TimedOutput> {
+    wait_output_inner(child, stdin_bytes, timeout, label, true).map_err(|err| {
+        let text = err.to_string();
+        if err.kind() == std::io::ErrorKind::TimedOut {
+            Error::Timeout(text)
+        } else {
+            Error::Git(text)
+        }
     })
 }
 
@@ -377,7 +450,14 @@ pub struct TempDir {
 
 impl TempDir {
     pub fn new() -> Result<Self> {
-        let inner = tempfile::TempDir::new().map_err(|e| Error::Git(e.to_string()))?;
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("kitline-kit-").rand_bytes(12);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        let inner = builder.tempdir().map_err(|e| Error::Git(e.to_string()))?;
         Ok(Self { inner })
     }
 
@@ -657,9 +737,50 @@ mod timeout_tests {
             .spawn()
             .expect("spawn sleep");
         let err = wait_output_with_timeout(child, None, Duration::from_millis(50), "sleep")
-            .err()
-            .expect("expected timeout");
+            .expect_err("expected timeout");
         assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
         assert!(err.to_string().contains("timed out"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wait_pgrp_kills_background_grandchild_on_timeout() {
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c")
+            .arg("sleep 30 & wait")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        set_process_group(&mut cmd);
+        let child = cmd.spawn().expect("spawn sh");
+        let started = Instant::now();
+        let err =
+            wait_pgrp_output_with_timeout(child, None, Duration::from_millis(300), "pgrp-test")
+                .expect_err("expected timeout");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "pgrp timeout returned in {elapsed:?}"
+        );
+        match err {
+            Error::Timeout(text) => assert!(text.contains("timed out"), "{text}"),
+            other => panic!("expected timeout, got {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_temp_dir_is_mode_0700_and_removed_on_drop() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = {
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().to_path_buf();
+            let name = path.file_name().unwrap().to_string_lossy();
+            assert!(name.starts_with("kitline-kit-"), "{name}");
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "{name}");
+            path
+        };
+        assert!(!path.exists());
     }
 }

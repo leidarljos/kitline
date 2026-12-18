@@ -3,7 +3,7 @@
 
 [[file:assets/kitline-logo.png]]
 
-Triage, stamp, and track are the commands a bot runs. See QUICKSTART.org.
+Triage, stamp, track, kit, and land are the commands a bot runs. See QUICKSTART.org.
 
 * Install
 
@@ -34,7 +34,9 @@ https://github.com/leidarljos/kitline/releases/latest/download/kitline-aarch64-l
 kitline reads one TOML (Tom's Obvious Minimal Language) workspace.
 It writes an org report and a POSIX sh script.
 The script lists the commands for nodes that are ready to merge.
-kitline does not push, tag, publish, comment, or merge.
+The workspace planner does not push, tag, publish, comment, or merge.
+=kitline triage prune --apply= and =kitline land --push= push when
+those flags are set.
 =open_pr= is off unless a node sets it.
 
 * Run
@@ -75,7 +77,62 @@ A registry publish check sits ahead of a pin bump.
 Pins come from =build.zig.zon=, Cargo manifests, meson wrap files, and the Cargo metadata keys the workspace lists.
 A run file marks nodes that have already merged.
 =--tickets= is optional.
-=--online= is the only switch that may call =git ls-remote=.
+The planner reads the local checkout. It does not call =git ls-remote=.
+
+* Triage
+
+=kitline triage <repo>= grades heads against a trunk and writes
+=plan.org=. The sections are KEEP, DROP, REBASE, REST, UNSORTED,
+STACKS, and ORDER. RUNS names a copy-run when one exists.
+=kitline triage check <repo>= fails when a non-KEEP head remains,
+or when a literal =--keep= name is missing.
+
+=--check-cmd CMD= runs a shell command in a private checkout of a
+clean merge tree. The result is the =builds= column, and the
+=TriageRow.builds= Cap'n Proto field. It stays apart from the
+textual =applies= and =conflicts= columns. With no command, the
+=builds= cell is empty.
+=--check-timeout SECS= bounds each branch. The default is 300
+seconds (=KITLINE_CHECK_TIMEOUT_SECS=).
+
+=--resume= continues from =<out>.partial=. Each graded row is
+appended as that head finishes, and the file is removed when the
+plan is written. A later run reuses a row when the branch, sha,
+trunk, check command, and keep globs match, and it accepts a
+truncated last line. =KITLINE_MIN_FREE_BYTES= is the free-space
+floor checked before the run.
+
+* Land
+
+=kitline land= squash-applies one head in an isolated worktree.
+Conflict answers are keyed by =(file, ours_sha256, theirs_sha256)=.
+An answer whose hashes do not match that conflict is rejected as
+=STALE-ANSWER=.
+Hooks that run after the splice come from a snapshot taken before
+the splice.
+=--check-cmd CMD= runs after the splice and is compared with a
+baseline of the same command.
+The commit is verified before a push. =--push= is what pushes.
+The report is Cap'n Proto or JSON.
+The verdict is =LANDED=, =NOT-USEFUL=, =UNRESOLVED=, =TEST-FAILED=,
+=COMMIT-FAILED=, or =PUSH-FAILED=.
+
+* Kit
+
+=kitline kit make <base..tip> --out <dir>= packs a kit:
+=kit.bundle=, =series.mbox=, =manifest.toml=, =MSG.txt=, and
+=SHA256SUMS=.
+=--repo= selects the repository. =--no-deed= skips the deedar store.
+=kitline kit verify <kit-dir>= checks the sums, the bundle, the
+mbox, =git am=, and the revision.
+=--freeze= records a received no-deed kit after that check.
+=kitline kit diff <kit-a> <kit-b>= diffs two kits by Kitline-Change
+and patch-id. =--json= prints that diff as JSON.
+=kitline kit provenance <kit-dir>= writes an in-toto Statement
+with SLSA Provenance.
+The verifier and the packer keep private temporary directories
+(mode 0700) and remove them on error. Predictable =.tmp= paths
+are eliminated.
 
 * Triage backups
 

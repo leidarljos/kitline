@@ -348,24 +348,30 @@ fn write_bundle(repo: &Path, base: &ObjectId, tip: &ObjectId, dest: &Path) -> Re
         &["update-ref", "refs/heads/kit-tip", tip.as_str()],
     )?;
     refuse_symlink(dest)?;
-    let tmp = scratch_name(dest)?;
-    let tmp_arg = tmp
+    let tmp = private_bundle_dir(scratch_parent(dest))?;
+    let bundle_in_tmp = tmp.path().join("kit.bundle");
+    let tmp_arg = bundle_in_tmp
         .to_str()
         .ok_or_else(|| Error::Kit("bundle path is not utf-8".into()))?;
     std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&tmp)
-        .map_err(|e| Error::Kit(format!("{}: {e}", tmp.display())))?;
+        .open(&bundle_in_tmp)
+        .map_err(|e| Error::Kit(format!("{}: {e}", bundle_in_tmp.display())))?;
     let exclude = format!("^{}", base.as_str());
-    if let Err(e) = git(
+    git(
         Some(shared.path()),
         &["bundle", "create", tmp_arg, "refs/heads/kit-tip", &exclude],
-    ) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
+    )?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bundle_in_tmp, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| Error::Kit(format!("{}: {e}", bundle_in_tmp.display())))?;
     }
-    publish(&tmp, dest)
+    std::fs::rename(&bundle_in_tmp, dest)
+        .map_err(|e| Error::Kit(format!("{}: {e}", dest.display())))?;
+    Ok(())
 }
 
 fn format_series(repo: &Path, base: &str, tip: &str) -> Result<Vec<u8>> {
@@ -440,11 +446,11 @@ fn applied_matches(repo: &Path, mbox: &Path, base: &str, tip: &str) -> Result<Re
         Some(repo),
         &["worktree", "add", "--detach", "--quiet", wt_arg, base],
     )?;
-    let mbox_arg = mbox
-        .to_str()
-        .ok_or_else(|| Error::Kit("mbox path is not utf-8".into()))?;
 
     let result = (|| -> Result<(RevId, String)> {
+        let mbox_arg = mbox
+            .to_str()
+            .ok_or_else(|| Error::Kit("mbox path is not utf-8".into()))?;
         git(None, &["mailsplit", &split_arg, "--", mbox_arg])?;
         let mut pieces: Vec<std::path::PathBuf> = std::fs::read_dir(&split_dir)
             .map_err(|e| Error::Kit(e.to_string()))?
@@ -577,30 +583,53 @@ fn check_sums(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// A new file in `path`'s directory, then rename onto `path`.
+/// A private file in `path`'s directory, synced, then renamed onto `path`.
 /// A pre-existing symlink is refused. A hard link is replaced by name,
-/// so the other link keeps its bytes.
+/// so the other link keeps its bytes. The scratch file is removed if
+/// the write or the rename fails.
 fn write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     refuse_symlink(path)?;
-    let tmp = scratch_name(path)?;
-    {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-            .map_err(|e| Error::Kit(format!("{}: {e}", tmp.display())))?;
-        std::io::Write::write_all(&mut file, bytes)
-            .map_err(|e| Error::Kit(format!("{}: {e}", tmp.display())))?;
-    }
-    publish(&tmp, path)
+    let mut tmp = private_file(scratch_parent(path))?;
+    std::io::Write::write_all(&mut tmp, bytes)
+        .map_err(|e| Error::Kit(format!("{}: {e}", path.display())))?;
+    tmp.as_file()
+        .sync_all()
+        .map_err(|e| Error::Kit(format!("{}: {e}", path.display())))?;
+    tmp.persist(path)
+        .map_err(|e| Error::Kit(format!("{}: {e}", path.display())))?;
+    Ok(())
 }
 
-fn publish(tmp: &Path, dest: &Path) -> Result<()> {
-    if let Err(e) = std::fs::rename(tmp, dest) {
-        let _ = std::fs::remove_file(tmp);
-        return Err(Error::Kit(format!("{}: {e}", dest.display())));
+fn scratch_parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn private_file(parent: &Path) -> Result<tempfile::NamedTempFile> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".kitline-tmp-").rand_bytes(12);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o600));
     }
-    Ok(())
+    builder
+        .tempfile_in(parent)
+        .map_err(|e| Error::Kit(e.to_string()))
+}
+
+fn private_bundle_dir(parent: &Path) -> Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".kitline-bundle-").rand_bytes(12);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder
+        .tempdir_in(parent)
+        .map_err(|e| Error::Kit(e.to_string()))
 }
 
 fn refuse_symlink(path: &Path) -> Result<()> {
@@ -611,23 +640,6 @@ fn refuse_symlink(path: &Path) -> Result<()> {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(Error::Kit(e.to_string())),
         _ => Ok(()),
     }
-}
-
-fn scratch_name(path: &Path) -> Result<PathBuf> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static N: AtomicU64 = AtomicU64::new(0);
-    let name = path
-        .file_name()
-        .ok_or_else(|| Error::Kit(format!("{} has no file name", path.display())))?;
-    let n = N.fetch_add(1, Ordering::Relaxed);
-    let mut tmp = std::ffi::OsString::from(".");
-    tmp.push(name);
-    tmp.push(format!(".{}.{n}.tmp", std::process::id()));
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    Ok(parent.join(tmp))
 }
 
 /// Names from SHA256SUMS stay inside `dir`. `/`, `..`, and absolute paths
@@ -1176,4 +1188,57 @@ pub fn kit_provenance(kit_dir: &Path, builder_id: &str) -> Result<String> {
     out.push_str("  }\n");
     out.push_str("}\n");
     Ok(out)
+}
+
+#[cfg(test)]
+mod private_temp_tests {
+    use super::*;
+
+    fn scratch_names(dir: &std::path::Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|ent| ent.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| {
+                name.starts_with(".kitline-") || (name.starts_with('.') && name.contains(".tmp"))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn write_bytes_is_private_and_leaves_no_scratch() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("MSG.txt");
+        write_bytes(&dest, b"one\n").unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"one\n");
+        write_bytes(&dest, b"two\n").unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"two\n");
+        let names = scratch_names(dir.path());
+        assert!(names.is_empty(), "{names:?}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn bundle_scratch_dir_is_mode_0700_and_drops() {
+        let parent = tempfile::tempdir().unwrap();
+        let path = {
+            let tmp = private_bundle_dir(parent.path()).unwrap();
+            let path = tmp.path().to_path_buf();
+            let name = path.file_name().unwrap().to_string_lossy();
+            assert!(name.starts_with(".kitline-bundle-"), "{name}");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o700, "{name}");
+            }
+            path
+        };
+        assert!(!path.exists());
+        assert!(scratch_names(parent.path()).is_empty());
+    }
 }

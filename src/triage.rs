@@ -14,8 +14,10 @@
 //! content drifted) form one stack too: RUNS names the reference head whose copy
 //! lands first, each copy's own tail, and each drifted position.
 //! Rows use full ref names. Git commands take the commit sha.
-//! Each graded row is appended to `<out>.partial` and removed when the
-//! final plan is written.
+//! Each graded row is appended to `<out>.partial` as soon as that head is
+//! graded, and the file is removed when the final plan is written.
+//! `--resume` reuses a row from that file when the branch tip, trunk,
+//! check command, and keep globs still match.
 //! `triage verify` re-reads each ref and re-runs each DROP check.
 //! It rejects an ORDER that lists a parent after its child, and re-derives
 //! each run in RUNS.
@@ -33,6 +35,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize};
@@ -349,6 +352,29 @@ const COLS: &[&str] = &[
     "check",
     "evidence",
     "applies",
+    "builds",
+    "conflicts",
+    "dropped",
+    "reason",
+];
+
+/// Columns of `<out>.partial`. Every `Row` field is here so a resumed row
+/// round-trips with nothing filled back in from git.
+const PARTIAL_COLS: &[&str] = &[
+    "branch",
+    "sha",
+    "base",
+    "ahead",
+    "behind",
+    "author_old",
+    "author_new",
+    "author_new_epoch",
+    "grade",
+    "bucket",
+    "check",
+    "evidence",
+    "applies",
+    "builds",
     "conflicts",
     "dropped",
     "reason",
@@ -399,6 +425,19 @@ struct TriageCli {
     /// Parallel worker threads for independent `git merge-tree` probes (1 = serial).
     #[arg(long = "jobs", default_value_t = default_jobs())]
     jobs: usize,
+    /// Reuse `<out>.partial` when its trunk, check command, and keep globs match.
+    #[arg(long)]
+    resume: bool,
+    /// Shell command run in a private checkout of a clean merge tree.
+    #[arg(long = "check-cmd")]
+    check_cmd: Option<String>,
+    /// Per-branch timeout for `--check-cmd`, in seconds.
+    #[arg(
+        long = "check-timeout",
+        default_value_t = 300,
+        env = "KITLINE_CHECK_TIMEOUT_SECS"
+    )]
+    check_timeout: u64,
     /// Local path or URL. Local repos are read in place without mutating objects or refs; remote URLs are cloned bare.
     repo: PathBuf,
 }
@@ -550,6 +589,9 @@ struct Out {
 struct Scratch {
     dir: tempfile::TempDir,
     cleanup: Option<(PathBuf, PathBuf)>,
+    /// `merge-<slot>/objects` directories under `dir`. They stay until this
+    /// scratch drops so `read-tree` can still see parallel `merge-tree` trees.
+    merge_slots: Vec<PathBuf>,
 }
 
 impl Scratch {
@@ -559,6 +601,10 @@ impl Scratch {
 
     fn track_objects(&mut self, repo: &Path, objects: &Path) {
         self.cleanup = Some((repo.to_path_buf(), objects.to_path_buf()));
+    }
+
+    fn retain_merge_slots(&mut self, dirs: Vec<PathBuf>) {
+        self.merge_slots = dirs;
     }
 }
 
@@ -570,6 +616,7 @@ impl Drop for Scratch {
     }
 }
 
+#[derive(Clone)]
 struct Head {
     name: Vec<u8>,
     sha: String,
@@ -578,6 +625,9 @@ struct Head {
 struct Ctx<'a> {
     repo: &'a Path,
     scratch_objects: Option<&'a Path>,
+    /// Object dirs from parallel `merge-tree` workers. Listed in `run_check`
+    /// alternates; owned by the run scratch until triage returns.
+    merge_slots: &'a [PathBuf],
     trunk_ref: &'a [u8],
     trunk_sha: &'a str,
     trunk_tree: &'a str,
@@ -586,6 +636,9 @@ struct Ctx<'a> {
     merges: &'a HashMap<String, Merge>,
     /// `merge.<name>.driver` keys cleared on read-only `merge-tree` probes.
     merge_drivers: &'a [String],
+    /// `None` records an empty `builds` cell and does not run a check.
+    check_cmd: Option<&'a str>,
+    check_timeout: Duration,
 }
 
 /// Change ids, subjects, and tree OIDs reachable from the trunk. Built once per run.
@@ -680,6 +733,7 @@ impl Bucket {
     }
 }
 
+#[derive(Clone)]
 struct Row {
     branch: Vec<u8>,
     sha: String,
@@ -694,6 +748,7 @@ struct Row {
     check: String,
     evidence: String,
     applies: String,
+    builds: String,
     conflicts: String,
     dropped: String,
     reason: String,
@@ -777,6 +832,11 @@ fn finish(result: Result<(), String>) -> i32 {
 }
 
 fn plan(cli: &TriageCli) -> Result<(), String> {
+    if let Some(cmd) = &cli.check_cmd {
+        if cmd.contains(['\n', '\r']) {
+            return Err("check command contains a newline".into());
+        }
+    }
     let repo = locate(&cli.repo)?;
     let mut scratch = scratch_dir()?;
     let (work_repo, scratch_objects) = if repo.exists() {
@@ -812,40 +872,24 @@ fn plan(cli: &TriageCli) -> Result<(), String> {
     let snap = snapshot(&heads);
     let marks = trunk_marks(&work_repo, &trunk_sha)?;
     let merge_drivers = configured_merge_drivers(&work_repo)?;
+    let (meta, resumed) = load_resumed(cli, &trunk_sha)?;
+    let pending = pending_heads(&heads, &resumed);
     // Patch-id of every reachable commit is independent of merge-tree. Run
     // them together; the patch pass is the longer of the two on a large repo.
-    let (patch_ready, merge_ready) = std::thread::scope(|scope| {
-        let patch_job = scope.spawn(|| -> Result<PatchCache, String> {
-            let mut patches = PatchCache::new();
-            prime_reachable(&work_repo, &trunk_sha, &heads, &mut patches)?;
-            prime_tip_diffs(&work_repo, &trunk_sha, &heads, &mut patches)?;
-            Ok(patches)
-        });
-        let merge_job = scope.spawn(|| {
-            precompute_merges(
-                &work_repo,
-                scratch_objects.as_deref(),
-                &trunk_sha,
-                &heads,
-                cli.jobs,
-                &merge_drivers,
-            )
-        });
-        let patches = match patch_job.join() {
-            Ok(result) => result,
-            Err(_) => Err("patch-id worker panicked".to_string()),
-        };
-        let merges = match merge_job.join() {
-            Ok(result) => result,
-            Err(_) => Err("merge worker panicked".to_string()),
-        };
-        (patches, merges)
-    });
-    let patches = PatchStore::from_cache(patch_ready?);
-    let merges = merge_ready?;
+    // Heads already restored from `<out>.partial` skip both passes.
+    let (patches, merges, merge_slots) = prime_pending(
+        &work_repo,
+        scratch_objects.as_deref(),
+        &trunk_sha,
+        &pending,
+        cli.jobs,
+        &merge_drivers,
+    )?;
+    scratch.retain_merge_slots(merge_slots);
     let ctx = Ctx {
         repo: &work_repo,
         scratch_objects: scratch_objects.as_deref(),
+        merge_slots: &scratch.merge_slots,
         trunk_ref: &trunk_ref,
         trunk_sha: &trunk_sha,
         trunk_tree: &trunk_tree,
@@ -853,9 +897,12 @@ fn plan(cli: &TriageCli) -> Result<(), String> {
         max_list: cli.max_list,
         merges: &merges,
         merge_drivers: &merge_drivers,
+        check_cmd: cli.check_cmd.as_deref(),
+        check_timeout: Duration::from_secs(cli.check_timeout),
     };
-    let mut partial = PartialPlan::create(&cli.out)?;
-    let mut rows = classify_heads(&ctx, &heads, &cli.keep, &patches, Some(&mut partial))?;
+    let seeds = seed_partial(&heads, &resumed);
+    let partial = Mutex::new(PartialPlan::create(&cli.out, &meta, &seeds)?);
+    let mut rows = classify_heads(&ctx, &heads, &cli.keep, &patches, &resumed, Some(&partial))?;
     drop_contained(
         &work_repo,
         &heads,
@@ -875,10 +922,14 @@ fn plan(cli: &TriageCli) -> Result<(), String> {
         &cli.exclude,
         &snap,
         &rows,
+        cli.check_cmd.as_deref(),
     )?;
     text.push_str(&land.text);
     write_text(&cli.out, &text)?;
-    partial.finish()?;
+    partial
+        .into_inner()
+        .unwrap_or_else(|err| err.into_inner())
+        .finish()?;
     if cli.capnp || cli.capnp_out.is_some() {
         let wire = wire_triage_plan(
             &repo,
@@ -972,6 +1023,7 @@ fn wire_triage_plan(
                 check: r.check.clone(),
                 evidence: r.evidence.clone(),
                 applies: r.applies.clone(),
+                builds: r.builds.clone(),
                 conflicts: r.conflicts.clone(),
                 dropped: r.dropped.clone(),
                 reason: r.reason.clone(),
@@ -987,6 +1039,12 @@ fn wire_triage_plan(
 fn verify(path: &Path) -> Result<(), String> {
     let text = fs::read_to_string(path).map_err(|e| format!("bad plan: {e}"))?;
     let plan = parse_plan(&text)?;
+    // Older plans omit `builds`. Verify does not re-run `--check-cmd`.
+    let _recorded_builds = plan
+        .rows
+        .iter()
+        .filter(|row| !row.builds.is_empty())
+        .count();
     let mut scratch = scratch_dir()?;
     let (work_repo, scratch_objects) = if plan.repo.exists() {
         require_full_history(&plan.repo)?;
@@ -1016,6 +1074,7 @@ fn verify(path: &Path) -> Result<(), String> {
     let ctx = Ctx {
         repo: &work_repo,
         scratch_objects: scratch_objects.as_deref(),
+        merge_slots: &[],
         trunk_ref: &trunk_ref,
         trunk_sha: &trunk_sha,
         trunk_tree: &trunk_tree,
@@ -1023,6 +1082,8 @@ fn verify(path: &Path) -> Result<(), String> {
         max_list: 0,
         merges: &empty_merges,
         merge_drivers: &merge_drivers,
+        check_cmd: None,
+        check_timeout: Duration::from_secs(300),
     };
     let mut failed = Vec::new();
     let patches = PatchStore::new();
@@ -1086,7 +1147,7 @@ fn check_policy(cli: &CheckCli) -> Result<(), String> {
     }
     let marks = trunk_marks(&work_repo, &trunk_sha)?;
     let merge_drivers = configured_merge_drivers(&work_repo)?;
-    let merges = precompute_merges(
+    let (merges, merge_slots) = precompute_merges(
         &work_repo,
         scratch_objects.as_deref(),
         &trunk_sha,
@@ -1094,9 +1155,11 @@ fn check_policy(cli: &CheckCli) -> Result<(), String> {
         default_jobs(),
         &merge_drivers,
     )?;
+    scratch.retain_merge_slots(merge_slots);
     let ctx = Ctx {
         repo: &work_repo,
         scratch_objects: scratch_objects.as_deref(),
+        merge_slots: &scratch.merge_slots,
         trunk_ref: &trunk_ref,
         trunk_sha: &trunk_sha,
         trunk_tree: &trunk_tree,
@@ -1104,9 +1167,11 @@ fn check_policy(cli: &CheckCli) -> Result<(), String> {
         max_list: 0,
         merges: &merges,
         merge_drivers: &merge_drivers,
+        check_cmd: None,
+        check_timeout: Duration::from_secs(300),
     };
     let patches = PatchStore::new();
-    let mut rows = classify_heads(&ctx, &heads, &cli.keep, &patches, None)?;
+    let mut rows = classify_heads(&ctx, &heads, &cli.keep, &patches, &HashMap::new(), None)?;
     drop_contained(
         &work_repo,
         &heads,
@@ -2639,121 +2704,235 @@ fn is_kept(head: &Head, trunk_ref: &[u8], keep: &[String]) -> bool {
     head.name == trunk_ref || keep.iter().any(|pat| glob_match(pat, short))
 }
 
-fn classify_heads_seq(
-    ctx: &Ctx<'_>,
-    heads: &[Head],
-    keep: &[String],
-    patches: &PatchStore,
-    mut partial: Option<&mut PartialPlan>,
-) -> Result<Vec<Row>, String> {
-    let dupes = duplicate_tips(heads);
-    let mut memo = HashMap::new();
-    let mut rows = Vec::with_capacity(heads.len());
-    for head in heads {
-        let kept = is_kept(head, ctx.trunk_ref, keep);
-        let row = classify_memo(ctx, head, kept, patches, &dupes, &mut memo)?;
-        if let Some(p) = partial.as_deref_mut() {
-            p.push(&row)?;
-        }
-        rows.push(row);
-    }
-    Ok(rows)
-}
+type ResumedRows = HashMap<(Vec<u8>, String), Row>;
 
 fn classify_heads(
     ctx: &Ctx<'_>,
     heads: &[Head],
     keep: &[String],
     patches: &PatchStore,
-    mut partial: Option<&mut PartialPlan>,
+    resumed: &ResumedRows,
+    partial: Option<&Mutex<PartialPlan>>,
 ) -> Result<Vec<Row>, String> {
     let dupes = duplicate_tips(heads);
-    // Classify each duplicate tip SHA once (with kept=false to obtain ShaGrade)
-    // and each unique tip head directly, all across a bounded worker pool.
-    let mut unique_indices: Vec<usize> = Vec::with_capacity(heads.len());
-    let mut dupe_rep: HashMap<&str, usize> = HashMap::new();
-    for (idx, head) in heads.iter().enumerate() {
-        if dupes.contains(&head.sha) {
-            if !dupe_rep.contains_key(head.sha.as_str()) {
-                dupe_rep.insert(head.sha.as_str(), idx);
-                unique_indices.push(idx);
-            }
-        } else {
-            unique_indices.push(idx);
-        }
+    // One worker grades each distinct tip. A resumed `(branch, sha)` is copied
+    // through. Every finished row is appended before the worker takes the next head.
+    let (mut slots, unique_indices) = index_pending(heads, resumed, &dupes);
+    if unique_indices.is_empty() {
+        return slots_ok(slots);
     }
     let workers = worker_count(unique_indices.len());
     if workers <= 1 || unique_indices.len() <= 1 {
-        return classify_heads_seq(ctx, heads, keep, patches, partial);
+        grade_serial(
+            ctx,
+            heads,
+            keep,
+            patches,
+            &dupes,
+            &mut slots,
+            &unique_indices,
+            partial,
+        )?;
+        return slots_ok(slots);
     }
+    grade_parallel(
+        ctx,
+        heads,
+        keep,
+        patches,
+        &dupes,
+        &mut slots,
+        &unique_indices,
+        workers,
+        partial,
+    )?;
+    slots_ok(slots)
+}
+
+fn index_pending(
+    heads: &[Head],
+    resumed: &ResumedRows,
+    dupes: &HashSet<String>,
+) -> (Vec<Option<Row>>, Vec<usize>) {
+    let mut slots = Vec::with_capacity(heads.len());
+    let mut unique_indices = Vec::new();
+    let mut dupe_rep = HashSet::new();
+    for (idx, head) in heads.iter().enumerate() {
+        if let Some(row) = resumed.get(&resume_key(&head.name, &head.sha)) {
+            slots.push(Some(row.clone()));
+            continue;
+        }
+        slots.push(None);
+        let fresh = !dupes.contains(&head.sha) || dupe_rep.insert(head.sha.as_str());
+        if fresh {
+            unique_indices.push(idx);
+        }
+    }
+    (slots, unique_indices)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn grade_serial(
+    ctx: &Ctx<'_>,
+    heads: &[Head],
+    keep: &[String],
+    patches: &PatchStore,
+    dupes: &HashSet<String>,
+    slots: &mut [Option<Row>],
+    unique_indices: &[usize],
+    partial: Option<&Mutex<PartialPlan>>,
+) -> Result<(), String> {
+    for &idx in unique_indices {
+        let batch = grade_slot(ctx, heads, keep, patches, dupes, slots, idx)?;
+        record_rows(partial, &batch)?;
+        for (i, row) in batch {
+            slots[i] = Some(row);
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn grade_parallel(
+    ctx: &Ctx<'_>,
+    heads: &[Head],
+    keep: &[String],
+    patches: &PatchStore,
+    dupes: &HashSet<String>,
+    slots: &mut [Option<Row>],
+    unique_indices: &[usize],
+    workers: usize,
+    partial: Option<&Mutex<PartialPlan>>,
+) -> Result<(), String> {
     let next = AtomicUsize::new(0);
     let failed = AtomicBool::new(false);
-    let collected: Vec<Vec<(usize, Result<Row, String>)>> = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(workers);
+    let err_slot = Mutex::new(None::<String>);
+    let produced = Mutex::new(Vec::<(usize, Row)>::new());
+    let shared: &[Option<Row>] = slots;
+    std::thread::scope(|scope| {
         for _ in 0..workers {
             let next = &next;
             let failed = &failed;
-            let unique_indices = &unique_indices;
-            let dupes = &dupes;
-            handles.push(scope.spawn(move || {
-                let mut local = Vec::new();
+            let err_slot = &err_slot;
+            let produced = &produced;
+            scope.spawn(|| {
                 while !failed.load(std::sync::atomic::Ordering::Relaxed) {
                     let pos = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     if pos >= unique_indices.len() {
                         break;
                     }
-                    let idx = unique_indices[pos];
-                    let head = &heads[idx];
-                    let kept = if dupes.contains(&head.sha) {
-                        false
-                    } else {
-                        is_kept(head, ctx.trunk_ref, keep)
-                    };
-                    let res = classify(ctx, head, kept, patches);
-                    if res.is_err() {
-                        failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                    match grade_and_record(
+                        ctx,
+                        heads,
+                        keep,
+                        patches,
+                        dupes,
+                        shared,
+                        unique_indices[pos],
+                        partial,
+                    ) {
+                        Ok(batch) => produced
+                            .lock()
+                            .unwrap_or_else(|err| err.into_inner())
+                            .extend(batch),
+                        Err(err) => {
+                            failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                            keep_first_err(err_slot, err);
+                            break;
+                        }
                     }
-                    local.push((idx, res));
                 }
-                local
-            }));
+            });
         }
-        handles
-            .into_iter()
-            .map(|h| h.join().unwrap_or_default())
-            .collect()
     });
-    let mut per_head: Vec<Option<Result<Row, String>>> = (0..heads.len()).map(|_| None).collect();
-    for batch in collected {
-        for (idx, res) in batch {
-            per_head[idx] = Some(res);
-        }
+    if let Some(err) = err_slot
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .take()
+    {
+        return Err(err);
     }
-    let mut grades: HashMap<String, ShaGrade> = HashMap::with_capacity(dupes.len());
-    for &idx in &unique_indices {
-        if dupes.contains(&heads[idx].sha) {
-            let open = per_head[idx]
-                .take()
-                .ok_or_else(|| "head classification aborted".to_string())??;
-            grades.insert(heads[idx].sha.clone(), ShaGrade::from_row(&open));
-        }
+    let done = {
+        let mut guard = produced.lock().unwrap_or_else(|err| err.into_inner());
+        std::mem::take(&mut *guard)
+    };
+    for (idx, row) in done {
+        slots[idx] = Some(row);
     }
-    let mut rows = Vec::with_capacity(heads.len());
-    for (idx, head) in heads.iter().enumerate() {
-        let row = if let Some(grade) = grades.get(&head.sha) {
-            let kept = is_kept(head, ctx.trunk_ref, keep);
-            grade.row_for(head, ctx, kept)
-        } else {
-            per_head[idx]
-                .take()
-                .ok_or_else(|| "head classification aborted".to_string())??
-        };
-        if let Some(p) = partial.as_deref_mut() {
-            p.push(&row)?;
-        }
-        rows.push(row);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn grade_and_record(
+    ctx: &Ctx<'_>,
+    heads: &[Head],
+    keep: &[String],
+    patches: &PatchStore,
+    dupes: &HashSet<String>,
+    slots: &[Option<Row>],
+    idx: usize,
+    partial: Option<&Mutex<PartialPlan>>,
+) -> Result<Vec<(usize, Row)>, String> {
+    let batch = grade_slot(ctx, heads, keep, patches, dupes, slots, idx)?;
+    record_rows(partial, &batch)?;
+    Ok(batch)
+}
+
+fn slots_ok(slots: Vec<Option<Row>>) -> Result<Vec<Row>, String> {
+    slots
+        .into_iter()
+        .map(|row| row.ok_or_else(|| "head classification aborted".to_string()))
+        .collect()
+}
+
+fn keep_first_err(slot: &Mutex<Option<String>>, err: String) {
+    let mut guard = slot.lock().unwrap_or_else(|poison| poison.into_inner());
+    if guard.is_none() {
+        *guard = Some(err);
     }
-    Ok(rows)
+}
+
+fn record_rows(partial: Option<&Mutex<PartialPlan>>, batch: &[(usize, Row)]) -> Result<(), String> {
+    let Some(partial) = partial else {
+        return Ok(());
+    };
+    let mut guard = partial.lock().unwrap_or_else(|err| err.into_inner());
+    for (_, row) in batch {
+        guard.push(row)?;
+    }
+    Ok(())
+}
+
+/// Grade `heads[idx]`. Duplicate tips are graded once; each uncached ref at
+/// that sha is emitted here, before the caller stores the batch.
+fn grade_slot(
+    ctx: &Ctx<'_>,
+    heads: &[Head],
+    keep: &[String],
+    patches: &PatchStore,
+    dupes: &HashSet<String>,
+    slots: &[Option<Row>],
+    idx: usize,
+) -> Result<Vec<(usize, Row)>, String> {
+    let head = &heads[idx];
+    if dupes.contains(&head.sha) {
+        let any_open = heads.iter().enumerate().any(|(i, other)| {
+            other.sha == head.sha && slots[i].is_none() && !is_kept(other, ctx.trunk_ref, keep)
+        });
+        let open = classify(ctx, head, !any_open, patches)?;
+        let grade = ShaGrade::from_row(&open);
+        let mut out = Vec::new();
+        for (i, other) in heads.iter().enumerate() {
+            if other.sha != head.sha || slots[i].is_some() {
+                continue;
+            }
+            let kept = is_kept(other, ctx.trunk_ref, keep);
+            out.push((i, grade.row_for(other, ctx, kept)));
+        }
+        return Ok(out);
+    }
+    let kept = is_kept(head, ctx.trunk_ref, keep);
+    Ok(vec![(idx, classify(ctx, head, kept, patches)?)])
 }
 
 fn check_holds(
@@ -2813,6 +2992,7 @@ struct ShaGrade {
     author_new: String,
     author_new_epoch: i64,
     applies: String,
+    builds: String,
     conflicts: String,
     grade: String,
     bucket: Bucket,
@@ -2832,6 +3012,7 @@ impl ShaGrade {
             author_new: row.author_new.clone(),
             author_new_epoch: row.author_new_epoch,
             applies: row.applies.clone(),
+            builds: row.builds.clone(),
             conflicts: row.conflicts.clone(),
             grade: row.grade.clone(),
             bucket: row.bucket,
@@ -2881,6 +3062,11 @@ impl ShaGrade {
             check,
             evidence,
             applies: self.applies.clone(),
+            builds: if kept {
+                String::new()
+            } else {
+                self.builds.clone()
+            },
             conflicts: self.conflicts.clone(),
             dropped,
             reason,
@@ -2898,27 +3084,6 @@ fn duplicate_tips(heads: &[Head]) -> HashSet<String> {
         .filter(|(_, n)| *n > 1)
         .map(|(sha, _)| sha.to_string())
         .collect()
-}
-
-fn classify_memo(
-    ctx: &Ctx<'_>,
-    head: &Head,
-    kept: bool,
-    patches: &PatchStore,
-    dupes: &HashSet<String>,
-    memo: &mut HashMap<String, ShaGrade>,
-) -> Result<Row, String> {
-    if !dupes.contains(&head.sha) {
-        return classify(ctx, head, kept, patches);
-    }
-    if let Some(grade) = memo.get(&head.sha) {
-        return Ok(grade.row_for(head, ctx, kept));
-    }
-    let open = classify(ctx, head, false, patches)?;
-    let grade = ShaGrade::from_row(&open);
-    let row = grade.row_for(head, ctx, kept);
-    memo.insert(head.sha.clone(), grade);
-    Ok(row)
 }
 
 fn classify(ctx: &Ctx<'_>, head: &Head, kept: bool, patches: &PatchStore) -> Result<Row, String> {
@@ -2978,6 +3143,7 @@ fn classify(ctx: &Ctx<'_>, head: &Head, kept: bool, patches: &PatchStore) -> Res
             check: decided.check,
             evidence: decided.evidence,
             applies: "no".to_string(),
+            builds: String::new(),
             conflicts: String::new(),
             dropped: decided.dropped,
             reason: decided.reason.to_string(),
@@ -3004,6 +3170,7 @@ fn classify(ctx: &Ctx<'_>, head: &Head, kept: bool, patches: &PatchStore) -> Res
     let conflicts = join_list(&merge.conflicts, ctx.max_list);
     let noop = merge.clean && merge.tree == ctx.trunk_tree;
     let decided = decide(ctx, head, kept, &base, &merge, noop, patches)?;
+    let builds = grade_builds(ctx, head, decided.bucket, applies, &merge.tree)?;
 
     Ok(Row {
         branch: head.name.clone(),
@@ -3019,10 +3186,170 @@ fn classify(ctx: &Ctx<'_>, head: &Head, kept: bool, patches: &PatchStore) -> Res
         check: decided.check,
         evidence: decided.evidence,
         applies: applies.to_string(),
+        builds,
         conflicts,
         dropped: decided.dropped,
         reason: decided.reason.to_string(),
     })
+}
+
+fn grade_builds(
+    ctx: &Ctx<'_>,
+    head: &Head,
+    bucket: Bucket,
+    applies: &str,
+    tree: &str,
+) -> Result<String, String> {
+    if ctx.check_cmd.is_none() || !matches!(bucket, Bucket::Rebase | Bucket::Rest) {
+        return Ok(String::new());
+    }
+    if applies != "yes" {
+        return Ok("skip".to_string());
+    }
+    if tree.is_empty() {
+        return Err("check-cmd: merge tree is empty".into());
+    }
+    run_check(ctx, head, tree)
+}
+
+fn run_check(ctx: &Ctx<'_>, head: &Head, tree: &str) -> Result<String, String> {
+    let cmd = ctx
+        .check_cmd
+        .ok_or_else(|| "check-cmd is not set".to_string())?;
+    ensure_min_free(&std::env::temp_dir())?;
+    let tmp = tempfile::Builder::new()
+        .prefix("kitline-check-")
+        .tempdir()
+        .map_err(|e| format!("check-cmd: {e}"))?;
+    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("check-cmd: {e}"))?;
+    let git_dir = tmp.path().join("repo.git");
+    let wt = tmp.path().join("wt");
+    fs::create_dir_all(git_dir.join("objects/info")).map_err(|e| format!("check-cmd: {e}"))?;
+    fs::create_dir_all(git_dir.join("refs")).map_err(|e| format!("check-cmd: {e}"))?;
+    fs::create_dir_all(&wt).map_err(|e| format!("check-cmd: {e}"))?;
+    fs::write(git_dir.join("HEAD"), "ref: refs/heads/kitline-check\n")
+        .map_err(|e| format!("check-cmd: {e}"))?;
+    let alternates = check_alternates(ctx)?;
+    fs::write(git_dir.join("objects/info/alternates"), &alternates)
+        .map_err(|e| format!("check-cmd: {e}"))?;
+    checkout_check_tree(&git_dir, &wt, ctx, head, tree)?;
+    git_in(&git_dir, &wt, &["checkout-index", "-a", "-f"])?;
+
+    let mut child_cmd = Command::new("sh");
+    child_cmd
+        .args(["-c", cmd])
+        .current_dir(&wt)
+        .env("KITLINE_CHECK_BRANCH", OsStr::from_bytes(&head.name))
+        .env("KITLINE_CHECK_SHA", &head.sha)
+        .env("KITLINE_CHECK_TREE", tree)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (key, _) in std::env::vars_os() {
+        if key.to_str().is_some_and(|name| name.starts_with("GIT_")) {
+            child_cmd.env_remove(key);
+        }
+    }
+    kitline_core::set_process_group(&mut child_cmd);
+    let child = child_cmd.spawn().map_err(|e| format!("check-cmd: {e}"))?;
+    match kitline_core::wait_pgrp_output_with_timeout(child, None, ctx.check_timeout, "check-cmd") {
+        Ok(out) if out.status.success() => Ok("yes".to_string()),
+        Ok(_) => Ok("no".to_string()),
+        Err(err) if is_check_timeout(&err) => Ok("timeout".to_string()),
+        Err(err) => Err(format!("check-cmd: {err}")),
+    }
+}
+
+fn is_check_timeout(err: &kitline_core::Error) -> bool {
+    if matches!(err, kitline_core::Error::Timeout(_)) {
+        return true;
+    }
+    let text = err.to_string().to_ascii_lowercase();
+    text.contains("timed out") || text.contains("timeout")
+}
+
+fn check_alternates(ctx: &Ctx<'_>) -> Result<Vec<u8>, String> {
+    let mut alternates = Vec::new();
+    if let Some(scratch) = ctx.scratch_objects {
+        alternates.extend(alternate_line(scratch)?);
+    }
+    for slot in ctx.merge_slots {
+        alternates.extend(alternate_line(slot)?);
+    }
+    alternates.extend(alternate_line(&objects_path(ctx.repo)?)?);
+    Ok(alternates)
+}
+
+/// Check out `tree`. When that object is gone (a parallel slot dir was the
+/// only copy, or a merge-driver hold was dropped), recompute the merge into
+/// this private git dir and check that tree out instead.
+fn checkout_check_tree(
+    git_dir: &Path,
+    wt: &Path,
+    ctx: &Ctx<'_>,
+    head: &Head,
+    tree: &str,
+) -> Result<(), String> {
+    match git_in(git_dir, wt, &["read-tree", tree]) {
+        Ok(()) => Ok(()),
+        Err(missing) => {
+            let oid = rewrite_merge_tree(git_dir, ctx.trunk_sha, &head.sha)
+                .map_err(|err| format!("{missing}; {err}"))?;
+            git_in(git_dir, wt, &["read-tree", &oid]).map_err(|err| format!("{missing}; {err}"))
+        }
+    }
+}
+
+fn rewrite_merge_tree(git_dir: &Path, trunk: &str, head: &str) -> Result<String, String> {
+    let mut cmd = command();
+    cmd.arg("--git-dir").arg(git_dir).args([
+        "merge-tree",
+        "--write-tree",
+        "--end-of-options",
+        trunk,
+        head,
+    ]);
+    let out = spawn(cmd, None, "merge-tree")?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let oid = text
+        .lines()
+        .next()
+        .unwrap_or("")
+        .split_whitespace()
+        .next()
+        .unwrap_or("");
+    if out.status != 0 || !is_hex_oid(oid) {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("check-cmd merge-tree: {}", err.trim()));
+    }
+    Ok(oid.to_string())
+}
+
+fn alternate_line(path: &Path) -> Result<Vec<u8>, String> {
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.contains(&b'\n') || bytes.contains(&b'\r') {
+        return Err("objects path contains a newline".into());
+    }
+    let mut line = bytes.to_vec();
+    line.push(b'\n');
+    Ok(line)
+}
+
+fn git_in(git_dir: &Path, work_tree: &Path, args: &[&str]) -> Result<(), String> {
+    let mut cmd = command();
+    cmd.arg("--git-dir")
+        .arg(git_dir)
+        .arg("--work-tree")
+        .arg(work_tree)
+        .args(args);
+    let label = args.first().copied().unwrap_or("git");
+    let out = spawn(cmd, None, label)?;
+    if out.status != 0 {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("check-cmd {label}: {}", err.trim()));
+    }
+    Ok(())
 }
 
 struct Decision {
@@ -3216,6 +3543,7 @@ fn render(
     exclude: &[String],
     snap: &str,
     rows: &[Row],
+    check_cmd: Option<&str>,
 ) -> Result<String, String> {
     let repo = repo
         .to_str()
@@ -3230,6 +3558,9 @@ fn render(
     buf.push_str(&format!("#+trunk: {}\n", escape_cell(trunk.as_bytes())));
     buf.push_str(&format!("#+remote: {}\n", escape_cell(remote.as_bytes())));
     buf.push_str(&format!("#+trunk_sha: {trunk_sha}\n"));
+    if let Some(cmd) = check_cmd {
+        buf.push_str(&format!("#+check_cmd: {}\n", escape_cell(cmd.as_bytes())));
+    }
     push_globs(&mut buf, "include", include);
     push_globs(&mut buf, "exclude", exclude);
     buf.push_str(&format!("#+snapshot: {snap}\n"));
@@ -3277,10 +3608,24 @@ fn emit_bucket(buf: &mut String, rows: &[Row], bucket: Bucket) {
 }
 
 fn header_row() -> String {
+    header_of(COLS)
+}
+
+fn header_of(cols: &[&str]) -> String {
     let mut s = String::from("|");
-    for col in COLS {
+    for col in cols {
         s.push(' ');
         s.push_str(col);
+        s.push_str(" |");
+    }
+    s
+}
+
+fn join_cells(cells: &[String]) -> String {
+    let mut s = String::from("|");
+    for cell in cells {
+        s.push(' ');
+        s.push_str(cell);
         s.push_str(" |");
     }
     s
@@ -3309,17 +3654,12 @@ fn data_row(row: &Row) -> String {
         escape_cell(row.check.as_bytes()),
         escape_cell(row.evidence.as_bytes()),
         escape_cell(row.applies.as_bytes()),
+        escape_cell(row.builds.as_bytes()),
         escape_cell(row.conflicts.as_bytes()),
         escape_cell(row.dropped.as_bytes()),
         escape_cell(row.reason.as_bytes()),
     ];
-    let mut s = String::from("|");
-    for cell in &cells {
-        s.push(' ');
-        s.push_str(cell);
-        s.push_str(" |");
-    }
-    s
+    join_cells(&cells)
 }
 
 struct PlanRow {
@@ -3329,6 +3669,8 @@ struct PlanRow {
     ahead: String,
     behind: String,
     dropped: String,
+    /// Empty when the plan predates the `builds` column.
+    builds: String,
 }
 
 struct Parsed {
@@ -3398,6 +3740,7 @@ fn parse_plan(text: &str) -> Result<Parsed, String> {
         let mut ahead = String::new();
         let mut behind = String::new();
         let mut dropped = String::new();
+        let mut builds = String::new();
         for (i, cell) in cells.iter().enumerate() {
             let Some(name) = header.get(i) else {
                 continue;
@@ -3411,6 +3754,7 @@ fn parse_plan(text: &str) -> Result<Parsed, String> {
                 "ahead" => ahead = cell_string(cell)?,
                 "behind" => behind = cell_string(cell)?,
                 "dropped" => dropped = cell_string(cell)?,
+                "builds" => builds = cell_string(cell)?,
                 _ => {}
             }
         }
@@ -3435,6 +3779,7 @@ fn parse_plan(text: &str) -> Result<Parsed, String> {
             ahead,
             behind,
             dropped,
+            builds,
         });
     }
     if repo.is_empty() || trunk.is_empty() {
@@ -4639,9 +4984,10 @@ fn merge_outcome(
 /// Trial-merge every tip that is not already on `trunk_sha`.
 ///
 /// Tips that share a sha are merged once. Each worker writes loose objects
-/// into its own directory (same alternates as the run scratch). `store::merge`
-/// and `store::keep_merge` take the process-wide repo mutex, so concurrent
-/// inserts do not race.
+/// into its own directory under the run scratch (same alternates as the run
+/// scratch). Those directories are returned so the caller can keep them until
+/// `read-tree` has run. `store::merge` and `store::keep_merge` take the
+/// process-wide repo mutex, so concurrent inserts do not race.
 fn precompute_merges(
     repo: &Path,
     scratch_objects: Option<&Path>,
@@ -4649,14 +4995,17 @@ fn precompute_merges(
     heads: &[Head],
     jobs: usize,
     merge_drivers: &[String],
-) -> Result<HashMap<String, Merge>, String> {
+) -> Result<(HashMap<String, Merge>, Vec<PathBuf>), String> {
     let wanted = merge_candidates(repo, trunk_sha, heads)?;
     if wanted.is_empty() {
-        return Ok(HashMap::new());
+        return Ok((HashMap::new(), Vec::new()));
     }
     let jobs = jobs.max(1).min(wanted.len());
     if jobs == 1 {
-        return merge_serial(repo, scratch_objects, trunk_sha, &wanted, merge_drivers);
+        return Ok((
+            merge_serial(repo, scratch_objects, trunk_sha, &wanted, merge_drivers)?,
+            Vec::new(),
+        ));
     }
     merge_parallel(
         repo,
@@ -4704,52 +5053,36 @@ fn merge_serial(
     Ok(out)
 }
 
-struct WorkerObjects {
-    _hold: Option<Scratch>,
-    dirs: Vec<PathBuf>,
-}
-
-struct MergeSlotCleanup {
-    dirs: Vec<PathBuf>,
-}
-
-impl Drop for MergeSlotCleanup {
-    fn drop(&mut self) {
-        for objects in &self.dirs {
-            let Some(slot) = objects.parent() else {
-                continue;
-            };
-            let Some(name) = slot.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if name.starts_with("merge-") {
-                let _ = fs::remove_dir_all(slot);
-            }
-        }
+/// Directory that owns per-worker `merge-<slot>/objects` trees.
+///
+/// A local run's scratch objects live directly under the run temp dir, so
+/// the slot dirs are siblings of that `objects` directory and disappear with
+/// it. A bare clone has no scratch objects dir; its parent is that same temp
+/// dir (`bare.git` sits inside it).
+fn merge_slot_root(repo: &Path, scratch_objects: Option<&Path>) -> Result<PathBuf, String> {
+    if let Some(objects) = scratch_objects {
+        return objects
+            .parent()
+            .map(Path::to_path_buf)
+            .ok_or_else(|| "scratch objects have no parent".to_string());
     }
+    repo.parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| "repo has no parent for merge slots".to_string())
 }
 
 fn worker_object_dirs(
     repo: &Path,
     scratch_objects: Option<&Path>,
     jobs: usize,
-) -> Result<WorkerObjects, String> {
-    let mut hold = None;
-    let root = match scratch_objects.and_then(|path| path.parent()) {
-        Some(parent) => parent.to_path_buf(),
-        None => {
-            let scratch = scratch_dir()?;
-            let root = scratch.path().to_path_buf();
-            hold = Some(scratch);
-            root
-        }
-    };
+) -> Result<Vec<PathBuf>, String> {
+    let root = merge_slot_root(repo, scratch_objects)?;
     let mut dirs = Vec::with_capacity(jobs);
     for slot in 0..jobs {
         let slot_root = root.join(format!("merge-{slot}"));
         dirs.push(prepare_scratch_objects(repo, &slot_root)?);
     }
-    Ok(WorkerObjects { _hold: hold, dirs })
+    Ok(dirs)
 }
 
 fn merge_parallel(
@@ -4759,13 +5092,11 @@ fn merge_parallel(
     wanted: &[String],
     jobs: usize,
     merge_drivers: &[String],
-) -> Result<HashMap<String, Merge>, String> {
+) -> Result<(HashMap<String, Merge>, Vec<PathBuf>), String> {
+    // Keep every slot. The caller stores the paths on `Scratch`; the temp dir
+    // removes them when triage returns. Deleting them here drops the only
+    // copy of a synthesized merge tree before `read-tree` can see it.
     let slots = worker_object_dirs(repo, scratch_objects, jobs)?;
-    // Drop the per-worker object dirs as soon as the joins finish, including
-    // on an error path. The parent scratch, when the caller owns one, stays.
-    let _slot_cleanup = MergeSlotCleanup {
-        dirs: slots.dirs.clone(),
-    };
     let mut chunks: Vec<Vec<&str>> = vec![Vec::new(); jobs];
     for (i, sha) in wanted.iter().enumerate() {
         chunks[i % jobs].push(sha.as_str());
@@ -4774,7 +5105,7 @@ fn merge_parallel(
     std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(jobs);
         for (slot, chunk) in chunks.into_iter().enumerate() {
-            let objects = slots.dirs[slot].as_path();
+            let objects = slots[slot].as_path();
             handles.push(scope.spawn(move || {
                 let mut local = Vec::with_capacity(chunk.len());
                 for sha in chunk {
@@ -4798,7 +5129,7 @@ fn merge_parallel(
     for (sha, got) in paired {
         out.insert(sha, got?);
     }
-    Ok(out)
+    Ok((out, slots))
 }
 
 /// Create a private scratch object directory backed by `repo`'s objects via
@@ -5029,6 +5360,7 @@ fn verify_ref(repo: &Path, spec: &str) -> Option<String> {
 }
 
 fn scratch_dir() -> Result<Scratch, String> {
+    ensure_min_free(&std::env::temp_dir())?;
     let dir = tempfile::Builder::new()
         .prefix("kitline-triage-")
         .tempdir()
@@ -5038,7 +5370,11 @@ fn scratch_dir() -> Result<Scratch, String> {
         format!("{}\n", std::process::id()),
     )
     .map_err(|e| format!("kitline.pid: {e}"))?;
-    Ok(Scratch { dir, cleanup: None })
+    Ok(Scratch {
+        dir,
+        cleanup: None,
+        merge_slots: Vec::new(),
+    })
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -5207,7 +5543,11 @@ fn land_candidate(row: &Row) -> bool {
 }
 
 fn land_verb(row: &Row) -> &'static str {
-    if row.grade == "open" && row.applies == "yes" && row.bucket == Bucket::Rest {
+    if row.grade == "open"
+        && row.applies == "yes"
+        && row.bucket == Bucket::Rest
+        && (row.builds.is_empty() || row.builds == "yes")
+    {
         "land"
     } else {
         "rebase"
@@ -6292,28 +6632,86 @@ fn parse_log(bytes: &[u8]) -> Result<Vec<Logged>, String> {
     Ok(out)
 }
 
+#[derive(Clone)]
+struct PartialMeta {
+    trunk_sha: String,
+    check_cmd: String,
+    keep: Vec<String>,
+}
+
+impl PartialMeta {
+    fn new(trunk_sha: &str, check_cmd: &str, keep: &[String]) -> Self {
+        let mut keep = keep.to_vec();
+        keep.sort();
+        Self {
+            trunk_sha: trunk_sha.to_string(),
+            check_cmd: check_cmd.to_string(),
+            keep,
+        }
+    }
+}
+
+enum PartialRead {
+    Absent,
+    Stale(String),
+    Ready { rows: Vec<Row>, truncated: bool },
+}
+
+#[derive(Debug)]
 struct PartialPlan {
     path: PathBuf,
     file: fs::File,
 }
 
 impl PartialPlan {
-    fn create(out: &Path) -> Result<Self, String> {
+    /// Publish `<out>.partial` as a private `0o600` file.
+    ///
+    /// The header and `seeds` are written to a sibling temp file and renamed
+    /// into place, so a crash cannot leave a truncated plan and a symlink at
+    /// the destination is left untouched. The returned file is that same
+    /// handle, positioned after the seeded rows, and later rows append to it.
+    fn create(out: &Path, meta: &PartialMeta, seeds: &[&Row]) -> Result<Self, String> {
         let path = partial_path(out);
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
+        let parent = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => {
                 fs::create_dir_all(parent).map_err(|e| format!("partial plan: {e}"))?;
+                parent.to_path_buf()
             }
+            _ => PathBuf::from("."),
+        };
+        if fs::symlink_metadata(&path).is_ok_and(|info| info.file_type().is_symlink()) {
+            return Err("partial plan: refusing to replace a symlink".into());
         }
-        let file = fs::File::create(&path).map_err(|e| format!("partial plan: {e}"))?;
+        let mut tmp = tempfile::Builder::new()
+            .prefix(".kitline-partial-")
+            .rand_bytes(12)
+            .permissions(fs::Permissions::from_mode(0o600))
+            .tempfile_in(&parent)
+            .map_err(|e| format!("partial plan: {e}"))?;
+        let header = render_partial_header(meta);
+        tmp.write_all(header.as_bytes())
+            .map_err(|e| format!("partial plan: {e}"))?;
+        for row in seeds {
+            write_partial_line(&mut tmp, row)?;
+        }
+        tmp.flush().map_err(|e| format!("partial plan: {e}"))?;
+        tmp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("partial plan: {e}"))?;
+        tmp.as_file()
+            .sync_all()
+            .map_err(|e| format!("partial plan: {e}"))?;
+        let file = tmp
+            .persist(&path)
+            .map_err(|err| format!("partial plan: {}", err.error))?;
+        if let Ok(dir) = fs::File::open(&parent) {
+            let _ = dir.sync_all();
+        }
         Ok(Self { path, file })
     }
 
     fn push(&mut self, row: &Row) -> Result<(), String> {
-        let line = format!("{}\n", data_row(row));
-        self.file
-            .write_all(line.as_bytes())
-            .map_err(|e| format!("partial plan: {e}"))?;
+        write_partial_line(&mut self.file, row)?;
         self.file
             .flush()
             .map_err(|e| format!("partial plan: {e}"))?;
@@ -6334,10 +6732,398 @@ impl PartialPlan {
     }
 }
 
+fn write_partial_line(file: &mut impl Write, row: &Row) -> Result<(), String> {
+    let mut line = partial_row(row).into_bytes();
+    line.push(b'\n');
+    file.write_all(&line)
+        .map_err(|e| format!("partial plan: {e}"))
+}
+
 fn partial_path(out: &Path) -> PathBuf {
     let mut name = out.as_os_str().to_os_string();
     name.push(".partial");
     PathBuf::from(name)
+}
+
+fn resume_key(branch: &[u8], sha: &str) -> (Vec<u8>, String) {
+    (branch.to_vec(), sha.to_string())
+}
+
+fn resume_map(rows: Vec<Row>) -> ResumedRows {
+    let mut map = HashMap::with_capacity(rows.len());
+    for row in rows {
+        map.insert(resume_key(&row.branch, &row.sha), row);
+    }
+    map
+}
+
+fn load_resumed(cli: &TriageCli, trunk_sha: &str) -> Result<(PartialMeta, ResumedRows), String> {
+    let meta = PartialMeta::new(trunk_sha, cli.check_cmd.as_deref().unwrap_or(""), &cli.keep);
+    if !cli.resume {
+        return Ok((meta, HashMap::new()));
+    }
+    let resumed = match load_partial(&partial_path(&cli.out), &meta)? {
+        PartialRead::Absent => HashMap::new(),
+        PartialRead::Stale(why) => {
+            eprintln!("triage: ignoring stale partial plan ({why})");
+            HashMap::new()
+        }
+        PartialRead::Ready { rows, truncated } => noted_resume(rows, truncated),
+    };
+    Ok((meta, resumed))
+}
+
+fn noted_resume(rows: Vec<Row>, truncated: bool) -> ResumedRows {
+    if truncated {
+        eprintln!("triage: ignoring truncated trailing line in partial plan");
+    }
+    resume_map(rows)
+}
+
+fn pending_heads(heads: &[Head], resumed: &ResumedRows) -> Vec<Head> {
+    heads
+        .iter()
+        .filter(|head| !resumed.contains_key(&resume_key(&head.name, &head.sha)))
+        .cloned()
+        .collect()
+}
+
+fn seed_partial<'a>(heads: &[Head], resumed: &'a ResumedRows) -> Vec<&'a Row> {
+    let mut rows = Vec::new();
+    for head in heads {
+        if let Some(row) = resumed.get(&resume_key(&head.name, &head.sha)) {
+            rows.push(row);
+        }
+    }
+    rows
+}
+
+type PrimedPending = (PatchStore, HashMap<String, Merge>, Vec<PathBuf>);
+
+fn prime_pending(
+    work_repo: &Path,
+    scratch_objects: Option<&Path>,
+    trunk_sha: &str,
+    pending: &[Head],
+    jobs: usize,
+    merge_drivers: &[String],
+) -> Result<PrimedPending, String> {
+    if pending.is_empty() {
+        return Ok((
+            PatchStore::from_cache(PatchCache::new()),
+            HashMap::new(),
+            Vec::new(),
+        ));
+    }
+    let (patch_ready, merge_ready) = std::thread::scope(|scope| {
+        let patch_job = scope.spawn(|| -> Result<PatchCache, String> {
+            let mut patches = PatchCache::new();
+            prime_reachable(work_repo, trunk_sha, pending, &mut patches)?;
+            prime_tip_diffs(work_repo, trunk_sha, pending, &mut patches)?;
+            Ok(patches)
+        });
+        let merge_job = scope.spawn(|| {
+            precompute_merges(
+                work_repo,
+                scratch_objects,
+                trunk_sha,
+                pending,
+                jobs,
+                merge_drivers,
+            )
+        });
+        let patches = match patch_job.join() {
+            Ok(result) => result,
+            Err(_) => Err("patch-id worker panicked".to_string()),
+        };
+        let merges = match merge_job.join() {
+            Ok(result) => result,
+            Err(_) => Err("merge worker panicked".to_string()),
+        };
+        (patches, merges)
+    });
+    let (merges, slots) = merge_ready?;
+    Ok((PatchStore::from_cache(patch_ready?), merges, slots))
+}
+
+fn render_partial_header(meta: &PartialMeta) -> String {
+    let mut buf = String::new();
+    buf.push_str("#+partial_version: 1\n");
+    buf.push_str(&format!(
+        "#+trunk_sha: {}\n",
+        escape_cell(meta.trunk_sha.as_bytes())
+    ));
+    buf.push_str(&format!(
+        "#+check_cmd: {}\n",
+        escape_cell(meta.check_cmd.as_bytes())
+    ));
+    for pat in &meta.keep {
+        buf.push_str(&format!("#+keep: {}\n", escape_cell(pat.as_bytes())));
+    }
+    buf.push_str(&header_of(PARTIAL_COLS));
+    buf.push('\n');
+    buf.push_str(&separator(PARTIAL_COLS.len()));
+    buf.push('\n');
+    buf
+}
+
+fn partial_row(row: &Row) -> String {
+    let ahead = row.ahead.to_string();
+    let behind = row.behind.to_string();
+    let epoch = row.author_new_epoch.to_string();
+    let cells = [
+        escape_cell(&row.branch),
+        escape_cell(row.sha.as_bytes()),
+        escape_cell(row.base.as_bytes()),
+        escape_cell(ahead.as_bytes()),
+        escape_cell(behind.as_bytes()),
+        escape_cell(row.author_old.as_bytes()),
+        escape_cell(row.author_new.as_bytes()),
+        escape_cell(epoch.as_bytes()),
+        escape_cell(row.grade.as_bytes()),
+        escape_cell(row.bucket.key().as_bytes()),
+        escape_cell(row.check.as_bytes()),
+        escape_cell(row.evidence.as_bytes()),
+        escape_cell(row.applies.as_bytes()),
+        escape_cell(row.builds.as_bytes()),
+        escape_cell(row.conflicts.as_bytes()),
+        escape_cell(row.dropped.as_bytes()),
+        escape_cell(row.reason.as_bytes()),
+    ];
+    join_cells(&cells)
+}
+
+fn load_partial(path: &Path, expect: &PartialMeta) -> Result<PartialRead, String> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(PartialRead::Absent),
+        Err(err) => return Err(format!("partial plan: {err}")),
+    };
+    let Ok(text) = String::from_utf8(bytes) else {
+        return Ok(PartialRead::Stale("not utf-8".into()));
+    };
+    Ok(parse_partial(&text, expect))
+}
+
+fn note_partial_key(
+    key: &str,
+    text: String,
+    version: &mut Option<String>,
+    trunk: &mut Option<String>,
+    check: &mut Option<String>,
+    saw_check: &mut bool,
+    keep: &mut Vec<String>,
+) {
+    match key {
+        "partial_version" => *version = Some(text),
+        "trunk_sha" => *trunk = Some(text),
+        "check_cmd" => {
+            *saw_check = true;
+            *check = Some(text);
+        }
+        "keep" => keep.push(text),
+        _ => {}
+    }
+}
+
+fn stale_meta(
+    version: &Option<String>,
+    trunk: &Option<String>,
+    check: &Option<String>,
+    saw_check: bool,
+    keep: &mut Vec<String>,
+    expect: &PartialMeta,
+) -> Option<String> {
+    let version = version.clone().unwrap_or_default();
+    if version != "1" {
+        return Some(format!("partial_version {version}"));
+    }
+    if trunk.as_deref() != Some(expect.trunk_sha.as_str()) {
+        return Some(format!("trunk_sha {}", trunk.clone().unwrap_or_default()));
+    }
+    if !saw_check || check.as_deref() != Some(expect.check_cmd.as_str()) {
+        return Some("check_cmd".to_string());
+    }
+    keep.sort();
+    if keep != &expect.keep {
+        return Some("keep".to_string());
+    }
+    None
+}
+
+fn split_trailing(text: &str) -> (&str, bool) {
+    if text.is_empty() || text.ends_with('\n') {
+        (text, false)
+    } else if let Some(i) = text.rfind('\n') {
+        (&text[..=i], true)
+    } else {
+        ("", true)
+    }
+}
+
+fn parse_partial(text: &str, expect: &PartialMeta) -> PartialRead {
+    let (complete, mut truncated) = split_trailing(text);
+    let mut version = None;
+    let mut trunk = None;
+    let mut check = None;
+    let mut saw_check = false;
+    let mut keep = Vec::new();
+    let mut header: Vec<String> = Vec::new();
+    let mut data: Vec<String> = Vec::new();
+    for line in complete.lines() {
+        if let Some(rest) = line.strip_prefix("#+") {
+            if let Some((key, value)) = rest.split_once(':') {
+                let value = value.strip_prefix(' ').unwrap_or(value);
+                let text = match header_text(value) {
+                    Ok(text) => text,
+                    Err(err) => return PartialRead::Stale(err),
+                };
+                note_partial_key(
+                    key,
+                    text,
+                    &mut version,
+                    &mut trunk,
+                    &mut check,
+                    &mut saw_check,
+                    &mut keep,
+                );
+            }
+            continue;
+        }
+        if !line.starts_with('|') {
+            continue;
+        }
+        let got = cells(line);
+        if got.is_empty() || got.iter().all(|cell| !cell.is_empty() && dash(cell)) {
+            continue;
+        }
+        if header.is_empty() {
+            header = got;
+            continue;
+        }
+        data.push(line.to_string());
+    }
+    if let Some(why) = stale_meta(&version, &trunk, &check, saw_check, &mut keep, expect) {
+        return PartialRead::Stale(why);
+    }
+    for &col in PARTIAL_COLS {
+        if !header.iter().any(|name| name == col) {
+            return PartialRead::Stale(format!("missing column {col}"));
+        }
+    }
+    let mut rows = Vec::new();
+    for (i, line) in data.iter().enumerate() {
+        match row_from_partial(&header, &cells(line)) {
+            Ok(row) => rows.push(row),
+            Err(_) if i + 1 == data.len() => {
+                truncated = true;
+            }
+            Err(err) => return PartialRead::Stale(err),
+        }
+    }
+    PartialRead::Ready { rows, truncated }
+}
+
+fn row_from_partial(header: &[String], cells: &[String]) -> Result<Row, String> {
+    let mut branch = Vec::new();
+    let mut sha = String::new();
+    let mut base = String::new();
+    let mut ahead = String::new();
+    let mut behind = String::new();
+    let mut author_old = String::new();
+    let mut author_new = String::new();
+    let mut author_new_epoch = String::new();
+    let mut grade = String::new();
+    let mut bucket = String::new();
+    let mut check = String::new();
+    let mut evidence = String::new();
+    let mut applies = String::new();
+    let mut builds = String::new();
+    let mut conflicts = String::new();
+    let mut dropped = String::new();
+    let mut reason = String::new();
+    let mut have = HashSet::new();
+    for (i, cell) in cells.iter().enumerate() {
+        let Some(name) = header.get(i) else {
+            continue;
+        };
+        have.insert(name.clone());
+        match name.as_str() {
+            "branch" => branch = unescape_cell(cell)?,
+            "sha" => sha = cell_string(cell)?,
+            "base" => base = cell_string(cell)?,
+            "ahead" => ahead = cell_string(cell)?,
+            "behind" => behind = cell_string(cell)?,
+            "author_old" => author_old = cell_string(cell)?,
+            "author_new" => author_new = cell_string(cell)?,
+            "author_new_epoch" => author_new_epoch = cell_string(cell)?,
+            "grade" => grade = cell_string(cell)?,
+            "bucket" => bucket = cell_string(cell)?,
+            "check" => check = cell_string(cell)?,
+            "evidence" => evidence = cell_string(cell)?,
+            "applies" => applies = cell_string(cell)?,
+            "builds" => builds = cell_string(cell)?,
+            "conflicts" => conflicts = cell_string(cell)?,
+            "dropped" => dropped = cell_string(cell)?,
+            "reason" => reason = cell_string(cell)?,
+            _ => {}
+        }
+    }
+    for &col in PARTIAL_COLS {
+        if !have.contains(col) {
+            return Err(format!("missing {col}"));
+        }
+    }
+    if branch.is_empty() {
+        return Err("row has no branch".into());
+    }
+    let ahead = must_u64("ahead", &ahead)?;
+    let behind = must_u64("behind", &behind)?;
+    let author_new_epoch = must_i64("author_new_epoch", &author_new_epoch)?;
+    Ok(Row {
+        branch,
+        sha,
+        base,
+        ahead,
+        behind,
+        author_old,
+        author_new,
+        author_new_epoch,
+        grade,
+        bucket: parse_bucket(&bucket)?,
+        check,
+        evidence,
+        applies,
+        builds,
+        conflicts,
+        dropped,
+        reason,
+    })
+}
+
+fn must_u64(name: &str, text: &str) -> Result<u64, String> {
+    match text.parse::<u64>() {
+        Ok(n) => Ok(n),
+        Err(_) => Err(format!("bad {name} {text}")),
+    }
+}
+
+fn must_i64(name: &str, text: &str) -> Result<i64, String> {
+    match text.parse::<i64>() {
+        Ok(n) => Ok(n),
+        Err(_) => Err(format!("bad {name} {text}")),
+    }
+}
+
+fn parse_bucket(text: &str) -> Result<Bucket, String> {
+    match text {
+        "keep" => Ok(Bucket::Keep),
+        "drop" => Ok(Bucket::Drop),
+        "rebase" => Ok(Bucket::Rebase),
+        "rest" => Ok(Bucket::Rest),
+        "unsorted" => Ok(Bucket::Unsorted),
+        other => Err(format!("unknown bucket {other}")),
+    }
 }
 
 fn clone_temp(dst: &Path) -> &Path {
@@ -6347,9 +7133,62 @@ fn clone_temp(dst: &Path) -> &Path {
     }
 }
 
+const DEFAULT_MIN_FREE: u64 = 64 * 1024 * 1024;
+
+/// `None` means the floor check is off (`KITLINE_MIN_FREE_BYTES=0`).
+fn parse_min_free(raw: Option<&str>) -> Result<Option<u64>, String> {
+    let Some(raw) = raw else {
+        return Ok(Some(DEFAULT_MIN_FREE));
+    };
+    let text = raw.trim();
+    if text.is_empty() {
+        return Ok(Some(DEFAULT_MIN_FREE));
+    }
+    let n: u64 = text
+        .parse()
+        .map_err(|_| format!("KITLINE_MIN_FREE_BYTES is not an integer: {raw}"))?;
+    if n == 0 {
+        Ok(None)
+    } else {
+        Ok(Some(n))
+    }
+}
+
+fn min_free_floor() -> Result<Option<u64>, String> {
+    match std::env::var("KITLINE_MIN_FREE_BYTES") {
+        Ok(value) => parse_min_free(Some(&value)),
+        Err(std::env::VarError::NotPresent) => parse_min_free(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err("KITLINE_MIN_FREE_BYTES is not utf-8".into()),
+    }
+}
+
+fn ensure_free_floor(dir: &Path, floor: Option<u64>) -> Result<(), String> {
+    let Some(floor) = floor.filter(|n| *n > 0) else {
+        return Ok(());
+    };
+    let free = free_bytes(dir)?;
+    if free >= floor {
+        return Ok(());
+    }
+    Err(format!(
+        "not enough free space in {}: {free} bytes free, need at least {floor} bytes (KITLINE_MIN_FREE_BYTES)",
+        dir.display()
+    ))
+}
+
+fn ensure_min_free(dir: &Path) -> Result<(), String> {
+    ensure_free_floor(dir, min_free_floor()?)
+}
+
 /// The bare clone needs about as much room as the objects it copies.
-/// Refuse when the temp filesystem has less than twice that.
+/// Refuse when the temp filesystem has less than twice that. A remote URL
+/// has no local object size, so only the free-space floor applies.
 fn refuse_tight_disk(repo: &Path, temp: &Path) -> Result<(), String> {
+    refuse_tight_disk_with(repo, temp, min_free_floor()?)
+}
+
+fn refuse_tight_disk_with(repo: &Path, temp: &Path, floor: Option<u64>) -> Result<(), String> {
+    ensure_free_floor(temp, floor)?;
     let Some(objects) = repo_objects_bytes(repo)? else {
         return Ok(());
     };
@@ -6678,10 +7517,15 @@ mod rule_tests {
             check: String::new(),
             evidence: String::new(),
             applies: "yes".to_string(),
+            builds: "yes".to_string(),
             conflicts: String::new(),
             dropped: String::new(),
             reason: "applies".to_string(),
         }
+    }
+
+    fn sample_meta() -> PartialMeta {
+        PartialMeta::new(&"c".repeat(40), "echo ok", &["grade/keep/*".to_string()])
     }
 
     #[test]
@@ -6872,18 +7716,175 @@ mod rule_tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let out = dir.join("plan.org");
-        let mut partial = PartialPlan::create(&out).unwrap();
+        let meta = sample_meta();
+        let mut partial = PartialPlan::create(&out, &meta, &[]).unwrap();
         let path = partial_path(&out);
         partial.push(&sample_row("refs/heads/one")).unwrap();
         partial.push(&sample_row("refs/heads/two")).unwrap();
         let text = fs::read_to_string(&path).unwrap();
-        let lines: Vec<_> = text.lines().collect();
-        assert_eq!(lines.len(), 2, "{text}");
-        assert!(lines[0].contains("refs/heads/one"), "{text}");
-        assert!(lines[1].contains("refs/heads/two"), "{text}");
+        assert!(text.contains("refs/heads/one"), "{text}");
+        assert!(text.contains("refs/heads/two"), "{text}");
+        assert!(text.contains("#+partial_version: 1"), "{text}");
         partial.finish().unwrap();
         assert!(!path.exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn partial_plan_is_private_seeds_rows_and_refuses_a_symlink() {
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("kitline-partial-mode-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("plan.org");
+        let meta = sample_meta();
+        let seeded = sample_row("refs/heads/kept");
+        let partial = PartialPlan::create(&out, &meta, &[&seeded]).unwrap();
+        let path = partial_path(&out);
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("refs/heads/kept"), "{text}");
+        assert!(text.contains("#+partial_version: 1"), "{text}");
+        drop(partial);
+
+        let victim = dir.join("victim");
+        fs::write(&victim, b"keep-me").unwrap();
+        let link_out = dir.join("link.org");
+        symlink(&victim, partial_path(&link_out)).unwrap();
+        let err = PartialPlan::create(&link_out, &meta, &[]).unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
+        assert_eq!(fs::read(&victim).unwrap(), b"keep-me");
+        assert!(partial_path(&link_out)
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn partial_roundtrip_keeps_every_field_and_drops_a_truncated_tail() {
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("kitline-round-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("plan.org");
+        let meta = sample_meta();
+        let path = partial_path(&out);
+        let partial = Mutex::new(PartialPlan::create(&out, &meta, &[]).unwrap());
+        std::thread::scope(|scope| {
+            let partial = &partial;
+            scope.spawn(|| {
+                partial
+                    .lock()
+                    .unwrap()
+                    .push(&sample_row("refs/heads/one"))
+                    .unwrap();
+            });
+            scope.spawn(|| {
+                partial
+                    .lock()
+                    .unwrap()
+                    .push(&sample_row("refs/heads/two"))
+                    .unwrap();
+            });
+        });
+        drop(partial);
+        let mut raw = fs::read(&path).unwrap();
+        raw.extend_from_slice(b"| refs/heads/cut");
+        fs::write(&path, &raw).unwrap();
+        let loaded = load_partial(&path, &meta).unwrap();
+        let PartialRead::Ready { rows, truncated } = loaded else {
+            panic!("expected rows, got a stale or missing partial");
+        };
+        assert!(truncated);
+        assert_eq!(rows.len(), 2);
+        let mut names: Vec<_> = rows
+            .iter()
+            .map(|row| String::from_utf8(row.branch.clone()).unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["refs/heads/one", "refs/heads/two"]);
+        for row in &rows {
+            assert_eq!(row.sha, "a".repeat(40));
+            assert_eq!(row.base, "b".repeat(40));
+            assert_eq!(row.ahead, 1);
+            assert_eq!(row.behind, 2);
+            assert_eq!(row.author_new_epoch, 1);
+            assert_eq!(row.grade, "open");
+            assert_eq!(row.bucket, Bucket::Rest);
+            assert_eq!(row.applies, "yes");
+            assert_eq!(row.builds, "yes");
+            assert_eq!(row.reason, "applies");
+        }
+        let mut stale = meta.clone();
+        stale.trunk_sha = "d".repeat(40);
+        match load_partial(&path, &stale).unwrap() {
+            PartialRead::Stale(why) => assert!(why.contains("trunk_sha"), "{why}"),
+            PartialRead::Absent => panic!("partial file disappeared"),
+            PartialRead::Ready { .. } => panic!("trunk mismatch was accepted"),
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_plan_defaults_builds_when_the_column_is_absent() {
+        let old = "\
+#+repo: /tmp/repo
+#+trunk: main
+* REST
+| branch | sha | applies |
+|---|---|---|
+| refs/heads/topic | abc | yes |
+";
+        let parsed = parse_plan(old).unwrap();
+        assert_eq!(parsed.rows[0].builds, "");
+        let new = "\
+#+repo: /tmp/repo
+#+trunk: main
+* REST
+| branch | sha | applies | builds |
+|---|---|---|---|
+| refs/heads/topic | abc | yes | no |
+";
+        let parsed = parse_plan(new).unwrap();
+        assert_eq!(parsed.rows[0].builds, "no");
+        assert_eq!(parsed.rows[0].sha, "abc");
+    }
+
+    #[test]
+    fn land_verb_requires_a_passing_build_when_one_was_recorded() {
+        let mut row = sample_row("refs/heads/topic");
+        row.builds.clear();
+        assert_eq!(land_verb(&row), "land");
+        row.builds = "yes".to_string();
+        assert_eq!(land_verb(&row), "land");
+        row.builds = "no".to_string();
+        assert_eq!(land_verb(&row), "rebase");
+        row.builds = "timeout".to_string();
+        assert_eq!(land_verb(&row), "rebase");
+        row.builds = "skip".to_string();
+        assert_eq!(land_verb(&row), "rebase");
+        row.builds.clear();
+        row.applies = "no".to_string();
+        assert_eq!(land_verb(&row), "rebase");
+    }
+
+    #[test]
+    fn min_free_floor_parses_and_a_tight_floor_refuses_a_remote_url() {
+        assert_eq!(parse_min_free(None).unwrap(), Some(DEFAULT_MIN_FREE));
+        assert_eq!(parse_min_free(Some("0")).unwrap(), None);
+        assert_eq!(parse_min_free(Some(" 128 ")).unwrap(), Some(128));
+        assert!(parse_min_free(Some("nope")).is_err());
+        let temp = std::env::temp_dir();
+        let missing = Path::new("https://example.invalid/repo.git");
+        let err = refuse_tight_disk_with(missing, &temp, Some(u64::MAX)).unwrap_err();
+        assert!(err.contains("KITLINE_MIN_FREE_BYTES"), "{err}");
+        assert!(err.contains("not enough free space"), "{err}");
+        assert!(refuse_tight_disk_with(missing, &temp, None).is_ok());
+        assert!(ensure_free_floor(&temp, Some(1)).is_ok() || free_bytes(&temp).unwrap() == 0);
     }
 
     #[test]
