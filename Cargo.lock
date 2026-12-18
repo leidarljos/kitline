@@ -145,6 +145,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "capnp"
+version = "0.28.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cbf2df5db1760ea8ca173720f3363ae7cf64294f9216faf6f6b0b8aee5f0cefb"
+dependencies = [
+ "embedded-io",
+]
+
+[[package]]
 name = "cc"
 version = "1.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -165,7 +174,7 @@ name = "claimdag"
 version = "0.9.1"
 source = "git+https://github.com/leidarljos/claimdag?rev=8e0f98d846ddc5848abf950936e83019e8426879#8e0f98d846ddc5848abf950936e83019e8426879"
 dependencies = [
- "capnp",
+ "capnp 0.27.3",
  "libc",
  "memmap2",
  "xxhash-rust",
@@ -313,7 +322,7 @@ name = "deedar"
 version = "0.8.2"
 source = "git+https://github.com/leidarljos/deedar?tag=v0.8.2#26f011437a7934454d3320a77cf7bf4c506ca48f"
 dependencies = [
- "capnp",
+ "capnp 0.27.3",
  "deedar-deed",
  "ed25519-dalek",
  "hmac",
@@ -1494,7 +1503,7 @@ dependencies = [
 name = "kitline"
 version = "0.5.1"
 dependencies = [
- "capnp",
+ "capnp 0.28.6",
  "clap",
  "gix",
  "kitline-core",
@@ -1508,7 +1517,7 @@ dependencies = [
 name = "kitline-core"
 version = "0.5.1"
 dependencies = [
- "capnp",
+ "capnp 0.28.6",
  "claimdag",
  "deedar",
  "serde",
