@@ -7424,6 +7424,10 @@ fn free_bytes(path: &Path) -> Result<u64, String> {
 /// `f_bavail` is unsigned in `struct statvfs`, but the kernel stores a signed
 /// count. Past the root reserve, or over quota, that count is negative and
 /// shows up as a huge unsigned value. Treat the high bit as "no space".
+#[cfg_attr(
+    not(all(target_os = "linux", target_pointer_width = "64")),
+    allow(dead_code)
+)]
 fn statvfs_free_bytes(bavail: u64, frsize: u64) -> Option<u64> {
     if frsize == 0 {
         return None;

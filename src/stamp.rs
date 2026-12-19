@@ -316,7 +316,7 @@ pub(crate) fn stable_patch_ids(
     }
     let mut out = HashMap::with_capacity(shas.len());
     for sha in shas {
-        let patch = found.remove(sha).unwrap_or(StablePatch::Empty);
+        let patch = found.get(sha).cloned().unwrap_or(StablePatch::Empty);
         out.insert(sha.clone(), patch);
     }
     Ok(out)
