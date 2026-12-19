@@ -2592,6 +2592,9 @@ fn redirects_repo(key: &OsStr) -> bool {
             | "GIT_NAMESPACE"
             | "GIT_CONFIG_PARAMETERS"
             | "GIT_CONFIG_COUNT"
+            | "GIT_CONFIG_GLOBAL"
+            | "GIT_CONFIG_SYSTEM"
+            | "GIT_CONFIG_NOSYSTEM"
     ) || name.starts_with("GIT_CONFIG_KEY_")
         || name.starts_with("GIT_CONFIG_VALUE_")
 }
@@ -2843,6 +2846,9 @@ mod tests {
         cmd.env("GIT_CONFIG_COUNT", "1");
         cmd.env("GIT_CONFIG_KEY_0", "core.hooksPath");
         cmd.env("GIT_CONFIG_VALUE_0", "/tmp/hooks");
+        cmd.env("GIT_CONFIG_GLOBAL", "/tmp/evil-global");
+        cmd.env("GIT_CONFIG_SYSTEM", "/tmp/evil-system");
+        cmd.env("GIT_CONFIG_NOSYSTEM", "1");
         cmd.env("GIT_AUTHOR_NAME", "Kept");
         cmd.env("GIT_SSH_COMMAND", "ssh");
         strip_repo_git_env(&mut cmd);
@@ -2859,6 +2865,9 @@ mod tests {
         assert!(env.contains(&("GIT_CONFIG_COUNT".into(), None)));
         assert!(env.contains(&("GIT_CONFIG_KEY_0".into(), None)));
         assert!(env.contains(&("GIT_CONFIG_VALUE_0".into(), None)));
+        assert!(env.contains(&("GIT_CONFIG_GLOBAL".into(), None)));
+        assert!(env.contains(&("GIT_CONFIG_SYSTEM".into(), None)));
+        assert!(env.contains(&("GIT_CONFIG_NOSYSTEM".into(), None)));
         assert!(env.contains(&("GIT_AUTHOR_NAME".into(), Some("Kept".into()))));
         assert!(env.contains(&("GIT_SSH_COMMAND".into(), Some("ssh".into()))));
     }
