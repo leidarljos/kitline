@@ -5,7 +5,7 @@ coordinated private disclosure.
 
 ## Supported versions
 
-Security fixes apply to the `0.5.x` release line and to `main`.
+Security fixes apply to the `0.6.x` and `0.5.x` release lines and to `main`.
 
 ## Reporting a vulnerability
 

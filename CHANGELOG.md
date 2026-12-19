@@ -9,7 +9,7 @@
 ### Fixed
 
 - Walk full earlier trailer blocks in `kitline-core` so distinct `Kitline-Change` ids above `Signed-off-by` are refused instead of silently masked.
-- Harden `kitline restack`, `stamp`, `land`, and `triage` for stable patch-ids, empty and parentless commits, and reliable temp worktree cleanup.
+- Harden `kitline restack`, `stamp`, `land`, and `triage` for stable patch-ids, empty and parentless commits, injected `GIT_CONFIG_GLOBAL`/`SYSTEM`/`NOSYSTEM` variables, duplicate-SHA patch lookups, and reliable temp worktree cleanup.
 
 ## 0.5.1 - 2026-12-18
 
