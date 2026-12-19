@@ -3,7 +3,7 @@
 use clap::Parser;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 
 use crate::gitutil;
 
@@ -70,6 +70,8 @@ enum PickError {
 struct TempWt {
     repo: PathBuf,
     wt: PathBuf,
+    hooks: PathBuf,
+    committer: Option<Committer>,
     tmp: tempfile::TempDir,
 }
 
@@ -81,6 +83,13 @@ const IDENTITY: &[&str] = &[
     "GIT_COMMITTER_EMAIL",
     "GIT_COMMITTER_DATE",
 ];
+
+const HOOKS_DIR: &str = "hooks";
+
+struct Committer {
+    name: String,
+    email: String,
+}
 
 pub fn run() -> i32 {
     let cli = match parsed() {
@@ -128,14 +137,11 @@ fn utf8_args(skip: usize) -> Result<Vec<String>, String> {
 
 fn execute(cli: &RestackCli) -> Result<i32, String> {
     let prepared = prepare(cli)?;
-    let session = TempWt::open(&prepared.repo, &prepared.onto)?;
-    let outcome = replay_series(
-        &prepared.repo,
-        &session.wt,
-        &prepared.commits,
-        &prepared.changes,
-    )?;
-    finish(&prepared, outcome)
+    let committer = read_operator_committer(&prepared.repo);
+    let session = TempWt::open(&prepared.repo, &prepared.onto, committer)?;
+    let outcome = replay_series(&prepared, &session)?;
+    // `session` stays alive so its empty hooks directory still exists.
+    finish(&prepared, &session, outcome)
 }
 
 fn prepare(cli: &RestackCli) -> Result<Prepared, String> {
@@ -292,17 +298,12 @@ fn one_change(repo: &Path, sha: &str) -> Result<Option<String>, String> {
     }
 }
 
-fn replay_series(
-    repo: &Path,
-    wt: &Path,
-    commits: &[String],
-    changes: &[String],
-) -> Result<Outcome, String> {
-    let mut rows = Vec::with_capacity(commits.len());
-    for (sha, change) in commits.iter().zip(changes.iter()) {
-        match replay_one(wt, sha) {
+fn replay_series(prep: &Prepared, session: &TempWt) -> Result<Outcome, String> {
+    let mut rows = Vec::with_capacity(prep.commits.len());
+    for (sha, change) in prep.commits.iter().zip(prep.changes.iter()) {
+        match replay_one(session, sha) {
             Ok(new_sha) => {
-                let status = if same_patch(repo, sha, &new_sha)? {
+                let status = if same_patch(&prep.repo, sha, &new_sha)? {
                     "unchanged"
                 } else {
                     "replayed"
@@ -343,15 +344,17 @@ fn replay_series(
     Ok(Outcome::Done { rows, tip })
 }
 
-fn replay_one(wt: &Path, sha: &str) -> Result<String, PickError> {
+fn replay_one(session: &TempWt, sha: &str) -> Result<String, PickError> {
     let out = git_replay(
-        wt,
+        &session.wt,
+        &session.hooks,
+        session.committer.as_ref(),
         &["cherry-pick", "--allow-empty", "--end-of-options", sha],
     );
     if out.status == 0 {
-        return head_of(wt).map_err(PickError::Failed);
+        return head_of(&session.wt).map_err(PickError::Failed);
     }
-    let paths = unmerged(wt);
+    let paths = unmerged(&session.wt);
     if paths.is_empty() {
         Err(PickError::Failed(first_line(&out.stderr, &out.stdout)))
     } else {
@@ -402,7 +405,7 @@ fn index_unmerged(wt: &Path) -> Vec<String> {
         .collect()
 }
 
-fn finish(prep: &Prepared, outcome: Outcome) -> Result<i32, String> {
+fn finish(prep: &Prepared, session: &TempWt, outcome: Outcome) -> Result<i32, String> {
     match outcome {
         Outcome::Conflict {
             rows,
@@ -426,7 +429,7 @@ fn finish(prep: &Prepared, outcome: Outcome) -> Result<i32, String> {
             print_rows(&rows);
             println!("tip {tip}");
             if let Some((name, old)) = &prep.update {
-                move_ref(&prep.repo, name, &tip, old)?;
+                move_ref(session, name, &tip, old)?;
             }
             Ok(0)
         }
@@ -442,15 +445,20 @@ fn print_rows(rows: &[Row]) {
     }
 }
 
-fn move_ref(repo: &Path, name: &str, new: &str, old: &str) -> Result<(), String> {
+fn move_ref(session: &TempWt, name: &str, new: &str, old: &str) -> Result<(), String> {
     if name.is_empty() || name.starts_with('-') {
         return Err(format!("restack: bad ref: {name}"));
     }
-    let out = gitutil::git(repo, &["update-ref", name, new, old]);
+    let out = git_replay(
+        &session.repo,
+        &session.hooks,
+        session.committer.as_ref(),
+        &["update-ref", name, new, old],
+    );
     if out.status == 0 {
         return Ok(());
     }
-    if ref_moved(repo, name, old) {
+    if ref_moved(&session.repo, name, old) {
         Err(format!("restack: {name} moved"))
     } else {
         Err(format!(
@@ -491,7 +499,7 @@ fn first_line(stderr: &str, stdout: &str) -> String {
 
 /// The hermetic git wrapper clears inherited `GIT_*` values.
 /// A caller-supplied committer identity is put back so the replay date stays fixed.
-fn keep_identity(cmd: &mut std::process::Command) {
+fn keep_identity(cmd: &mut Command) {
     for key in IDENTITY {
         if let Some(value) = std::env::var_os(key) {
             if !value.is_empty() {
@@ -501,39 +509,164 @@ fn keep_identity(cmd: &mut std::process::Command) {
     }
 }
 
-fn git_replay(dir: &Path, args: &[&str]) -> gitutil::GitOut {
+fn caller_set(key: &str) -> bool {
+    std::env::var_os(key).is_some_and(|value| !value.is_empty())
+}
+
+fn identity_named(name: &str) -> Option<&'static str> {
+    IDENTITY.iter().copied().find(|key| *key == name)
+}
+
+fn apply_operator_committer(cmd: &mut Command, who: Option<&Committer>) {
+    let Some(who) = who else {
+        return;
+    };
+    if let Some(key) = identity_named("GIT_COMMITTER_NAME") {
+        if !caller_set(key) {
+            cmd.env(key, &who.name);
+        }
+    }
+    if let Some(key) = identity_named("GIT_COMMITTER_EMAIL") {
+        if !caller_set(key) {
+            cmd.env(key, &who.email);
+        }
+    }
+}
+
+/// The operator committer, read once with the repository's real git config.
+///
+/// `git var GIT_COMMITTER_IDENT` is one shot and follows git's own identity
+/// rules, including the repository config. Inherited `GIT_*` values are
+/// removed first so `GIT_DIR` cannot point the read elsewhere. The time on
+/// that line is not reused.
+fn read_operator_committer(repo: &Path) -> Option<Committer> {
+    let mut cmd = Command::new(kitline_core::gitenv::git_program());
+    strip_inherited_git(&mut cmd);
+    cmd.current_dir(repo)
+        .args(["var", "GIT_COMMITTER_IDENT"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let child = cmd.spawn().ok()?;
+    let out = kitline_core::wait_output_with_timeout(
+        child,
+        None,
+        kitline_core::git_timeout(),
+        "identity",
+    )
+    .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_committer_ident(&String::from_utf8(out.stdout).ok()?)
+}
+
+fn strip_inherited_git(cmd: &mut Command) {
+    for (key, _) in std::env::vars_os() {
+        if key.to_str().is_some_and(|name| name.starts_with("GIT_")) {
+            cmd.env_remove(key);
+        }
+    }
+}
+
+/// Drop ends with `trim_matches` where the code point is `<= ' '`.
+fn trim_ident_ends(text: &str) -> &str {
+    text.trim_matches(|c: char| c <= ' ')
+}
+
+fn parse_committer_ident(raw: &str) -> Option<Committer> {
+    let raw = trim_ident_ends(raw);
+    let (body, zone) = raw.rsplit_once(' ')?;
+    if !zone_offset(zone) {
+        return None;
+    }
+    let (body, seconds) = body.rsplit_once(' ')?;
+    if seconds.is_empty() || !seconds.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let open = body.rfind('<')?;
+    if open == 0 || !body.ends_with('>') {
+        return None;
+    }
+    let name = trim_ident_ends(&body[..open]);
+    let email = &body[open + 1..body.len() - 1];
+    if email.is_empty() || email_rejected(email) {
+        return None;
+    }
+    Some(Committer {
+        name: name.to_string(),
+        email: email.to_string(),
+    })
+}
+
+fn zone_offset(zone: &str) -> bool {
+    let bytes = zone.as_bytes();
+    bytes.len() == 5
+        && (bytes[0] == b'+' || bytes[0] == b'-')
+        && bytes[1..].iter().all(|byte| byte.is_ascii_digit())
+}
+
+/// `\n` and `>` are rejected because git strips those bytes before it prints
+/// the ident line, so a printed line does not contain them.
+/// A space, a tab, and `\r` are kept.
+/// A `<` cannot appear here: the slice starts after the last `<`.
+fn email_rejected(email: &str) -> bool {
+    email.bytes().any(|byte| byte == b'\n' || byte == b'>')
+}
+
+/// Replay git calls share one empty hooks directory so repository hooks do not run.
+/// `move_ref` uses this helper, so the `--update-ref` move skips those hooks too.
+fn git_replay(
+    dir: &Path,
+    hooks: &Path,
+    committer: Option<&Committer>,
+    args: &[&str],
+) -> gitutil::GitOut {
+    let hook = match hooks_config(hooks) {
+        Ok(value) => value,
+        Err(err) => return git_failed(err),
+    };
     let mut cmd = gitutil::git_cmd(dir);
     keep_identity(&mut cmd);
-    cmd.args(args)
-        .stdin(Stdio::null())
+    apply_operator_committer(&mut cmd, committer);
+    cmd.arg("-c").arg(hook).args(args);
+    spawn_replay(cmd, replay_label(args))
+}
+
+fn hooks_config(hooks: &Path) -> Result<String, String> {
+    Ok(format!("core.hooksPath={}", path_text(hooks)?))
+}
+
+fn replay_label<'a>(args: &'a [&'a str]) -> &'a str {
+    args.iter()
+        .copied()
+        .find(|arg| !arg.starts_with('-'))
+        .unwrap_or("git")
+}
+
+fn git_failed(err: String) -> gitutil::GitOut {
+    gitutil::GitOut {
+        status: 1,
+        stdout: String::new(),
+        stderr: err,
+    }
+}
+
+fn spawn_replay(mut cmd: Command, label: &str) -> gitutil::GitOut {
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let child = match cmd.spawn() {
         Ok(child) => child,
-        Err(err) => {
-            return gitutil::GitOut {
-                status: 1,
-                stdout: String::new(),
-                stderr: err.to_string(),
-            };
-        }
+        Err(err) => return git_failed(err.to_string()),
     };
-    match kitline_core::wait_output_with_timeout(
-        child,
-        None,
-        kitline_core::git_timeout(),
-        "cherry-pick",
-    ) {
+    match kitline_core::wait_output_with_timeout(child, None, kitline_core::git_timeout(), label) {
         Ok(out) => gitutil::GitOut {
             status: out.status.code().unwrap_or(1),
             stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
         },
-        Err(err) => gitutil::GitOut {
-            status: 1,
-            stdout: String::new(),
-            stderr: err.to_string(),
-        },
+        Err(err) => git_failed(err.to_string()),
     }
 }
 
@@ -554,18 +687,24 @@ fn private_dir(path: &Path) -> Result<(), String> {
 }
 
 impl TempWt {
-    fn open(repo: &Path, onto: &str) -> Result<Self, String> {
+    fn open(repo: &Path, onto: &str, committer: Option<Committer>) -> Result<Self, String> {
         let tmp = tempfile::Builder::new()
             .prefix("kitline-restack-")
             .tempdir()
             .map_err(|e| format!("restack: tempdir: {e}"))?;
         private_dir(tmp.path())?;
+        let hooks = tmp.path().join(HOOKS_DIR);
+        fs::create_dir(&hooks).map_err(|e| format!("restack: hooks: {e}"))?;
         let wt = tmp.path().join("wt");
         let spec = path_text(&wt)?;
-        let added = gitutil::git(repo, &["worktree", "add", "--detach", "--", &spec, onto]);
+        let added = git_replay(
+            repo,
+            &hooks,
+            committer.as_ref(),
+            &["worktree", "add", "--detach", "--", &spec, onto],
+        );
         if added.status != 0 {
-            let _ = gitutil::git(repo, &["worktree", "remove", "--", &spec]);
-            let _ = gitutil::git(repo, &["worktree", "prune"]);
+            cleanup_worktree(repo, &hooks, committer.as_ref(), &spec);
             return Err(format!(
                 "restack: worktree: {}",
                 first_line(&added.stderr, &added.stdout)
@@ -574,6 +713,8 @@ impl TempWt {
         Ok(Self {
             repo: repo.to_path_buf(),
             wt,
+            hooks,
+            committer,
             tmp,
         })
     }
@@ -581,17 +722,22 @@ impl TempWt {
 
 impl Drop for TempWt {
     fn drop(&mut self) {
-        retire(&self.repo, &self.wt);
+        retire(&self.repo, &self.wt, &self.hooks, self.committer.as_ref());
         // Keep the temporary directory alive until the worktree registration is gone.
         let _hold = &self.tmp;
     }
 }
 
-fn retire(repo: &Path, wt: &Path) {
+fn cleanup_worktree(repo: &Path, hooks: &Path, committer: Option<&Committer>, spec: &str) {
+    let _ = git_replay(repo, hooks, committer, &["worktree", "remove", "--", spec]);
+    let _ = git_replay(repo, hooks, committer, &["worktree", "prune"]);
+}
+
+fn retire(repo: &Path, wt: &Path, hooks: &Path, committer: Option<&Committer>) {
     if wt.exists() {
-        abort_pick(wt);
+        abort_pick(wt, hooks, committer);
         if let Some(spec) = wt.to_str() {
-            let removed = gitutil::git(repo, &["worktree", "remove", "--", spec]);
+            let removed = git_replay(repo, hooks, committer, &["worktree", "remove", "--", spec]);
             if removed.status != 0 {
                 if let Some(parent) = wt.parent() {
                     let _ = fs::rename(wt, parent.join("left"));
@@ -599,12 +745,14 @@ fn retire(repo: &Path, wt: &Path) {
             }
         }
     }
-    let _ = gitutil::git(repo, &["worktree", "prune"]);
+    let _ = git_replay(repo, hooks, committer, &["worktree", "prune"]);
 }
 
-fn abort_pick(wt: &Path) {
-    let head = gitutil::git(
+fn abort_pick(wt: &Path, hooks: &Path, committer: Option<&Committer>) {
+    let head = git_replay(
         wt,
+        hooks,
+        committer,
         &[
             "rev-parse",
             "--verify",
@@ -614,6 +762,110 @@ fn abort_pick(wt: &Path) {
         ],
     );
     if head.status == 0 {
-        let _ = gitutil::git(wt, &["cherry-pick", "--abort"]);
+        let _ = git_replay(wt, hooks, committer, &["cherry-pick", "--abort"]);
+    }
+}
+
+#[cfg(test)]
+mod ident_tests {
+    use super::parse_committer_ident;
+
+    #[test]
+    fn ident_line_keeps_spaced_name_and_email() {
+        let parsed =
+            parse_committer_ident("Global Operator <operator@example.invalid> 1797627300 -0600\n")
+                .expect("ident");
+        assert_eq!(parsed.name, "Global Operator");
+        assert_eq!(parsed.email, "operator@example.invalid");
+    }
+
+    #[test]
+    fn ident_line_rejects_incomplete_text() {
+        assert!(parse_committer_ident("Global Operator 1797627300 -0600").is_none());
+        assert!(parse_committer_ident("").is_none());
+        assert!(parse_committer_ident("<ops@example.invalid> 1 +0000").is_none());
+        assert!(parse_committer_ident("Op <> 1 +0000").is_none());
+    }
+
+    #[test]
+    fn ident_line_keeps_space_in_email() {
+        let parsed = parse_committer_ident("Op <a b@example.invalid> 1 +0000").expect("space");
+        assert_eq!(parsed.name, "Op");
+        assert_eq!(parsed.email, "a b@example.invalid");
+    }
+
+    #[test]
+    fn ident_line_keeps_tab_in_email() {
+        let parsed = parse_committer_ident("Op <a\tb@example.invalid> 1 +0000").expect("tab");
+        assert_eq!(parsed.name, "Op");
+        assert_eq!(parsed.email, "a\tb@example.invalid");
+    }
+
+    #[test]
+    fn ident_line_rejects_gt_in_email() {
+        assert!(parse_committer_ident("Name <a>b@example.invalid> 1 +0000").is_none());
+    }
+
+    #[test]
+    fn ident_line_rejects_blank_name() {
+        assert!(parse_committer_ident(" <ops@example.invalid> 1 +0000").is_none());
+    }
+
+    #[test]
+    fn ident_line_rejects_break_in_email() {
+        assert!(parse_committer_ident("Op <a\nb@example.invalid> 1 +0000").is_none());
+    }
+
+    #[test]
+    fn ident_line_keeps_carriage_return_in_email() {
+        let parsed = parse_committer_ident("Op <a\rb@example.invalid> 1 +0000").expect("cr");
+        assert_eq!(parsed.name, "Op");
+        assert_eq!(parsed.email, "a\rb@example.invalid");
+    }
+
+    #[test]
+    fn ident_line_keeps_no_break_space_before_name() {
+        let parsed = parse_committer_ident("\u{a0}Op <ops@example.invalid> 1 +0000").expect("lead");
+        assert_eq!(parsed.name, "\u{a0}Op");
+        assert_eq!(parsed.email, "ops@example.invalid");
+    }
+
+    #[test]
+    fn ident_line_keeps_no_break_space_after_name() {
+        let parsed =
+            parse_committer_ident("Op\u{a0} <ops@example.invalid> 1 +0000").expect("trail");
+        assert_eq!(parsed.name, "Op\u{a0}");
+        assert_eq!(parsed.email, "ops@example.invalid");
+    }
+
+    #[test]
+    fn ident_line_keeps_wide_space_on_name_ends() {
+        let parsed = parse_committer_ident("\u{2003}Op\u{3000} <ops@example.invalid> 1 +0000")
+            .expect("wide");
+        assert_eq!(parsed.name, "\u{2003}Op\u{3000}");
+        let separator =
+            parse_committer_ident("\u{2028}Op <ops@example.invalid> 1 +0000").expect("sep");
+        assert_eq!(separator.name, "\u{2028}Op");
+    }
+
+    #[test]
+    fn ident_line_keeps_name_that_is_only_no_break_space() {
+        let parsed = parse_committer_ident("\u{a0} <ops@example.invalid> 1 +0000").expect("only");
+        assert_eq!(parsed.name, "\u{a0}");
+        assert_eq!(parsed.email, "ops@example.invalid");
+    }
+
+    #[test]
+    fn ident_line_trims_ascii_ends() {
+        let spaced =
+            parse_committer_ident("  Op  <ops@example.invalid> 1 +0000\r\n").expect("spaces");
+        assert_eq!(spaced.name, "Op");
+        assert_eq!(spaced.email, "ops@example.invalid");
+        let tabbed = parse_committer_ident("\tOp\t <ops@example.invalid> 1 +0000").expect("tabs");
+        assert_eq!(tabbed.name, "Op");
+        assert_eq!(tabbed.email, "ops@example.invalid");
+        let vertical =
+            parse_committer_ident("\u{0b}Op\u{0b} <ops@example.invalid> 1 +0000").expect("vt");
+        assert_eq!(vertical.name, "Op");
     }
 }

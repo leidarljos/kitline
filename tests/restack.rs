@@ -517,29 +517,23 @@ fn update_ref_refuses_when_the_ref_moved() {
     );
     let onto = head(&repo);
     git(&repo, &["update-ref", "refs/heads/restacked", &base]);
-    let hooks = repo.join(".git").join("hooks");
-    fs::create_dir_all(&hooks).unwrap();
-    let hook = hooks.join("post-commit");
-    fs::write(
-        &hook,
-        format!("#!/bin/sh\ngit update-ref refs/heads/restacked {onto}\n"),
-    )
-    .unwrap();
-    let mut mode = fs::metadata(&hook).unwrap().permissions();
-    mode.set_mode(0o755);
-    fs::set_permissions(&hook, mode).unwrap();
+    // Repository hooks do not run during the replay, so a side git moves the ref.
+    let mover = scratch.path().join("git-mover");
+    write_exec(&mover, &mover_script(&git_bin(), &repo, &onto));
 
     let range = format!("{base}..{tip}");
-    let out = restack(
-        &repo,
-        &[
-            &range,
-            "--onto",
-            &onto,
-            "--update-ref",
-            "refs/heads/restacked",
-        ],
-    );
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_kitline"));
+    cmd.arg("restack")
+        .arg("--repo")
+        .arg(&repo)
+        .arg(&range)
+        .arg("--onto")
+        .arg(&onto)
+        .arg("--update-ref")
+        .arg("refs/heads/restacked");
+    with_identity(&mut cmd);
+    cmd.env("KITLINE_GIT", &mover);
+    let out = cmd.output().unwrap();
     assert_eq!(out.status.code(), Some(2), "{}", combined(&out));
     let stderr = text(&out.stderr);
     assert!(stderr.contains("refs/heads/restacked moved"), "{stderr}");
@@ -725,4 +719,581 @@ fn help_names_restack_and_each_flag() {
     ] {
         assert!(help.contains(needle), "missing {needle}\n{help}");
     }
+}
+
+fn write_exec(path: &Path, body: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(path, body).unwrap();
+    let mut mode = fs::metadata(path).unwrap().permissions();
+    mode.set_mode(0o755);
+    fs::set_permissions(path, mode).unwrap();
+}
+
+fn git_bin() -> PathBuf {
+    let out = Command::new("sh")
+        .arg("-c")
+        .arg("command -v git")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git is missing");
+    PathBuf::from(String::from_utf8(out.stdout).unwrap().trim())
+}
+
+fn mover_script(git_bin: &Path, repo: &Path, onto: &str) -> String {
+    format!(
+        "#!/bin/sh\n\
+         for arg in \"$@\"; do\n\
+         \tif [ \"$arg\" = cherry-pick ]; then\n\
+         \t\t'{git}' -C '{repo}' update-ref refs/heads/restacked '{onto}'\n\
+         \t\tbreak\n\
+         \tfi\n\
+         done\n\
+         exec '{git}' \"$@\"\n",
+        git = git_bin.display(),
+        repo = repo.display(),
+        onto = onto,
+    )
+}
+
+fn init_repo_no_identity(scratch: &Scratch) -> PathBuf {
+    let repo = scratch.repo();
+    fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["config", "commit.gpgsign", "false"]);
+    git(&repo, &["config", "rerere.enabled", "false"]);
+    repo
+}
+
+fn assert_no_local_identity(repo: &Path) {
+    for key in ["user.name", "user.email"] {
+        let out = Command::new("git")
+            .args(["config", "--local", "--get", key])
+            .current_dir(repo)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{key} is set in the repository");
+    }
+}
+
+struct HomeDirs {
+    home: PathBuf,
+    xdg: PathBuf,
+}
+
+fn home_dirs(scratch: &Scratch) -> (PathBuf, PathBuf) {
+    let home = scratch.path().join("home");
+    let xdg = scratch.path().join("xdg");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&xdg).unwrap();
+    (home, xdg)
+}
+
+fn operator_home(scratch: &Scratch, name: &str, email: &str) -> HomeDirs {
+    let (home, xdg) = home_dirs(scratch);
+    let config =
+        format!("[user]\n\tname = {name}\n\temail = {email}\n[commit]\n\tgpgsign = false\n");
+    fs::write(home.join(".gitconfig"), config).unwrap();
+    HomeDirs { home, xdg }
+}
+
+fn empty_home(scratch: &Scratch) -> HomeDirs {
+    let (home, xdg) = home_dirs(scratch);
+    HomeDirs { home, xdg }
+}
+
+fn restack_as(
+    repo: &Path,
+    dirs: &HomeDirs,
+    args: &[&str],
+    committer: Option<(&str, &str)>,
+) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_kitline"));
+    cmd.arg("restack").arg("--repo").arg(repo).args(args);
+    cmd.env("HOME", &dirs.home);
+    cmd.env("XDG_CONFIG_HOME", &dirs.xdg);
+    cmd.env_remove("KITLINE_GIT_CONFIG");
+    for key in [
+        "GIT_AUTHOR_NAME",
+        "GIT_AUTHOR_EMAIL",
+        "GIT_AUTHOR_DATE",
+        "GIT_COMMITTER_NAME",
+        "GIT_COMMITTER_EMAIL",
+        "GIT_COMMITTER_DATE",
+    ] {
+        cmd.env_remove(key);
+    }
+    if let Some((name, email)) = committer {
+        cmd.env("GIT_COMMITTER_NAME", name);
+        cmd.env("GIT_COMMITTER_EMAIL", email);
+    }
+    cmd.output().unwrap()
+}
+
+fn one_moved_commit(scratch: &Scratch, repo: &Path) -> (String, String, String, String) {
+    commit_file(repo, scratch.path(), "base.txt", "base\n", "chore: base\n");
+    let base = head(repo);
+    checkout_new(repo, "feature");
+    let message = stamped("feat: add widget");
+    commit_file(repo, scratch.path(), "widget.txt", "widget\n", &message);
+    let tip = head(repo);
+    checkout(repo, "main");
+    commit_file(
+        repo,
+        scratch.path(),
+        "trunk.txt",
+        "trunk\n",
+        "chore: move trunk\n",
+    );
+    let onto = head(repo);
+    (base, tip, onto, message)
+}
+
+fn commit_message(repo: &Path, sha: &str) -> Vec<u8> {
+    let out = Command::new("git")
+        .args(["cat-file", "commit", sha])
+        .current_dir(repo)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let bytes = &out.stdout;
+    let split = bytes
+        .windows(2)
+        .position(|pair| pair == b"\n\n")
+        .expect("commit header");
+    bytes[split + 2..].to_vec()
+}
+
+fn committer_of(repo: &Path, sha: &str) -> String {
+    git(repo, &["log", "-1", "--format=%cn%n%ce", sha])
+}
+
+fn log_format_bytes(repo: &Path, sha: &str, spec: &str) -> Vec<u8> {
+    let flag = format!("--format={spec}");
+    let out = Command::new("git")
+        .args(["log", "-1", &flag, "--end-of-options", sha])
+        .current_dir(repo)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut bytes = out.stdout;
+    if bytes.last() == Some(&b'\n') {
+        bytes.pop();
+    }
+    bytes
+}
+
+fn author_header(repo: &Path, sha: &str) -> Vec<u8> {
+    let out = Command::new("git")
+        .args(["cat-file", "commit", sha])
+        .current_dir(repo)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out.stdout
+        .split(|&byte| byte == b'\n')
+        .find(|line| line.starts_with(b"author "))
+        .expect("author")
+        .to_vec()
+}
+
+fn assert_clean_replay(
+    repo: &Path,
+    out: &Output,
+    tip: &str,
+    message: &str,
+    before: &str,
+    want_name: &str,
+    want_email: &str,
+) {
+    assert_eq!(out.status.code(), Some(0), "{}", combined(out));
+    let stdout = text(&out.stdout);
+    let rows = rows_of(&stdout);
+    assert_eq!(rows.len(), 1, "{stdout}");
+    assert_eq!(rows[0][0], change_of(message));
+    assert_eq!(rows[0][1], tip);
+    assert_eq!(rows[0][3], "unchanged");
+    assert_eq!(commit_message(repo, &rows[0][2]), commit_message(repo, tip));
+    assert_eq!(author(repo, &rows[0][2]), author(repo, tip));
+    assert_eq!(
+        committer_of(repo, &rows[0][2]),
+        format!("{want_name}\n{want_email}")
+    );
+    let old_when = git(repo, &["log", "-1", "--format=%ct", tip]);
+    let new_when = git(repo, &["log", "-1", "--format=%ct", &rows[0][2]]);
+    assert_ne!(old_when, new_when);
+    assert_eq!(snapshot(repo), before);
+    assert_only_main_worktree(repo);
+}
+
+#[test]
+fn global_identity_only_replays() {
+    let scratch = Scratch::new();
+    let repo = init_repo_no_identity(&scratch);
+    assert_no_local_identity(&repo);
+    let (base, tip, onto, message) = one_moved_commit(&scratch, &repo);
+    let dirs = operator_home(&scratch, "Global Operator", "operator@example.invalid");
+    let before = snapshot(&repo);
+    let range = format!("{base}..{tip}");
+    let out = restack_as(&repo, &dirs, &[&range, "--onto", &onto], None);
+    assert_clean_replay(
+        &repo,
+        &out,
+        &tip,
+        &message,
+        &before,
+        "Global Operator",
+        "operator@example.invalid",
+    );
+}
+
+#[test]
+fn caller_committer_wins_over_config() {
+    let scratch = Scratch::new();
+    let repo = init_repo_no_identity(&scratch);
+    assert_no_local_identity(&repo);
+    let (base, tip, onto, message) = one_moved_commit(&scratch, &repo);
+    let dirs = operator_home(&scratch, "Global Operator", "operator@example.invalid");
+    let before = snapshot(&repo);
+    let range = format!("{base}..{tip}");
+    let out = restack_as(
+        &repo,
+        &dirs,
+        &[&range, "--onto", &onto],
+        Some(("Casey Caller", "casey@example.invalid")),
+    );
+    assert_clean_replay(
+        &repo,
+        &out,
+        &tip,
+        &message,
+        &before,
+        "Casey Caller",
+        "casey@example.invalid",
+    );
+}
+
+#[test]
+fn missing_identity_stops_with_git_message() {
+    let scratch = Scratch::new();
+    let repo = init_repo_no_identity(&scratch);
+    let (base, tip, onto, _) = one_moved_commit(&scratch, &repo);
+    let dirs = empty_home(&scratch);
+    let before = snapshot(&repo);
+    let range = format!("{base}..{tip}");
+    let out = restack_as(&repo, &dirs, &[&range, "--onto", &onto], None);
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    assert!(text(&out.stdout).trim().is_empty(), "{}", combined(&out));
+    let stderr = text(&out.stderr);
+    let lines: Vec<&str> = stderr.lines().filter(|line| !line.is_empty()).collect();
+    assert_eq!(lines.len(), 1, "{}", combined(&out));
+    assert!(
+        lines[0].starts_with("restack: replay "),
+        "{}",
+        combined(&out)
+    );
+    assert!(lines[0].contains(&tip), "{}", combined(&out));
+    assert!(
+        lines[0].contains("Committer identity unknown"),
+        "{}",
+        combined(&out)
+    );
+    assert_eq!(snapshot(&repo), before);
+    assert_only_main_worktree(&repo);
+}
+
+fn log_append(log: &Path, token: &str) -> String {
+    format!(
+        "printf '%s\\n' '{token}' >> '{path}'\n",
+        path = log.display()
+    )
+}
+
+fn prepare_rewrite_hook(log: &Path) -> String {
+    format!(
+        "#!/bin/sh\n{}printf '%s\\n' 'REWRITTEN BY HOOK' > \"$1\"\n",
+        log_append(log, "prepare")
+    )
+}
+
+fn post_commit_hook(log: &Path) -> String {
+    format!(
+        "#!/bin/sh\n{}git update-ref refs/restack-hook HEAD\n",
+        log_append(log, "post")
+    )
+}
+
+fn post_checkout_hook(log: &Path) -> String {
+    format!(
+        "#!/bin/sh\n{}if [ -f base.txt ]; then printf '%s\\n' hook-line >> base.txt; fi\n",
+        log_append(log, "checkout")
+    )
+}
+
+fn reference_hook(log: &Path) -> String {
+    format!(
+        "#!/bin/sh\n{}if [ \"$1\" = prepared ]; then exit 1; fi\n",
+        log_append(log, "reference")
+    )
+}
+
+fn alt_prepare_hook(log: &Path) -> String {
+    format!(
+        "#!/bin/sh\n{}printf '%s\\n' ALT-LINE >> \"$1\"\n",
+        log_append(log, "alt")
+    )
+}
+
+fn install_repo_hooks(repo: &Path, log: &Path) {
+    let hooks = repo.join(".git").join("hooks");
+    write_exec(
+        &hooks.join("prepare-commit-msg"),
+        &prepare_rewrite_hook(log),
+    );
+    write_exec(&hooks.join("post-commit"), &post_commit_hook(log));
+    write_exec(&hooks.join("post-checkout"), &post_checkout_hook(log));
+    write_exec(&hooks.join("reference-transaction"), &reference_hook(log));
+}
+
+fn assert_log_quiet(log: &Path) {
+    match fs::read(log) {
+        Ok(bytes) => assert!(
+            bytes.is_empty(),
+            "hook log: {}",
+            String::from_utf8_lossy(&bytes)
+        ),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => panic!("hook log: {err}"),
+    }
+}
+
+fn assert_hooks_stay_quiet(alt_path: bool) {
+    let scratch = Scratch::new();
+    let repo = init_repo(&scratch);
+    let (base, tip, onto, message) = one_moved_commit(&scratch, &repo);
+    let log = scratch.path().join("hook.log");
+    if alt_path {
+        let alt = scratch.path().join("alt-hooks");
+        fs::create_dir_all(&alt).unwrap();
+        write_exec(&alt.join("prepare-commit-msg"), &alt_prepare_hook(&log));
+        git(&repo, &["config", "core.hooksPath", alt.to_str().unwrap()]);
+    } else {
+        install_repo_hooks(&repo, &log);
+    }
+    let before = snapshot(&repo);
+    let range = format!("{base}..{tip}");
+    let out = restack(&repo, &[&range, "--onto", &onto]);
+    assert_eq!(out.status.code(), Some(0), "{}", combined(&out));
+    let stdout = text(&out.stdout);
+    let rows = rows_of(&stdout);
+    assert_eq!(rows.len(), 1, "{stdout}");
+    assert_eq!(rows[0][0], change_of(&message));
+    assert_eq!(rows[0][1], tip);
+    assert_eq!(rows[0][3], "unchanged");
+    assert_eq!(
+        commit_message(&repo, &rows[0][2]),
+        commit_message(&repo, &tip)
+    );
+    assert!(
+        git(&repo, &["for-each-ref", "refs/restack-hook"]).is_empty(),
+        "{}",
+        combined(&out)
+    );
+    assert_log_quiet(&log);
+    assert_eq!(snapshot(&repo), before);
+    assert_only_main_worktree(&repo);
+}
+
+#[test]
+fn hooks_cannot_change_the_replay() {
+    assert_hooks_stay_quiet(false);
+    assert_hooks_stay_quiet(true);
+}
+
+fn replay_configured_email(name: &str, email: &str, email_line: &str) {
+    let scratch = Scratch::new();
+    let repo = init_repo_no_identity(&scratch);
+    assert_no_local_identity(&repo);
+    let (base, tip, onto, message) = one_moved_commit(&scratch, &repo);
+    let dirs = operator_home(&scratch, name, email_line);
+    let before = snapshot(&repo);
+    let range = format!("{base}..{tip}");
+    let out = restack_as(&repo, &dirs, &[&range, "--onto", &onto], None);
+    assert_clean_replay(&repo, &out, &tip, &message, &before, name, email);
+}
+
+#[test]
+fn spaced_email_replays() {
+    replay_configured_email("Op", "a b@example.invalid", "a b@example.invalid");
+}
+
+#[test]
+fn tabbed_email_replays() {
+    // Quoted `\t` is the form git reads as a tab in `user.email`.
+    replay_configured_email("Op", "a\tb@example.invalid", "\"a\\tb@example.invalid\"");
+}
+
+#[test]
+fn carriage_return_email_replays() {
+    // A raw `\r` inside quotes is what git 2.43 stores for `user.email`.
+    // The two-character `\r` escape is a bad config line.
+    let scratch = Scratch::new();
+    let repo = init_repo_no_identity(&scratch);
+    assert_no_local_identity(&repo);
+    let (base, tip, onto, message) = one_moved_commit(&scratch, &repo);
+    git(&repo, &["update-ref", "refs/heads/restacked", &base]);
+    let dirs = operator_home(&scratch, "Op", "\"a\rb@example.invalid\"");
+    let before = snapshot_without_restacked(&repo);
+    let range = format!("{base}..{tip}");
+    let out = restack_as(
+        &repo,
+        &dirs,
+        &[
+            &range,
+            "--onto",
+            &onto,
+            "--update-ref",
+            "refs/heads/restacked",
+        ],
+        None,
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", combined(&out));
+    assert!(out.stderr.is_empty(), "{}", combined(&out));
+    let stdout = text(&out.stdout);
+    let rows = rows_of(&stdout);
+    assert_eq!(rows.len(), 1, "{stdout}");
+    assert_eq!(rows[0][0], change_of(&message));
+    assert_eq!(rows[0][1], tip);
+    assert_eq!(rows[0][3], "unchanged");
+    let replayed = &rows[0][2];
+    assert_eq!(commit_message(&repo, replayed), commit_message(&repo, &tip));
+    assert_eq!(author_header(&repo, replayed), author_header(&repo, &tip));
+    assert_eq!(log_format_bytes(&repo, replayed, "%cn"), b"Op");
+    assert_eq!(
+        log_format_bytes(&repo, replayed, "%ce"),
+        b"a\rb@example.invalid"
+    );
+    let printed = tip_of(&stdout).expect("tip");
+    assert_eq!(replayed, &printed);
+    assert_eq!(git(&repo, &["rev-parse", "refs/heads/restacked"]), printed);
+    assert_eq!(snapshot_without_restacked(&repo), before);
+    assert_only_main_worktree(&repo);
+}
+
+fn replay_configured_name(name_line: &str, name_bytes: &[u8]) {
+    // `user.name` is raw UTF-8 inside quotes so a no-break space reaches git.
+    let scratch = Scratch::new();
+    let repo = init_repo_no_identity(&scratch);
+    assert_no_local_identity(&repo);
+    let (base, tip, onto, message) = one_moved_commit(&scratch, &repo);
+    let dirs = operator_home(&scratch, name_line, "ops@example.invalid");
+    let before = snapshot(&repo);
+    let range = format!("{base}..{tip}");
+    let out = restack_as(&repo, &dirs, &[&range, "--onto", &onto], None);
+    assert_eq!(out.status.code(), Some(0), "{}", combined(&out));
+    let stdout = text(&out.stdout);
+    let rows = rows_of(&stdout);
+    assert_eq!(rows.len(), 1, "{stdout}");
+    assert_eq!(rows[0][0], change_of(&message));
+    assert_eq!(rows[0][1], tip);
+    assert_eq!(rows[0][3], "unchanged");
+    let replayed = &rows[0][2];
+    assert_eq!(commit_message(&repo, replayed), commit_message(&repo, &tip));
+    assert_eq!(author_header(&repo, replayed), author_header(&repo, &tip));
+    assert_eq!(log_format_bytes(&repo, replayed, "%cn"), name_bytes);
+    assert_eq!(
+        log_format_bytes(&repo, replayed, "%ce"),
+        b"ops@example.invalid"
+    );
+    assert_eq!(snapshot(&repo), before);
+    assert_only_main_worktree(&repo);
+}
+
+#[test]
+fn no_break_space_name_replays() {
+    replay_configured_name("\"\u{a0}Op\"", "\u{a0}Op".as_bytes());
+}
+
+#[test]
+fn trailing_no_break_space_name_replays() {
+    replay_configured_name("\"Op\u{a0}\"", "Op\u{a0}".as_bytes());
+}
+
+fn snapshot_without_restacked(repo: &Path) -> String {
+    snapshot(repo)
+        .lines()
+        .filter(|line| !line.starts_with("refs/heads/restacked "))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn assert_update_ref_skips_reference_hook(alt_path: bool) {
+    let scratch = Scratch::new();
+    let repo = init_repo(&scratch);
+    let (base, tip, onto, message) = one_moved_commit(&scratch, &repo);
+    git(&repo, &["update-ref", "refs/heads/restacked", &base]);
+    let log = scratch.path().join("hook.log");
+    if alt_path {
+        let alt = scratch.path().join("alt-hooks");
+        fs::create_dir_all(&alt).unwrap();
+        write_exec(&alt.join("reference-transaction"), &reference_hook(&log));
+        git(&repo, &["config", "core.hooksPath", alt.to_str().unwrap()]);
+    } else {
+        write_exec(
+            &repo
+                .join(".git")
+                .join("hooks")
+                .join("reference-transaction"),
+            &reference_hook(&log),
+        );
+    }
+    let before = snapshot_without_restacked(&repo);
+    let range = format!("{base}..{tip}");
+    let out = restack(
+        &repo,
+        &[
+            &range,
+            "--onto",
+            &onto,
+            "--update-ref",
+            "refs/heads/restacked",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", combined(&out));
+    assert!(out.stderr.is_empty(), "{}", combined(&out));
+    let stdout = text(&out.stdout);
+    let rows = rows_of(&stdout);
+    assert_eq!(rows.len(), 1, "{stdout}");
+    assert_eq!(rows[0][0], change_of(&message));
+    assert_eq!(rows[0][1], tip);
+    assert_eq!(rows[0][3], "unchanged");
+    let printed = tip_of(&stdout).expect("tip");
+    assert_eq!(rows[0][2], printed);
+    assert_eq!(git(&repo, &["rev-parse", "refs/heads/restacked"]), printed);
+    assert_log_quiet(&log);
+    assert_eq!(snapshot_without_restacked(&repo), before);
+    assert_only_main_worktree(&repo);
+}
+
+#[test]
+fn update_ref_runs_no_repository_hook() {
+    assert_update_ref_skips_reference_hook(false);
+}
+
+#[test]
+fn update_ref_runs_no_configured_hooks_path() {
+    assert_update_ref_skips_reference_hook(true);
 }
