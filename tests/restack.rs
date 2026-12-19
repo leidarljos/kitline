@@ -809,6 +809,18 @@ fn restack_as(
     args: &[&str],
     committer: Option<(&str, &str)>,
 ) -> Output {
+    match committer {
+        Some((name, email)) => restack_env(
+            repo,
+            dirs,
+            args,
+            &[("GIT_COMMITTER_NAME", name), ("GIT_COMMITTER_EMAIL", email)],
+        ),
+        None => restack_env(repo, dirs, args, &[]),
+    }
+}
+
+fn restack_env(repo: &Path, dirs: &HomeDirs, args: &[&str], vars: &[(&str, &str)]) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_kitline"));
     cmd.arg("restack").arg("--repo").arg(repo).args(args);
     cmd.env("HOME", &dirs.home);
@@ -824,9 +836,8 @@ fn restack_as(
     ] {
         cmd.env_remove(key);
     }
-    if let Some((name, email)) = committer {
-        cmd.env("GIT_COMMITTER_NAME", name);
-        cmd.env("GIT_COMMITTER_EMAIL", email);
+    for (key, value) in vars {
+        cmd.env(key, value);
     }
     cmd.output().unwrap()
 }
@@ -982,6 +993,38 @@ fn caller_committer_wins_over_config() {
         &message,
         &before,
         "Casey Caller",
+        "casey@example.invalid",
+    );
+}
+
+fn replay_with_one_caller_field(key: &str, value: &str, want_name: &str, want_email: &str) {
+    let scratch = Scratch::new();
+    let repo = init_repo_no_identity(&scratch);
+    assert_no_local_identity(&repo);
+    let (base, tip, onto, message) = one_moved_commit(&scratch, &repo);
+    let dirs = operator_home(&scratch, "Global Operator", "operator@example.invalid");
+    let before = snapshot(&repo);
+    let range = format!("{base}..{tip}");
+    let out = restack_env(&repo, &dirs, &[&range, "--onto", &onto], &[(key, value)]);
+    assert_clean_replay(&repo, &out, &tip, &message, &before, want_name, want_email);
+}
+
+#[test]
+fn caller_name_alone_keeps_the_operator_email() {
+    replay_with_one_caller_field(
+        "GIT_COMMITTER_NAME",
+        "Casey Caller",
+        "Casey Caller",
+        "operator@example.invalid",
+    );
+}
+
+#[test]
+fn caller_email_alone_keeps_the_operator_name() {
+    replay_with_one_caller_field(
+        "GIT_COMMITTER_EMAIL",
+        "casey@example.invalid",
+        "Global Operator",
         "casey@example.invalid",
     );
 }
