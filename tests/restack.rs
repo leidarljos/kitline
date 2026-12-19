@@ -640,6 +640,143 @@ fn disagreeing_change_ids_surface_as_an_error() {
 }
 
 #[test]
+fn trailer_above_signed_off_is_kept_and_distinct_ids_are_refused() {
+    let scratch = Scratch::new();
+    let repo = init_repo(&scratch);
+    commit_file(&repo, scratch.path(), "base.txt", "base\n", "chore: base\n");
+    let base = head(&repo);
+    let kept = stamped("feat: buried");
+    let id = change_of(&kept);
+    let buried = format!("{kept}Signed-off-by: Alice <alice@example.invalid>\n\nnotes after\n");
+    commit_file(&repo, scratch.path(), "buried.txt", "buried\n", &buried);
+    let tip = head(&repo);
+    let out = restack(&repo, &[&format!("{base}..{tip}"), "--onto", &base]);
+    assert_eq!(out.status.code(), Some(0), "{}", combined(&out));
+    let rows = rows_of(&text(&out.stdout));
+    assert_eq!(rows.len(), 1, "{}", text(&out.stdout));
+    assert_eq!(rows[0][0], id);
+    assert_eq!(rows[0][3], "unchanged");
+
+    let other = stamped("feat: other");
+    let id2 = change_of(&other);
+    let squashed = format!(
+        "feat: squashed\n\n* first\n\nKitline-Change: {id}\nSigned-off-by: Alice <alice@example.invalid>\n\n* second\n\nKitline-Change: {id2}\n"
+    );
+    commit_file(&repo, scratch.path(), "sq.txt", "sq\n", &squashed);
+    let squashed_tip = head(&repo);
+    let refused = restack(&repo, &[&format!("{tip}..{squashed_tip}"), "--onto", &base]);
+    assert_one(&refused, "disagree");
+    assert!(
+        text(&refused.stderr).contains(&squashed_tip),
+        "{}",
+        combined(&refused)
+    );
+    assert_only_main_worktree(&repo);
+}
+
+#[test]
+fn empty_commit_is_unchanged_and_a_redundant_patch_is_empty() {
+    let scratch = Scratch::new();
+    let repo = init_repo(&scratch);
+    commit_file(&repo, scratch.path(), "f.txt", "v1\n", "chore: base\n");
+    let base = head(&repo);
+    checkout_new(&repo, "feature");
+    let empty_msg = stamped("feat: empty");
+    let msg = scratch.path().join("empty-msg.txt");
+    fs::write(&msg, &empty_msg).unwrap();
+    git(
+        &repo,
+        &["commit", "-q", "--allow-empty", "-F", msg.to_str().unwrap()],
+    );
+    let empty_tip = head(&repo);
+    let edit = stamped("feat: edit");
+    commit_file(&repo, scratch.path(), "f.txt", "v2\n", &edit);
+    let tip = head(&repo);
+    checkout(&repo, "main");
+    commit_file(
+        &repo,
+        scratch.path(),
+        "trunk.txt",
+        "trunk\n",
+        "chore: move trunk\n",
+    );
+    let onto = head(&repo);
+    let before = snapshot(&repo);
+
+    let out = restack(&repo, &[&format!("{base}..{tip}"), "--onto", &onto]);
+    assert_eq!(out.status.code(), Some(0), "{}", combined(&out));
+    let rows = rows_of(&text(&out.stdout));
+    assert_eq!(rows.len(), 2, "{}", text(&out.stdout));
+    assert_eq!(rows[0][0], change_of(&empty_msg));
+    assert_eq!(rows[0][1], empty_tip);
+    assert_eq!(rows[0][3], "unchanged");
+    assert_eq!(
+        git(&repo, &["rev-parse", &format!("{}^{{tree}}", rows[0][2])]),
+        git(&repo, &["rev-parse", &format!("{}^^{{tree}}", rows[0][2])])
+    );
+    assert_eq!(rows[1][0], change_of(&edit));
+    assert_eq!(rows[1][3], "unchanged");
+    assert_eq!(snapshot(&repo), before);
+
+    checkout(&repo, "main");
+    commit_file(&repo, scratch.path(), "f.txt", "v2\n", "chore: already\n");
+    let already = head(&repo);
+    let redundant = restack(&repo, &[&format!("{base}..{tip}"), "--onto", &already]);
+    assert_eq!(redundant.status.code(), Some(0), "{}", combined(&redundant));
+    let again = rows_of(&text(&redundant.stdout));
+    assert_eq!(again[1][3], "empty", "{}", text(&redundant.stdout));
+    assert_eq!(
+        git(&repo, &["rev-parse", &format!("{}^{{tree}}", again[1][2])]),
+        git(&repo, &["rev-parse", &format!("{}^^{{tree}}", again[1][2])])
+    );
+    assert_eq!(body(&repo, &again[1][2]), body(&repo, &tip));
+    assert_only_main_worktree(&repo);
+}
+
+#[test]
+fn nearby_context_stays_replayed_when_diff_context_is_zero() {
+    let scratch = Scratch::new();
+    let repo = init_repo(&scratch);
+    commit_file(
+        &repo,
+        scratch.path(),
+        "f.txt",
+        &numbered(None),
+        "chore: base\n",
+    );
+    let base = head(&repo);
+    checkout_new(&repo, "feature");
+    let edit = stamped("feat: edit line");
+    commit_file(
+        &repo,
+        scratch.path(),
+        "f.txt",
+        &numbered(Some((14, "CHANGED"))),
+        &edit,
+    );
+    let tip = head(&repo);
+    checkout(&repo, "main");
+    commit_file(
+        &repo,
+        scratch.path(),
+        "f.txt",
+        &numbered(Some((12, "NEAR"))),
+        "chore: nearby context\n",
+    );
+    let onto = head(&repo);
+    git(&repo, &["config", "diff.context", "0"]);
+    git(&repo, &["config", "diff.algorithm", "histogram"]);
+    git(&repo, &["config", "diff.renames", "true"]);
+    let out = restack(&repo, &[&format!("{base}..{tip}"), "--onto", &onto]);
+    assert_eq!(out.status.code(), Some(0), "{}", combined(&out));
+    let rows = rows_of(&text(&out.stdout));
+    assert_eq!(rows.len(), 1, "{}", text(&out.stdout));
+    assert_eq!(rows[0][0], change_of(&edit));
+    assert_eq!(rows[0][3], "replayed");
+    assert_only_main_worktree(&repo);
+}
+
+#[test]
 fn merge_empty_bad_onto_and_bad_range_exit_2() {
     let scratch = Scratch::new();
     let repo = init_repo(&scratch);

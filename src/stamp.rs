@@ -4,7 +4,7 @@ use clap::Parser;
 use kitline_core::wire::{
     encode_stamp_result, encode_track_result, WireStampResult, WireTrackResult, WireTrackSource,
 };
-use std::ffi::OsStr;
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -190,53 +190,144 @@ fn emit_track(res: &WireTrackResult, as_capnp: bool) -> i32 {
     0
 }
 
+/// Patch identity of one commit. `None` means the diff against its parent
+/// (or the empty tree, for a root) is empty.
 pub(crate) fn stable_patch_id(repo: &Path, sha: &str) -> Result<Option<String>, String> {
-    let diff = crate::gitutil::git_raw(
-        repo,
-        &[
-            OsStr::new("diff-tree"),
-            OsStr::new("-p"),
-            OsStr::new("--root"),
-            OsStr::new("--binary"),
-            OsStr::new("--no-textconv"),
-            OsStr::new("--no-ext-diff"),
-            OsStr::new("--no-color"),
-            OsStr::new("--end-of-options"),
-            OsStr::new(sha),
-        ],
-    );
-    if diff.status != 0 {
-        return Err(String::from_utf8_lossy(&diff.stderr).trim().to_string());
+    let map = stable_patch_ids(repo, &[sha.to_string()])?;
+    Ok(match map.get(sha) {
+        Some(StablePatch::Id(id)) => Some(id.clone()),
+        _ => None,
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum StablePatch {
+    Empty,
+    Id(String),
+}
+
+/// Patch ids for many commits in one `diff-tree | patch-id` pipeline.
+///
+/// The diff is pinned to a recursive unified diff of three context lines,
+/// the myers algorithm, and no rename detection. Local `diff.context`,
+/// `diff.algorithm`, and `diff.renames` then cannot change the id, and a
+/// replay of a rename stays the same id when the surrounding tree changes
+/// the rename score. A commit with an empty diff is [`StablePatch::Empty`].
+pub(crate) fn stable_patch_ids(
+    repo: &Path,
+    shas: &[String],
+) -> Result<HashMap<String, StablePatch>, String> {
+    if shas.is_empty() {
+        return Ok(HashMap::new());
     }
-    if diff.stdout.is_empty() {
-        return Ok(None);
+    for sha in shas {
+        if sha.contains('\n') || sha.contains('\r') {
+            return Err(format!("patch-id: bad commit {sha}"));
+        }
     }
-    let mut cmd = kitline_core::gitenv::command();
-    cmd.arg("--no-pager")
-        .args(["patch-id", "--stable"])
+    let mut diff_cmd = kitline_core::gitenv::command();
+    diff_cmd
+        .arg("--no-pager")
+        .arg("-C")
+        .arg(repo)
+        .args([
+            "-c",
+            "diff.algorithm=myers",
+            "-c",
+            "diff.context=3",
+            "-c",
+            "diff.renames=false",
+            "-c",
+            "core.quotePath=true",
+            "diff-tree",
+            "--stdin",
+            "-r",
+            "-p",
+            "-U3",
+            "--root",
+            "--no-renames",
+            "--diff-algorithm=myers",
+            "--full-index",
+            "--binary",
+            "--no-textconv",
+            "--no-ext-diff",
+            "--no-color",
+        ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let child = cmd.spawn().map_err(|e| format!("patch-id: {e}"))?;
-    let out = kitline_core::wait_output_with_timeout(
-        child,
-        Some(&diff.stdout),
+    let mut diff = diff_cmd.spawn().map_err(|e| format!("patch-id: {e}"))?;
+    let pipe = diff
+        .stdout
+        .take()
+        .ok_or("patch-id: diff stdout was not piped")?;
+    let mut pid_cmd = kitline_core::gitenv::command();
+    pid_cmd
+        .arg("--no-pager")
+        .args(["patch-id", "--stable"])
+        .stdin(Stdio::from(pipe))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let pid = match pid_cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            let _ = diff.kill();
+            let _ = diff.wait();
+            return Err(format!("patch-id: {err}"));
+        }
+    };
+    let mut input = Vec::with_capacity(shas.len() * 41);
+    for sha in shas {
+        input.extend_from_slice(sha.as_bytes());
+        input.push(b'\n');
+    }
+    let piped = kitline_core::wait_pipeline_with_timeout(
+        diff,
+        pid,
+        Some(&input),
         kitline_core::git_timeout(),
-        "patch-id",
+        "diff-tree | patch-id",
     )
     .map_err(|e| format!("patch-id: {e}"))?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    if !piped.left.status.success() {
+        return Err(format!(
+            "patch-id: {}",
+            String::from_utf8_lossy(&piped.left.stderr).trim()
+        ));
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let Some(hex) = text.split_whitespace().next() else {
-        return Ok(None);
-    };
-    if hex.len() == 40 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
-        Ok(Some(hex.to_ascii_lowercase()))
-    } else {
-        Ok(None)
+    if !piped.right.status.success() {
+        return Err(format!(
+            "patch-id: {}",
+            String::from_utf8_lossy(&piped.right.stderr).trim()
+        ));
     }
+    if let Some(err) = piped.stdin_err {
+        return Err(format!("patch-id: stdin: {err}"));
+    }
+    let mut found: HashMap<String, StablePatch> = HashMap::new();
+    for line in String::from_utf8_lossy(&piped.right.stdout).lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(id), Some(commit)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if is_patch_hex(id) && is_object_hex(commit) {
+            found.insert(commit.to_string(), StablePatch::Id(id.to_ascii_lowercase()));
+        }
+    }
+    let mut out = HashMap::with_capacity(shas.len());
+    for sha in shas {
+        let patch = found.remove(sha).unwrap_or(StablePatch::Empty);
+        out.insert(sha.clone(), patch);
+    }
+    Ok(out)
+}
+
+fn is_patch_hex(text: &str) -> bool {
+    text.len() == 40 && text.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_object_hex(text: &str) -> bool {
+    (text.len() == 40 || text.len() == 64) && text.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn utf8_args(skip: usize) -> Result<Vec<String>, String> {

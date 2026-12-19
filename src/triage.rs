@@ -4602,6 +4602,10 @@ fn load_patch_ids(repo: &Path, commits: &[String]) -> Result<HashMap<String, Str
         .arg(repo)
         .args([
             "-c",
+            "diff.algorithm=myers",
+            "-c",
+            "diff.context=3",
+            "-c",
             "core.quotePath=true",
             "log",
             "--stdin",
@@ -4609,6 +4613,8 @@ fn load_patch_ids(repo: &Path, commits: &[String]) -> Result<HashMap<String, Str
             "--format=%H",
             "--diff-merges=first-parent",
             "-p",
+            "-U3",
+            "--diff-algorithm=myers",
             "--find-renames",
             "--no-ext-diff",
             "--no-textconv",
@@ -4878,8 +4884,14 @@ fn patch_id(repo: &Path, from: &str, to: &str) -> Result<Option<String>, String>
         repo,
         &[
             "-c",
+            "diff.algorithm=myers",
+            "-c",
+            "diff.context=3",
+            "-c",
             "core.quotePath=true",
             "diff",
+            "-U3",
+            "--diff-algorithm=myers",
             "--find-renames",
             "--no-ext-diff",
             "--no-textconv",
@@ -7403,10 +7415,24 @@ fn free_bytes(path: &Path) -> Result<u64, String> {
         let err = std::io::Error::last_os_error();
         return Err(format!("free space in {}: {err}", path.display()));
     }
-    if st.f_frsize == 0 {
-        return Err(format!("free space in {}: block size is 0", path.display()));
+    match statvfs_free_bytes(st.f_bavail, st.f_frsize) {
+        Some(bytes) => Ok(bytes),
+        None => Err(format!("free space in {}: block size is 0", path.display())),
     }
-    Ok(st.f_bavail.saturating_mul(st.f_frsize))
+}
+
+/// `f_bavail` is unsigned in `struct statvfs`, but the kernel stores a signed
+/// count. Past the root reserve, or over quota, that count is negative and
+/// shows up as a huge unsigned value. Treat the high bit as "no space".
+fn statvfs_free_bytes(bavail: u64, frsize: u64) -> Option<u64> {
+    if frsize == 0 {
+        return None;
+    }
+    let signed = bavail as i64;
+    if signed < 0 {
+        return Some(0);
+    }
+    Some((signed as u64).saturating_mul(frsize))
 }
 
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
@@ -7584,6 +7610,14 @@ mod rule_tests {
     use super::*;
     use std::os::unix::fs::symlink;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn negative_statvfs_available_blocks_are_zero() {
+        assert_eq!(statvfs_free_bytes(u64::MAX, 4096), Some(0));
+        assert_eq!(statvfs_free_bytes(1_u64 << 63, 4096), Some(0));
+        assert_eq!(statvfs_free_bytes(4, 1024), Some(4096));
+        assert_eq!(statvfs_free_bytes(4, 0), None);
+    }
 
     #[test]
     fn bound_list_keeps_a_short_list_and_collapses_the_tail() {

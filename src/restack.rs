@@ -1,6 +1,7 @@
 //! Replay a range of commits onto a new base.
 
 use clap::Parser;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -160,7 +161,6 @@ fn prepare(cli: &RestackCli) -> Result<Prepared, String> {
     if commits.is_empty() {
         return Err(format!("restack: empty range: {}", cli.range));
     }
-    reject_merges(&repo, &commits)?;
     let changes = load_changes(&repo, &commits, cli.allow_unstamped)?;
     let update = match &cli.update_ref {
         Some(name) => {
@@ -224,6 +224,7 @@ fn commits_first_parent(repo: &Path, base: &str, tip: &str) -> Result<Vec<String
             "rev-list",
             "--first-parent",
             "--reverse",
+            "--parents",
             "--end-of-options",
             &range,
         ],
@@ -234,38 +235,45 @@ fn commits_first_parent(repo: &Path, base: &str, tip: &str) -> Result<Vec<String
             first_line(&out.stderr, &out.stdout)
         ));
     }
-    Ok(out
-        .stdout
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(str::to_string)
-        .collect())
-}
-
-fn reject_merges(repo: &Path, commits: &[String]) -> Result<(), String> {
-    for sha in commits {
-        if is_merge(repo, sha) {
+    let mut commits = Vec::new();
+    for line in out.stdout.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let (sha, parents) = parse_rev_list_parents(line)?;
+        if parents >= 2 {
             return Err(format!("restack: merge commit {sha}"));
         }
+        if parents == 0 {
+            return Err(format!("restack: root commit {sha}"));
+        }
+        commits.push(sha);
     }
-    Ok(())
+    Ok(commits)
 }
 
-fn is_merge(repo: &Path, sha: &str) -> bool {
-    let parent = format!("{sha}^2");
-    gitutil::git(
-        repo,
-        &[
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            "--end-of-options",
-            &parent,
-        ],
-    )
-    .status
-        == 0
+/// `git rev-list --parents` prints `sha parent...` with full object names.
+fn parse_rev_list_parents(line: &str) -> Result<(String, usize), String> {
+    let mut parts = line.split_whitespace();
+    let Some(sha) = parts.next() else {
+        return Err("restack: bad rev-list line".into());
+    };
+    if !is_object_hex(sha) {
+        return Err(format!("restack: bad rev-list line: {line}"));
+    }
+    let mut parents = 0usize;
+    for parent in parts {
+        if !is_object_hex(parent) {
+            return Err(format!("restack: bad rev-list line: {line}"));
+        }
+        parents += 1;
+    }
+    Ok((sha.to_string(), parents))
+}
+
+fn is_object_hex(text: &str) -> bool {
+    (text.len() == 40 || text.len() == 64) && text.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 fn load_changes(
@@ -273,29 +281,28 @@ fn load_changes(
     commits: &[String],
     allow_unstamped: bool,
 ) -> Result<Vec<String>, String> {
+    let batch =
+        kitline_core::cat_file_batch(repo, commits).map_err(|err| format!("restack: {err}"))?;
+    if batch.len() != commits.len() {
+        return Err("restack: truncated commit batch".into());
+    }
     let mut ids = Vec::with_capacity(commits.len());
-    for sha in commits {
-        match one_change(repo, sha)? {
-            Some(id) => ids.push(id),
-            None if allow_unstamped => ids.push("-".to_string()),
-            None => return Err(format!("restack: {sha} has no Kitline-Change")),
+    for (sha, object) in commits.iter().zip(batch) {
+        let Some((kind, bytes)) = object else {
+            return Err(format!("restack: {sha}: missing"));
+        };
+        if kind != "commit" {
+            return Err(format!("restack: {sha}: {kind} is not a commit"));
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        match kitline_core::read_commit(&text) {
+            Ok(Some(id)) => ids.push(id.to_string()),
+            Ok(None) if allow_unstamped => ids.push("-".to_string()),
+            Ok(None) => return Err(format!("restack: {sha} has no Kitline-Change")),
+            Err(err) => return Err(format!("restack: {sha}: {err}")),
         }
     }
     Ok(ids)
-}
-
-fn one_change(repo: &Path, sha: &str) -> Result<Option<String>, String> {
-    let out = gitutil::git(repo, &["cat-file", "commit", "--end-of-options", sha]);
-    if out.status != 0 {
-        return Err(format!(
-            "restack: {sha}: {}",
-            first_line(&out.stderr, &out.stdout)
-        ));
-    }
-    match kitline_core::read_commit(&out.stdout) {
-        Ok(found) => Ok(found.map(|id| id.to_string())),
-        Err(err) => Err(format!("restack: {sha}: {err}")),
-    }
 }
 
 fn replay_series(prep: &Prepared, session: &TempWt) -> Result<Outcome, String> {
@@ -303,16 +310,11 @@ fn replay_series(prep: &Prepared, session: &TempWt) -> Result<Outcome, String> {
     for (sha, change) in prep.commits.iter().zip(prep.changes.iter()) {
         match replay_one(session, sha) {
             Ok(new_sha) => {
-                let status = if same_patch(&prep.repo, sha, &new_sha)? {
-                    "unchanged"
-                } else {
-                    "replayed"
-                };
                 rows.push(Row {
                     change: change.clone(),
                     old: sha.clone(),
                     new_sha,
-                    status,
+                    status: "replayed",
                 });
             }
             Err(PickError::Conflict(paths)) => {
@@ -322,6 +324,7 @@ fn replay_series(prep: &Prepared, session: &TempWt) -> Result<Outcome, String> {
                     new_sha: "-".to_string(),
                     status: "conflict",
                 });
+                classify_rows(&prep.repo, &mut rows)?;
                 return Ok(Outcome::Conflict {
                     rows,
                     change: change.clone(),
@@ -330,6 +333,7 @@ fn replay_series(prep: &Prepared, session: &TempWt) -> Result<Outcome, String> {
                 });
             }
             Err(PickError::Failed(detail)) => {
+                classify_rows(&prep.repo, &mut rows)?;
                 return Ok(Outcome::Failed {
                     rows,
                     message: format!("restack: replay {sha}: {detail}"),
@@ -337,6 +341,7 @@ fn replay_series(prep: &Prepared, session: &TempWt) -> Result<Outcome, String> {
             }
         }
     }
+    classify_rows(&prep.repo, &mut rows)?;
     let tip = rows
         .last()
         .map(|row| row.new_sha.clone())
@@ -349,7 +354,13 @@ fn replay_one(session: &TempWt, sha: &str) -> Result<String, PickError> {
         &session.wt,
         &session.hooks,
         session.committer.as_ref(),
-        &["cherry-pick", "--allow-empty", "--end-of-options", sha],
+        &[
+            "cherry-pick",
+            "--allow-empty",
+            "--keep-redundant-commits",
+            "--end-of-options",
+            sha,
+        ],
     );
     if out.status == 0 {
         return head_of(&session.wt).map_err(PickError::Failed);
@@ -362,10 +373,40 @@ fn replay_one(session: &TempWt, sha: &str) -> Result<String, PickError> {
     }
 }
 
-fn same_patch(repo: &Path, old: &str, new: &str) -> Result<bool, String> {
-    let left = crate::stamp::stable_patch_id(repo, old)?;
-    let right = crate::stamp::stable_patch_id(repo, new)?;
-    Ok(left.is_some() && left == right)
+fn classify_rows(repo: &Path, rows: &mut [Row]) -> Result<(), String> {
+    let mut shas = Vec::new();
+    for row in rows.iter() {
+        if row.new_sha == "-" {
+            continue;
+        }
+        shas.push(row.old.clone());
+        shas.push(row.new_sha.clone());
+    }
+    if shas.is_empty() {
+        return Ok(());
+    }
+    let patches = crate::stamp::stable_patch_ids(repo, &shas)?;
+    for row in rows.iter_mut() {
+        if row.new_sha == "-" {
+            continue;
+        }
+        row.status = patch_status(&patches, &row.old, &row.new_sha);
+    }
+    Ok(())
+}
+
+fn patch_status(
+    patches: &HashMap<String, crate::stamp::StablePatch>,
+    old: &str,
+    new: &str,
+) -> &'static str {
+    use crate::stamp::StablePatch;
+    match (patches.get(old), patches.get(new)) {
+        (Some(StablePatch::Id(left)), Some(StablePatch::Id(right))) if left == right => "unchanged",
+        (Some(StablePatch::Empty), Some(StablePatch::Empty)) => "unchanged",
+        (_, Some(StablePatch::Empty)) => "empty",
+        _ => "replayed",
+    }
 }
 
 fn head_of(wt: &Path) -> Result<String, String> {
@@ -729,7 +770,12 @@ impl Drop for TempWt {
 }
 
 fn cleanup_worktree(repo: &Path, hooks: &Path, committer: Option<&Committer>, spec: &str) {
-    let _ = git_replay(repo, hooks, committer, &["worktree", "remove", "--", spec]);
+    let _ = git_replay(
+        repo,
+        hooks,
+        committer,
+        &["worktree", "remove", "--force", "--", spec],
+    );
     let _ = git_replay(repo, hooks, committer, &["worktree", "prune"]);
 }
 
@@ -737,7 +783,12 @@ fn retire(repo: &Path, wt: &Path, hooks: &Path, committer: Option<&Committer>) {
     if wt.exists() {
         abort_pick(wt, hooks, committer);
         if let Some(spec) = wt.to_str() {
-            let removed = git_replay(repo, hooks, committer, &["worktree", "remove", "--", spec]);
+            let removed = git_replay(
+                repo,
+                hooks,
+                committer,
+                &["worktree", "remove", "--force", "--", spec],
+            );
             if removed.status != 0 {
                 if let Some(parent) = wt.parent() {
                     let _ = fs::rename(wt, parent.join("left"));
@@ -763,6 +814,29 @@ fn abort_pick(wt: &Path, hooks: &Path, committer: Option<&Committer>) {
     );
     if head.status == 0 {
         let _ = git_replay(wt, hooks, committer, &["cherry-pick", "--abort"]);
+    }
+}
+
+#[cfg(test)]
+mod rev_list_tests {
+    use super::parse_rev_list_parents;
+
+    #[test]
+    fn parents_distinguish_roots_commits_and_merges() {
+        let sha = "a".repeat(40);
+        let parent = "b".repeat(40);
+        let other = "c".repeat(40);
+        assert_eq!(parse_rev_list_parents(&sha).unwrap(), (sha.clone(), 0));
+        assert_eq!(
+            parse_rev_list_parents(&format!("{sha} {parent}")).unwrap(),
+            (sha.clone(), 1)
+        );
+        assert_eq!(
+            parse_rev_list_parents(&format!("{sha} {parent} {other}")).unwrap(),
+            (sha, 2)
+        );
+        assert!(parse_rev_list_parents("not-a-commit").is_err());
+        assert!(parse_rev_list_parents(&format!("{} side", "d".repeat(40))).is_err());
     }
 }
 

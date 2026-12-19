@@ -201,41 +201,14 @@ fn message_change_id(message: &str) -> Result<Option<ChangeId>> {
     }
 }
 
-/// `rebase -i` squash leaves `Kitline-Change:` at column 0 as the last line
-/// of a paragraph, then a blank line and the next subject. The trailer block
-/// is only that subject, so `--parse` misses the id. An indented quote is
-/// not an id.
+/// `rebase -i` squash leaves `Kitline-Change:` in an earlier paragraph, often
+/// with `Signed-off-by` after it. The trailer block git parses is only the
+/// last paragraph, so `--parse` misses those ids. An indented quote is not
+/// an id. Every id in those earlier trailer blocks has to agree with the
+/// others and with the trailing block.
 fn ids_ending_earlier_paragraphs(message: &str) -> Result<Option<ChangeId>> {
-    let mut paragraphs: Vec<Vec<&str>> = Vec::new();
-    let mut current: Vec<&str> = Vec::new();
-    for raw in message.split('\n') {
-        let line = raw.strip_suffix('\r').unwrap_or(raw);
-        if line.is_empty() {
-            if !current.is_empty() {
-                paragraphs.push(std::mem::take(&mut current));
-            }
-            continue;
-        }
-        current.push(line);
-    }
-    if !current.is_empty() {
-        paragraphs.push(current);
-    }
-    if paragraphs.len() < 2 {
-        return Ok(None);
-    }
     let mut found: Option<ChangeId> = None;
-    for para in &paragraphs[..paragraphs.len() - 1] {
-        let last = para[para.len() - 1];
-        if last.starts_with(char::is_whitespace) {
-            continue;
-        }
-        let Some((key, value)) = last.split_once(':') else {
-            continue;
-        };
-        if !key.eq_ignore_ascii_case("Kitline-Change") {
-            continue;
-        }
+    for value in earlier_paragraph_kitline_values(message) {
         let id = ChangeId::parse(value)
             .map_err(|_| Error::Trailer(format!("Kitline-Change is not a change id: {value}")))?;
         if let Some(prev) = found {

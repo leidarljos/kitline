@@ -414,3 +414,24 @@ fn read_lenient_collects_valid_ids_and_reports_legacy_values_without_aborting() 
         }
     );
 }
+
+#[test]
+fn read_keeps_a_trailer_above_signed_off_and_refuses_distinct_ids() {
+    let id1 = mint();
+    let id2 = mint();
+    let buried = format!(
+        "feat: one\n\nKitline-Change: {id1}\nSigned-off-by: Alice <a@b.c>\n\nnotes after\n"
+    );
+    assert_eq!(read(&buried).unwrap(), Some(id1));
+
+    let repeated = format!("feat: twice\n\nKitline-Change: {id1}\nKitline-Change: {id1}\n");
+    assert_eq!(read(&repeated).unwrap(), Some(id1));
+
+    let squashed = format!(
+        "feat: combined\n\n* first\n\nKitline-Change: {id1}\nSigned-off-by: Alice <a@b.c>\n\n* second\n\nKitline-Change: {id2}\n"
+    );
+    assert!(matches!(read(&squashed), Err(Error::Disagree { .. })));
+
+    let block = format!("feat: block\n\nKitline-Change: {id1}\nKitline-Change: {id2}\n\nnext\n");
+    assert!(matches!(read(&block), Err(Error::Disagree { .. })));
+}

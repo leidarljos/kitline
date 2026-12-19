@@ -1,10 +1,15 @@
 # Changelog
 
-## Unreleased
+## 0.6.0 - 2026-12-18
 
 ### Added
 
 - `kitline restack BASE..TIP --onto NEW` replays each commit onto a new base, keeps the author and the change id, and prints a round line per commit. The replay and the `--update-ref` move run no repository hook, so the message stays as it was. For the committer, the replay uses the operator's configured identity for any field the caller did not set. It stops at the first conflict, and stops with an error when a commit's change ids disagree. `--update-ref` moves a ref to the new tip. `--allow-unstamped` replays a commit that has no change id and lists that change as `-`.
+
+### Fixed
+
+- Walk full earlier trailer blocks in `kitline-core` so distinct `Kitline-Change` ids above `Signed-off-by` are refused instead of silently masked.
+- Harden `kitline restack`, `stamp`, `land`, and `triage` for stable patch-ids, empty and parentless commits, and reliable temp worktree cleanup.
 
 ## 0.5.1 - 2026-12-18
 

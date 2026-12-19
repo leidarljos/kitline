@@ -49,7 +49,8 @@ select the heads in that snapshot. A glob that starts with `refs/` matches the f
 kit make writes kit.bundle, series.mbox, manifest.toml, MSG.txt, and SHA256SUMS.
 kit verify checks sums, bundle, mbox, git am, and revision (and freezes with --freeze).
 stamp prints a message carrying Kitline-Change. track prints that id (or patch-id fallback unless --strict).
-restack replays BASE..TIP onto NEW, keeps each change id, and prints a round line per commit.
+restack replays BASE..TIP onto NEW, keeps each change id, and prints one line per commit.
+A replay is unchanged, replayed, empty, or conflict. Empty means the commit was kept but its tree matches its new parent.
 ";
 
 pub fn run() -> i32 {

@@ -2558,18 +2558,42 @@ fn writing_git_program(program: impl AsRef<OsStr>, dir: &Path, args: &[&str]) ->
 }
 
 fn strip_repo_git_env(cmd: &mut Command) {
-    for key in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_COMMON_DIR",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_CONFIG_PARAMETERS",
-        "GIT_CONFIG_COUNT",
-    ] {
+    let mut drop_keys = Vec::new();
+    for (key, _) in std::env::vars_os() {
+        if redirects_repo(&key) {
+            drop_keys.push(key);
+        }
+    }
+    for (key, _) in cmd.get_envs() {
+        if redirects_repo(key) {
+            drop_keys.push(key.to_os_string());
+        }
+    }
+    for key in drop_keys {
         cmd.env_remove(key);
     }
+}
+
+/// Repository-location and config-injection variables. Author identity and
+/// transport settings such as `GIT_SSH_COMMAND` stay, because land commits
+/// and pushes as the operator and still runs repository hooks.
+fn redirects_repo(key: &OsStr) -> bool {
+    let Some(name) = key.to_str() else {
+        return false;
+    };
+    matches!(
+        name,
+        "GIT_DIR"
+            | "GIT_WORK_TREE"
+            | "GIT_INDEX_FILE"
+            | "GIT_COMMON_DIR"
+            | "GIT_OBJECT_DIRECTORY"
+            | "GIT_ALTERNATE_OBJECT_DIRECTORIES"
+            | "GIT_NAMESPACE"
+            | "GIT_CONFIG_PARAMETERS"
+            | "GIT_CONFIG_COUNT"
+    ) || name.starts_with("GIT_CONFIG_KEY_")
+        || name.starts_with("GIT_CONFIG_VALUE_")
 }
 
 fn strip_git_env(cmd: &mut Command) {
@@ -2675,8 +2699,8 @@ fn run_command(cmd: &mut Command, timeout: Duration, label: &str) -> CmdOut {
 #[cfg(test)]
 mod tests {
     use super::{
-        atomic_write, conflict_spans, has_conflict_marker, hook_candidates, unescape_cell,
-        write_dump, writing_git_program, LiveHunk,
+        atomic_write, conflict_spans, has_conflict_marker, hook_candidates, strip_repo_git_env,
+        unescape_cell, write_dump, writing_git_program, LiveHunk,
     };
     use std::fs;
     use std::os::unix::fs::{symlink, PermissionsExt};
@@ -2810,6 +2834,33 @@ mod tests {
         assert!(err.contains("symlink"), "{err}");
         assert_eq!(fs::read_dir(&real_dump).unwrap().count(), 0);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn writing_git_drops_namespace_and_injected_config() {
+        let mut cmd = std::process::Command::new("git");
+        cmd.env("GIT_NAMESPACE", "evil");
+        cmd.env("GIT_CONFIG_COUNT", "1");
+        cmd.env("GIT_CONFIG_KEY_0", "core.hooksPath");
+        cmd.env("GIT_CONFIG_VALUE_0", "/tmp/hooks");
+        cmd.env("GIT_AUTHOR_NAME", "Kept");
+        cmd.env("GIT_SSH_COMMAND", "ssh");
+        strip_repo_git_env(&mut cmd);
+        let env: Vec<(String, Option<String>)> = cmd
+            .get_envs()
+            .map(|(key, value)| {
+                (
+                    key.to_string_lossy().into_owned(),
+                    value.map(|text| text.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert!(env.contains(&("GIT_NAMESPACE".into(), None)));
+        assert!(env.contains(&("GIT_CONFIG_COUNT".into(), None)));
+        assert!(env.contains(&("GIT_CONFIG_KEY_0".into(), None)));
+        assert!(env.contains(&("GIT_CONFIG_VALUE_0".into(), None)));
+        assert!(env.contains(&("GIT_AUTHOR_NAME".into(), Some("Kept".into()))));
+        assert!(env.contains(&("GIT_SSH_COMMAND".into(), Some("ssh".into()))));
     }
 
     #[test]
