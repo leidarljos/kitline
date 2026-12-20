@@ -2542,11 +2542,10 @@ fn multibyte_sha_does_not_panic_in_verify_comment_or_gist() {
     let dir = scratch.path().join("multibyte");
     write_skip_report(&dir, "aaaaaaaaaaaé0123456789");
     let verify = kitline(&["report", "verify", dir.to_str().unwrap()]);
-    assert_code(&verify, 0, "verify multibyte sha");
+    assert_code(&verify, 2, "verify multibyte sha");
     let verify_err = String::from_utf8_lossy(&verify.stderr);
     assert!(!verify_err.contains("panicked"), "{verify_err}");
-    let shown = String::from_utf8_lossy(&verify.stdout);
-    assert!(shown.starts_with("PASS aaaaaaaaaaaé "), "{shown}");
+    assert!(verify.stdout.is_empty(), "verify printed a summary");
 
     let flag_sets: [&[&str]; 2] = [
         &["--comment", "--comment-on", "always"],
@@ -2563,10 +2562,97 @@ fn multibyte_sha_does_not_panic_in_verify_comment_or_gist() {
         ];
         args.extend_from_slice(flags);
         let publish = kitline(&args);
-        assert_code(&publish, 0, "publish multibyte sha");
+        assert_code(&publish, 2, "publish multibyte sha");
         let publish_err = String::from_utf8_lossy(&publish.stderr);
         assert!(!publish_err.contains("panicked"), "{publish_err}");
+        assert!(publish.stdout.is_empty(), "publish wrote a plan");
     }
+}
+
+#[test]
+fn publish_refuses_a_path_shaped_sha_repo_or_also() {
+    let scratch = Scratch::new();
+    let stub = scratch.path().join("gh");
+    let capture = scratch.path().join("gh.txt");
+    write_exec(
+        &stub,
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\nexit 0\n",
+            capture.display()
+        ),
+    );
+    let dir = scratch.path().join("traversal");
+    write_skip_report(&dir, "../../../../user/repos");
+    let verify = kitline(&["report", "verify", dir.to_str().unwrap()]);
+    assert_code(&verify, 2, "verify path-shaped sha");
+    assert!(verify.stdout.is_empty(), "verify printed a summary");
+    let publish = kitline(&[
+        "report",
+        "publish",
+        dir.to_str().unwrap(),
+        "--repo",
+        "owner/demo",
+        "--status",
+        "--comment",
+        "--comment-on",
+        "always",
+        "--gh-bin",
+        stub.to_str().unwrap(),
+    ]);
+    assert_code(&publish, 2, "publish path-shaped sha");
+    assert!(!capture.exists(), "gh was invoked for a path-shaped sha");
+
+    let hex = "a".repeat(40);
+    let clean = scratch.path().join("clean");
+    write_skip_report(&clean, &hex);
+    for repo in ["owner/demo/../../../user", "owner", "../demo", "owner/"] {
+        let bad = kitline(&[
+            "report",
+            "publish",
+            clean.to_str().unwrap(),
+            "--repo",
+            repo,
+            "--status",
+            "--gh-bin",
+            stub.to_str().unwrap(),
+        ]);
+        assert_code(&bad, 1, repo);
+        assert!(!capture.exists(), "gh was invoked for --repo {repo}");
+    }
+
+    let pending = kitline(&[
+        "report",
+        "publish",
+        "--pending",
+        "--repo",
+        "owner/demo",
+        "--sha",
+        "HEAD/../../../../user/repos",
+        "--gh-bin",
+        stub.to_str().unwrap(),
+    ]);
+    assert_code(&pending, 2, "pending path-shaped sha");
+    assert!(!capture.exists(), "gh was invoked for a pending path sha");
+
+    let (repo, req, out, _sha, _tree) = good_report(scratch.path(), "also");
+    let also = kitline(&[
+        "report",
+        "publish",
+        out.to_str().unwrap(),
+        "--repo",
+        "owner/demo",
+        "--request",
+        req.to_str().unwrap(),
+        "--repo-dir",
+        repo.to_str().unwrap(),
+        "--status",
+        "--also",
+        "HEAD",
+        "--gh-bin",
+        stub.to_str().unwrap(),
+    ]);
+    assert_code(&also, 2, "--also HEAD");
+    assert!(!capture.exists(), "gh was invoked for --also HEAD");
 }
 
 #[test]

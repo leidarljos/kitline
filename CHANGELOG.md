@@ -42,6 +42,10 @@
   written before the name counts.
   A SHA with multibyte characters no longer panics the summary,
   comment, or gist.
+  `verify` and `publish` require a 40 or 64 digit hex report `sha`
+  and `tree`, and `publish` requires the same of `--also` and
+  `--pending --sha` and an `OWNER/NAME` `--repo`, so a report cannot
+  steer the `gh api` path.
 
 ## 0.6.0 - 2026-12-18
 

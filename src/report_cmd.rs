@@ -3251,6 +3251,8 @@ fn verify_report(
     let branch = json_opt_str(&doc, "branch").unwrap_or_default();
     let sha = json_req_str(&doc, "sha")?;
     let tree = json_req_str(&doc, "tree")?;
+    require_object_id(&sha, "report sha")?;
+    require_object_id(&tree, "report tree")?;
     let overall = json_req_str(&doc, "overall")?;
     let infra_failure = json_opt_bool(&doc, "infra_failure").unwrap_or(false);
     let started = json_req_str(&doc, "started")?;
@@ -3868,6 +3870,10 @@ fn cmd_publish(opts: PublishOpts) -> Result<i32, CmdErr> {
     for extra in &opts.also {
         refuse_if_secret(extra, &env_secrets)?;
     }
+    require_repo_slug(&opts.repo)?;
+    for extra in &opts.also {
+        require_object_id(extra, "--also")?;
+    }
 
     let status_shas = if opts.also.is_empty() {
         vec![verified.sha.clone()]
@@ -4019,7 +4025,40 @@ fn publish_pending(
         "",
     );
     check_outbound(&req, env_secrets)?;
+    require_repo_slug(&opts.repo)?;
+    require_object_id(sha, "--sha")?;
     execute_planned(&[req], gh, opts.dry_run, opts.json, env_secrets)
+}
+
+/// The report and `--also` values are spliced into `gh api` paths, so only a
+/// full hex object id may reach them.
+fn require_object_id(text: &str, what: &str) -> Result<(), CmdErr> {
+    let hex = (text.len() == 40 || text.len() == 64) && text.bytes().all(|b| b.is_ascii_hexdigit());
+    if hex {
+        return Ok(());
+    }
+    Err(CmdErr::new(
+        EXIT_INVALID,
+        format!("{what} is not a 40 or 64 digit hex object id"),
+    ))
+}
+
+fn require_repo_slug(repo: &str) -> Result<(), CmdErr> {
+    let part_ok = |part: &str| {
+        !part.is_empty()
+            && part != "."
+            && part != ".."
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    if repo
+        .split_once('/')
+        .is_some_and(|(owner, name)| part_ok(owner) && part_ok(name))
+    {
+        return Ok(());
+    }
+    Err(CmdErr::new(EXIT_USAGE, "--repo must be OWNER/NAME"))
 }
 
 fn check_outbound(req: &PlannedRequest, env_secrets: &[(String, String)]) -> Result<(), CmdErr> {
