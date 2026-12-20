@@ -210,9 +210,19 @@ pub fn run_report() -> i32 {
     match dispatch(cli.cmd) {
         Ok(code) => code,
         Err(err) => {
-            eprintln!("report: {}", err.msg);
+            eprintln!("report: {}", scrub_error_msg(&err.msg, &[]));
             err.code
         }
+    }
+}
+
+/// Error text can quote report file names and `SHA256SUMS` paths that no
+/// field scan has seen yet.
+fn scrub_error_msg(msg: &str, env_secrets: &[(String, String)]) -> String {
+    if scan_for_secrets(msg, env_secrets).is_some() {
+        scrub_with_env(msg, env_secrets)
+    } else {
+        msg.to_string()
     }
 }
 
@@ -3831,10 +3841,15 @@ struct PlannedRequest {
 }
 
 fn cmd_publish(opts: PublishOpts) -> Result<i32, CmdErr> {
-    let gh = resolve_gh_bin(opts.gh_bin.as_deref());
     let env_secrets = collect_redact_env_values(&opts.redact_env);
+    publish_with(&opts, &env_secrets)
+        .map_err(|err| CmdErr::new(err.code, scrub_error_msg(&err.msg, &env_secrets)))
+}
+
+fn publish_with(opts: &PublishOpts, env_secrets: &[(String, String)]) -> Result<i32, CmdErr> {
+    let gh = resolve_gh_bin(opts.gh_bin.as_deref());
     if opts.pending {
-        return publish_pending(&opts, &gh, &env_secrets);
+        return publish_pending(opts, &gh, env_secrets);
     }
 
     let out_dir = opts
@@ -3846,7 +3861,7 @@ fn cmd_publish(opts: PublishOpts) -> Result<i32, CmdErr> {
         opts.request.as_deref(),
         opts.repo_dir.as_deref(),
         opts.strict,
-        &env_secrets,
+        env_secrets,
     )?;
 
     let post_status = opts.status || (!opts.comment && !opts.gist);
@@ -3863,12 +3878,12 @@ fn cmd_publish(opts: PublishOpts) -> Result<i32, CmdErr> {
         None
     };
 
-    scan_dir_secrets(out_dir, &env_secrets)?;
-    refuse_if_secret(&gh.display().to_string(), &env_secrets)?;
-    refuse_if_secret(&opts.repo, &env_secrets)?;
-    refuse_if_secret(&verified.sha, &env_secrets)?;
+    scan_dir_secrets(out_dir, env_secrets)?;
+    refuse_if_secret(&gh.display().to_string(), env_secrets)?;
+    refuse_if_secret(&opts.repo, env_secrets)?;
+    refuse_if_secret(&verified.sha, env_secrets)?;
     for extra in &opts.also {
-        refuse_if_secret(extra, &env_secrets)?;
+        refuse_if_secret(extra, env_secrets)?;
     }
     require_repo_slug(&opts.repo)?;
     for extra in &opts.also {
@@ -3884,12 +3899,12 @@ fn cmd_publish(opts: PublishOpts) -> Result<i32, CmdErr> {
     if let Some(cmd) = opts.prose_gate.as_deref() {
         if opts.gist || post_comment {
             if let Some(md) = report_md.as_deref() {
-                run_prose_gate(cmd, md, &env_secrets)?;
+                run_prose_gate(cmd, md, env_secrets)?;
             }
         }
         if post_comment {
             let body = render_comment(&verified, &out_dir.display().to_string());
-            run_prose_gate(cmd, &body, &env_secrets)?;
+            run_prose_gate(cmd, &body, env_secrets)?;
         }
     }
 
@@ -3902,19 +3917,14 @@ fn cmd_publish(opts: PublishOpts) -> Result<i32, CmdErr> {
         post_status,
         post_comment,
     };
-    let planned = plan_publish_requests(
-        &opts,
-        &verified,
-        report_md.as_deref(),
-        &preview,
-        &env_secrets,
-    )?;
+    let planned =
+        plan_publish_requests(opts, &verified, report_md.as_deref(), &preview, env_secrets)?;
     if opts.dry_run {
-        return execute_planned(&planned, &gh, true, opts.json, &env_secrets);
+        return execute_planned(&planned, &gh, true, opts.json, env_secrets);
     }
     let (gist, follow) = split_gist(&planned);
     let gist_url = match gist {
-        Some(req) => post_gist(&gh, req, &env_secrets)?,
+        Some(req) => post_gist(&gh, req, env_secrets)?,
         None => String::new(),
     };
     let follow = if gist_url.is_empty() {
@@ -3928,15 +3938,9 @@ fn cmd_publish(opts: PublishOpts) -> Result<i32, CmdErr> {
             post_status,
             post_comment,
         };
-        plan_publish_requests(
-            &opts,
-            &verified,
-            report_md.as_deref(),
-            &posted,
-            &env_secrets,
-        )?
+        plan_publish_requests(opts, &verified, report_md.as_deref(), &posted, env_secrets)?
     };
-    execute_planned(&follow, &gh, false, opts.json, &env_secrets)
+    execute_planned(&follow, &gh, false, opts.json, env_secrets)
 }
 
 struct PublishParts<'a> {

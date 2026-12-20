@@ -46,6 +46,8 @@
   and `tree`, and `publish` requires the same of `--also` and
   `--pending --sha` and an `OWNER/NAME` `--repo`, so a report cannot
   steer the `gh api` path.
+  An error that quotes a report file name or `SHA256SUMS` path hides
+  a token-shaped string or `--redact-env` value.
 
 ## 0.6.0 - 2026-12-18
 

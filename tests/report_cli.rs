@@ -2570,6 +2570,48 @@ fn multibyte_sha_does_not_panic_in_verify_comment_or_gist() {
 }
 
 #[test]
+fn sums_errors_do_not_echo_a_token_or_redact_env_value() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let scratch = Scratch::new();
+    let token = "ghp_ABCDEFGHIJKLMNOPQRSTUV";
+    let named = scratch.path().join("named");
+    write_skip_report(&named, &"a".repeat(40));
+    fs::write(named.join(token), "x").unwrap();
+    for sub in ["verify", "publish"] {
+        let mut args = vec!["report", sub, named.to_str().unwrap()];
+        if sub == "publish" {
+            args.extend_from_slice(&["--repo", "owner/demo", "--dry-run"]);
+        }
+        let out = kitline(&args);
+        assert_code(&out, 2, sub);
+        assert_secret_hidden(&out, token, sub);
+    }
+
+    let value = "plain-secret-value-xyz";
+    let listed = scratch.path().join("listed");
+    write_skip_report(&listed, &"a".repeat(40));
+    let mut sums = fs::read_to_string(listed.join("SHA256SUMS")).unwrap();
+    sums.push_str(&format!("{}  {value}\n", "0".repeat(64)));
+    fs::write(listed.join("SHA256SUMS"), sums).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_kitline"))
+        .args([
+            "report",
+            "publish",
+            listed.to_str().unwrap(),
+            "--repo",
+            "owner/demo",
+            "--redact-env",
+            "KITREPORT_TEST_SECRET",
+            "--dry-run",
+        ])
+        .env("KITREPORT_TEST_SECRET", value)
+        .output()
+        .unwrap();
+    assert_code(&out, 2, "redact-env value in SHA256SUMS");
+    assert_secret_hidden(&out, value, "redact-env value in SHA256SUMS");
+}
+
+#[test]
 fn publish_refuses_a_path_shaped_sha_repo_or_also() {
     let scratch = Scratch::new();
     let stub = scratch.path().join("gh");
