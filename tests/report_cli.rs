@@ -2570,6 +2570,27 @@ fn multibyte_sha_does_not_panic_in_verify_comment_or_gist() {
 }
 
 #[test]
+fn deeply_nested_report_is_invalid_not_a_crash() {
+    let scratch = Scratch::new();
+    let dir = scratch.path().join("deep");
+    fs::create_dir_all(&dir).unwrap();
+    let deep = format!("{}{}", "[".repeat(200_000), "]".repeat(200_000));
+    fs::write(dir.join("report.json"), deep).unwrap();
+    write_sums(&dir);
+    let verify = kitline(&["report", "verify", dir.to_str().unwrap()]);
+    assert_code(&verify, 2, "verify deep report");
+    let publish = kitline(&[
+        "report",
+        "publish",
+        dir.to_str().unwrap(),
+        "--repo",
+        "owner/demo",
+        "--dry-run",
+    ]);
+    assert_code(&publish, 2, "publish deep report");
+}
+
+#[test]
 fn sums_errors_do_not_echo_a_token_or_redact_env_value() {
     let _lock = ENV_LOCK.lock().unwrap();
     let scratch = Scratch::new();

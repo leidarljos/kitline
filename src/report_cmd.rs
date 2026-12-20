@@ -24,6 +24,7 @@ pub const EXIT_POLICY: i32 = 6;
 const DEFAULT_OVERRIDE_DIR: &str = "/workspace/agent-ci/recipes";
 const MAX_COMMENT_CHARS: usize = 60_000;
 const TIME_SLACK_MS: i64 = 1_000;
+const MAX_JSON_DEPTH: usize = 128;
 
 #[derive(Parser)]
 #[command(
@@ -4713,6 +4714,7 @@ fn parse_json(input: &str) -> Result<JsonValue, String> {
     let mut p = JsonParser {
         bytes: input.as_bytes(),
         pos: 0,
+        depth: 0,
     };
     let val = p.parse_value()?;
     p.skip_ws();
@@ -4725,6 +4727,7 @@ fn parse_json(input: &str) -> Result<JsonValue, String> {
 struct JsonParser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> JsonParser<'a> {
@@ -4747,11 +4750,29 @@ impl<'a> JsonParser<'a> {
             Some(b't') => self.parse_lit(b"true", JsonValue::Bool(true)),
             Some(b'f') => self.parse_lit(b"false", JsonValue::Bool(false)),
             Some(b'"') => self.parse_string().map(JsonValue::Str),
-            Some(b'[') => self.parse_array(),
-            Some(b'{') => self.parse_object(),
+            Some(b'[') => self.nested(Self::parse_array),
+            Some(b'{') => self.nested(Self::parse_object),
             Some(b'-' | b'0'..=b'9') => self.parse_number(),
             other => Err(format!("unexpected byte {other:?} at {}", self.pos)),
         }
+    }
+
+    /// The report is untrusted, so nesting is capped before recursion can
+    /// exhaust the stack.
+    fn nested(
+        &mut self,
+        parse: fn(&mut Self) -> Result<JsonValue, String>,
+    ) -> Result<JsonValue, String> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err(format!(
+                "nesting deeper than {MAX_JSON_DEPTH} at {}",
+                self.pos
+            ));
+        }
+        self.depth += 1;
+        let val = parse(self);
+        self.depth -= 1;
+        val
     }
 
     fn parse_lit(&mut self, lit: &[u8], val: JsonValue) -> Result<JsonValue, String> {
@@ -5983,6 +6004,21 @@ jobs:
         assert!(!err.msg.contains("Broken pipe"), "{}", err.msg);
         assert!(!err.msg.contains("super-secret-value-xyz"), "secret leaked");
         assert!(err.msg.contains("[redacted]"), "{}", err.msg);
+    }
+
+    #[test]
+    fn json_nesting_is_capped() {
+        let ok = format!(
+            "{}{}",
+            "[".repeat(MAX_JSON_DEPTH),
+            "]".repeat(MAX_JSON_DEPTH)
+        );
+        assert!(parse_json(&ok).is_ok());
+        let deep = format!("{}{}", "[".repeat(200_000), "]".repeat(200_000));
+        let err = parse_json(&deep).unwrap_err();
+        assert!(err.contains("nesting deeper than"), "{err}");
+        let objects = format!("{}1{}", "{\"a\":".repeat(200_000), "}".repeat(200_000));
+        assert!(parse_json(&objects).is_err());
     }
 
     #[test]

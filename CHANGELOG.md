@@ -48,6 +48,8 @@
   steer the `gh api` path.
   An error that quotes a report file name or `SHA256SUMS` path hides
   a token-shaped string or `--redact-env` value.
+  A `report.json` nested deeper than 128 levels is invalid (exit 2)
+  instead of overflowing the stack.
 
 ## 0.6.0 - 2026-12-18
 
