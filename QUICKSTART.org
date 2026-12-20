@@ -78,3 +78,28 @@ line per commit. =--update-ref= moves a ref to the new tip.
 #+begin_src sh
 kitline restack main..feature --onto origin/main --repo .
 #+end_src
+
+=kitline report= resolves =.agent-ci.toml= or workflow recipes, stages
+a credential-free request bundle, verifies a =kitline.report/1= output
+directory, and publishes =agent-ci= commit statuses via =gh api=.
+The runner is POSIX =sh=. kitline does not read =GH_TOKEN=; =gh=
+inherits it from the caller. A missing report directory is an I/O
+error. =publish= checks the API path and the comment link before it
+posts.
+
+#+begin_src sh
+git init -q -b develop /tmp/agent-ci-demo
+cd /tmp/agent-ci-demo
+git config user.email rgoswami@ieee.org
+git config user.name "Rohit Goswami"
+printf '%s\n' 'version = 1' '[[job]]' 'name = "test"' '[[job.step]]' \
+  'name = "unit"' 'run = "echo ok"' > .agent-ci.toml
+git add .agent-ci.toml
+git commit -q -m "chore: add agent-ci recipe"
+kitline report recipe . --sha HEAD
+kitline report request . --sha HEAD --out /tmp/req --repo owner/repo
+sh /tmp/req/ci-run.sh /tmp/out
+kitline report verify /tmp/out --request /tmp/req --repo . --strict
+kitline report publish /tmp/out --repo owner/repo --request /tmp/req \
+  --repo-dir . --status --dry-run
+#+end_src

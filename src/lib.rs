@@ -5,6 +5,7 @@ mod kit_cmd;
 mod land;
 mod model;
 mod plan;
+mod report_cmd;
 mod restack;
 mod scan;
 mod stamp;
@@ -27,6 +28,15 @@ kitline grades a pile of branches, lands them safely, stamps a change, and packs
   kitline stamp [-m TEXT | -F FILE] [--change-id ID | --from REV [--repo PATH]] [--capnp]
   kitline track [REV] [--repo PATH] [--strict] [--capnp]
   kitline restack BASE..TIP --onto NEW [--repo DIR] [--update-ref REF] [--allow-unstamped]
+  kitline report recipe <repo-dir> --sha SHA [--workflows-only] [--out FILE]
+  kitline report request <repo-dir> --sha SHA --out DIR [--branch B]
+      [--recipe FILE] [--sibling NAME=PATH]... [--standards PATH]
+      [--kit KITDIR] [--max-part-mb 50]
+  kitline report verify <out-dir> [--request DIR] [--repo PATH] [--json] [--strict]
+  kitline report publish <out-dir> --repo OWNER/REPO [--also SHA]...
+      [--status] [--comment] [--gist] [--comment-on fail|always]
+      [--prose-gate CMD] [--redact-env NAME]... [--pending]
+      [--request DIR] [--repo-dir PATH] [--dry-run] [--json]
   kitline --workspace FILE --report FILE --script FILE [--tickets] [--capnp-out FILE]
   kitline --version
 
@@ -51,6 +61,8 @@ kit verify checks sums, bundle, mbox, git am, and revision (and freezes with --f
 stamp prints a message carrying Kitline-Change. track prints that id (or patch-id fallback unless --strict).
 restack replays BASE..TIP onto NEW, keeps each change id, and prints one line per commit.
 A replay is unchanged, replayed, empty, or conflict. Empty means the commit was kept but its tree matches its new parent.
+report resolves a recipe, stages a credential-free request, verifies a kitline.report/1
+directory, and publishes an agent-ci status through gh. It does not read GH_TOKEN.
 ";
 
 pub fn run() -> i32 {
@@ -70,6 +82,7 @@ pub fn run() -> i32 {
         "stamp" => stamp::run_stamp(),
         "track" => stamp::run_track(),
         "restack" => restack::run(),
+        "report" => report_cmd::run_report(),
         "-h" | "--help" | "help" => {
             print!("{HELP}");
             0

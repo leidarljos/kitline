@@ -3,7 +3,7 @@
 
 [[file:assets/kitline-logo.png]]
 
-Triage, stamp, track, kit, land, and restack are the commands a bot runs. See QUICKSTART.org.
+Triage, stamp, track, kit, land, restack, and report are the commands a bot runs. See QUICKSTART.org.
 
 * Install
 
@@ -156,6 +156,27 @@ Without it, kitline moves no ref.
 
 #+begin_src sh
 kitline restack main..feature --onto origin/main --repo .
+#+end_src
+
+* Report
+
+=kitline report= manages =kitline.report/1= reports. Use it to resolve CI recipes and stage credential-free request directories. It verifies outputs and publishes =agent-ci= commit statuses, comments, or secret gists through =gh api=.
+
+- =kitline report recipe <repo-dir> --sha SHA [--workflows-only] [--out FILE]= resolves =.agent-ci.toml=, a box override, =.github/workflows/*.yml=, or project autodetection. It exits 0 when found and 4 when no recipe applies.
+- =kitline report request <repo-dir> --sha SHA --out DIR [--branch B] [--repo OWNER/NAME] [--recipe FILE] [--sibling NAME=PATH]... [--standards PATH] [--kit KITDIR] [--max-part-mb 50] [--override-dir DIR]= writes a credential-free =repo.bundle= (split into 50 MiB parts when larger), sibling and standards bundles, =recipe.toml=, a POSIX =ci-run.sh= runner with tree-stamped step banners, =request.json=, =REQUEST.md=, and =SHA256SUMS=.
+- =kitline report verify <out-dir> [--request DIR] [--repo PATH] [--json] [--strict]= checks =SHA256SUMS=, schema =kitline.report/1=, nonce and =request_sha256=, repo and commit SHA, commit and sibling tree hashes, log hashes and tails, recomputed =overall=, and the wall-clock window. Pass =--strict= to require one executed step and every recipe step to run, none skipped.
+- =kitline report publish <out-dir> --repo OWNER/REPO [--also SHA]... [--request DIR] [--repo-dir PATH] [--status] [--comment] [--gist] [--comment-on fail|always] [--prose-gate CMD] [--redact-env NAME]... [--pending] [--dry-run] [--json]= runs =verify= first, scans the API path, arguments, and comment links (including the output directory) before it posts a gist, scans payloads for token patterns and =--redact-env= values, optionally checks the =REPORT.md= narrative through =--prose-gate=, and calls =gh api=. =GH_TOKEN= stays in the caller environment. kitline does not read or print it.
+
+Matrix values are substituted into job =env=, =with=, and =run= text. An unresolved =runs-on= expression is skipped. A workflow or matrix secret is not exported. =request= lists history with replace refs and grafts off, and a =pin:= file matches the repository name exactly. Timestamps use a four-digit year. =verify= and =publish= refuse a token-shaped string in a report or request field, decoded from JSON escapes, before they print it. A =pin:= window starts at the beginning of the line, so a =rev= written before the name counts.
+
+Exit codes are 0 for pass, 1 for usage or I/O error, 2 for an invalid report, 3 for a valid FAIL report, 4 for no recipe or a valid ERROR report, 5 for a GitHub API error, and 6 for a prose check or redaction refusal. A missing report directory is exit 1. A directory that exists without =SHA256SUMS= is exit 2.
+
+#+begin_src sh
+kitline report recipe . --sha HEAD
+kitline report request . --sha HEAD --out /tmp/req --repo owner/repo
+sh /tmp/req/ci-run.sh /tmp/out
+kitline report verify /tmp/out --request /tmp/req --repo . --strict
+kitline report publish /tmp/out --repo owner/repo --request /tmp/req --repo-dir . --status --comment --dry-run
 #+end_src
 
 * Triage backups
