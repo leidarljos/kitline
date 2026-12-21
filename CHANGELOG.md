@@ -16,8 +16,8 @@
   `SHA256SUMS`.
   `verify` checks sums, schema, nonce, trees, logs, overall, and the
   time window (exit codes 0 through 4).
-  `publish` supports `--dry-run`, `--prose-gate`, statuses, comments,
-  and secret gists (exit codes 5 and 6).
+  `publish` supports `--dry-run`, `--prose-gate`, statuses, and
+  comments (exit codes 5 and 6).
   `request` resolves a relative repository path, derives `owner/name`
   from `origin` when `--repo` is omitted, and refuses a token-shaped
   string in any reachable object, commit message, or path.
@@ -40,8 +40,8 @@
   summary prints it (exit 6).
   A `pin:` window starts at the beginning of the line, so a `rev`
   written before the name counts.
-  A SHA with multibyte characters no longer panics the summary,
-  comment, or gist.
+  A SHA with multibyte characters no longer panics the summary
+  or comment.
   `verify` and `publish` require a 40 or 64 digit hex report `sha`
   and `tree`, and `publish` requires the same of `--also` and
   `--pending --sha` and an `OWNER/NAME` `--repo`, so a report cannot
@@ -50,6 +50,61 @@
   a token-shaped string or `--redact-env` value.
   A `report.json` nested deeper than 128 levels is invalid (exit 2)
   instead of overflowing the stack.
+
+### Fixed
+
+- Secret-gist publishing (`--gist`) is removed because unlisted gists
+  expose private-repository build output.
+  Commit comments and statuses carry no log content or tails.
+  `kitline report publish` commits one scrubbed, backtick-fenced
+  Markdown file per report (`<owner>/<repo>/<sha>.md`) when a private
+  logs repository is configured via `--logs-repo`,
+  `KITLINE_REPORT_LOGS_REPO`, or `logs_repo` in `recipe.toml`.
+  Code sets no default.
+  It updates existing files by blob SHA and links status `target_url`
+  and comments there.
+  `--dry-run` prints the planned `PUT` with content byte length and
+  SHA-256 instead of the log body.
+  Single-line rendered comment and status fields are sanitized against
+  newlines and fence runs.
+- `publish --json` and `--dry-run` scan output raw and across every
+  decoded string literal (duplicate keys, UTF-16 surrogates, and deep
+  nesting included), failing closed on unscannable bodies.
+  A secret match exits 6 with empty stdout and a stderr line naming
+  only the matched prefix or env label, never the value.
+  Failing `gh api` stderr decodes `\u` escapes before redacting.
+- `verify --strict` and `publish --strict` require `--request` with
+  `recipe.toml` and exit 2 without it.
+  `publish --pending --strict` exits 2 because pending runs have no
+  report to check.
+- Steps that read a secret workflow `env` entry through
+  `${{ env.NAME }}` in `with:` or `env:` become `needs-secret`.
+- `ci-run.sh` writes to a relative output directory where asked and
+  closes the timeout watchdog's pipes so its `sleep` cannot keep the
+  runner's pipes open.
+  A step with a timeout runs in its own session (`setsid`, or `perl`
+  when `setsid` is missing).
+  On timeout the runner freezes every process in that session
+  (matching its process group or session id) and in the step's process
+  tree before it signals any of them.
+  It sends `SIGTERM` only to the leaves, waits up to one second
+  (returning early once the original leaves have exited), then sends
+  `SIGKILL` to every frozen process and to the step's process group,
+  polling and killing any remaining processes in that tree, group, or
+  session for up to 3 seconds before copying and hashing the log.
+  This stops a `SIGTERM`-ignoring parent and any in-session writer
+  forked from a handler, including one that calls `setpgid`.
+  Two escapes remain on a host without cgroup or PID-namespace
+  isolation: a process that calls `setsid` after its parent has
+  exited, and, when neither `setsid` nor `perl` is available, a leaf
+  handler that forks a reparented writer (since the step stays in the
+  runner's process group and only the process tree is stopped).
+- Errors for a bad logs repository now name its source and run before
+  any API call, including under `--pending`.
+  `--logs-repo (or KITLINE_REPORT_LOGS_REPO) must be OWNER/NAME` exits
+  1, and `logs_repo in recipe.toml must be OWNER/NAME` exits 2.
+  `report publish --help` no longer prints the value of
+  `KITLINE_REPORT_LOGS_REPO`.
 
 ## 0.6.0 - 2026-12-18
 

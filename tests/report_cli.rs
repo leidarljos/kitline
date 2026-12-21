@@ -75,6 +75,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
 
 fn kitline(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_kitline"))
+        .env_remove("KITLINE_REPORT_LOGS_REPO")
         .args(args)
         .output()
         .unwrap()
@@ -504,6 +505,7 @@ fn report_publish_dry_run_golden_prose_token_and_stub_gh() {
     let dry_out = String::from_utf8_lossy(&dry.stdout);
     let normalized = dry_out
         .replace(&tree, "TREE")
+        .replace(&tree[..12], "TREE12")
         .replace(&sha, "SHA")
         .replace(&sha[..12], "SHA12")
         .replace(out_fail.to_str().unwrap(), "OUT");
@@ -1381,7 +1383,7 @@ fn matrix_ubuntu_runs_and_strict_rejects_zero_steps() {
 }
 
 #[test]
-fn publish_gist_does_not_call_gh_when_also_tree_differs() {
+fn publish_does_not_call_gh_when_also_tree_differs() {
     let scratch = Scratch::new();
     let (repo, req, out, sha, _tree) = good_report(scratch.path(), "out");
     git(&repo, &["commit", "-q", "--allow-empty", "-m", "empty"]);
@@ -1406,14 +1408,16 @@ fn publish_gist_does_not_call_gh_when_also_tree_differs() {
         req.to_str().unwrap(),
         "--repo-dir",
         repo.to_str().unwrap(),
-        "--gist",
+        "--comment",
+        "--comment-on",
+        "always",
         "--status",
         "--also",
         &other,
         "--gh-bin",
         stub.to_str().unwrap(),
     ]);
-    assert_code(&published, 2, "gist also mismatch");
+    assert_code(&published, 2, "also mismatch");
     assert!(!capture.exists(), "gh was invoked for a mismatched --also");
     let _ = sha;
 }
@@ -1719,7 +1723,7 @@ fn prose_gate_drops_tokens_and_checks_text_after_marker() {
         "HaoZeke/demo",
         "--request",
         req.to_str().unwrap(),
-        "--gist",
+        "--comment",
         "--prose-gate",
         "grep -q EVIL_PROSE && exit 1 || exit 0",
         "--dry-run",
@@ -2023,31 +2027,6 @@ fn publish_refuses_token_repo_also_sha_and_comment_link() {
     assert_code(&unicode, 6, "unicode sha");
     assert!(unicode.stdout.is_empty(), "unicode sha wrote a plan");
     assert_secret_hidden(&unicode, secret, "unicode sha");
-
-    let gist_secret = "ghp_COMMENTPATH12345678";
-    let (_grepo, greq, gout, _gsha, _gtree) = good_report(scratch.path(), gist_secret);
-    let gist = kitline(&[
-        "report",
-        "publish",
-        gout.to_str().unwrap(),
-        "--repo",
-        "owner/demo",
-        "--request",
-        greq.to_str().unwrap(),
-        "--gist",
-        "--status",
-        "--comment",
-        "--comment-on",
-        "always",
-        "--gh-bin",
-        stub.to_str().unwrap(),
-    ]);
-    assert_code(&gist, 6, "comment link");
-    assert!(
-        !capture.exists(),
-        "gist was posted for a token comment link"
-    );
-    assert_secret_hidden(&gist, gist_secret, "comment link");
 }
 
 fn write_skip_report(dir: &Path, sha_json: &str) {
@@ -2537,7 +2516,7 @@ fn publish_redact_env_value_in_an_escaped_sha_is_not_echoed() {
 }
 
 #[test]
-fn multibyte_sha_does_not_panic_in_verify_comment_or_gist() {
+fn multibyte_sha_does_not_panic_in_verify_or_publish() {
     let scratch = Scratch::new();
     let dir = scratch.path().join("multibyte");
     write_skip_report(&dir, "aaaaaaaaaaaé0123456789");
@@ -2547,10 +2526,7 @@ fn multibyte_sha_does_not_panic_in_verify_comment_or_gist() {
     assert!(!verify_err.contains("panicked"), "{verify_err}");
     assert!(verify.stdout.is_empty(), "verify printed a summary");
 
-    let flag_sets: [&[&str]; 2] = [
-        &["--comment", "--comment-on", "always"],
-        &["--gist", "--status"],
-    ];
+    let flag_sets: [&[&str]; 2] = [&["--comment", "--comment-on", "always"], &["--status"]];
     for flags in flag_sets {
         let mut args = vec![
             "report",
@@ -2771,4 +2747,1276 @@ run = \"echo ok\"
         !body.contains(&other_rev),
         "pinned the next dependency: {body}"
     );
+}
+
+#[test]
+fn publish_comment_carries_no_log_content_and_rejects_gist() {
+    let scratch = Scratch::new();
+    let repo = scratch.path().join("repo");
+    let (sha, tree) = init_repo_with_recipe(&repo);
+    let req = scratch.path().join("req");
+    assert_code(&stage_request(&repo, &sha, &req), 0, "request");
+    let nonce = nonce_of(&req);
+    let head = banner(&tree, &sha);
+    let log = format!("{head}PRIVATE_BUILD_OUTPUT_MARKER\n```\nrun `make`\n");
+    let out = scratch.path().join("out");
+    write_report(&ReportSpec {
+        out: &out,
+        req: &req,
+        repo: "HaoZeke/demo",
+        sha: &sha,
+        tree: &tree,
+        nonce: &nonce,
+        overall: "FAIL",
+        infra: false,
+        log_body: &log,
+        tamper_log_sha: false,
+        tail_lines: None,
+    });
+    let rejected = kitline(&[
+        "report",
+        "publish",
+        out.to_str().unwrap(),
+        "--repo",
+        "HaoZeke/demo",
+        "--request",
+        req.to_str().unwrap(),
+        "--gist",
+        "--dry-run",
+    ]);
+    assert_code(&rejected, 1, "--gist flag removed");
+
+    let dry = kitline(&[
+        "report",
+        "publish",
+        out.to_str().unwrap(),
+        "--repo",
+        "HaoZeke/demo",
+        "--request",
+        req.to_str().unwrap(),
+        "--status",
+        "--comment",
+        "--dry-run",
+    ]);
+    assert_code(&dry, 0, "comment dry-run");
+    let plan = String::from_utf8_lossy(&dry.stdout).into_owned();
+    assert!(
+        !plan.contains("PRIVATE_BUILD_OUTPUT_MARKER"),
+        "log leaked into publish output: {plan}"
+    );
+    assert!(!plan.contains("Tail of"), "tail block leaked: {plan}");
+    assert!(!plan.contains("/gists"), "gist endpoint leaked: {plan}");
+    assert!(plan.contains(&sha[..12]), "{plan}");
+    assert!(plan.contains(&tree[..12]), "{plan}");
+    assert!(plan.contains("test/unit exit 1"), "{plan}");
+    assert!(
+        plan.contains("Logs are kept locally in the report output directory."),
+        "{plan}"
+    );
+    assert!(plan.contains("\"target_url\":\"\""), "{plan}");
+}
+
+fn json_stub(dir: &Path, name: &str, body: &str) -> PathBuf {
+    let stub = dir.join(name);
+    write_exec(&stub, body);
+    stub
+}
+
+#[test]
+fn publish_json_refuses_a_token_or_env_value_echoed_by_gh() {
+    let scratch = Scratch::new();
+    let (repo, req, out, _sha, _tree) = good_report(scratch.path(), "json");
+    let run = |stub: &Path, extra: &[&str], var: Option<(&str, &str)>| -> Output {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_kitline"));
+        cmd.args([
+            "report",
+            "publish",
+            out.to_str().unwrap(),
+            "--repo",
+            "HaoZeke/demo",
+            "--request",
+            req.to_str().unwrap(),
+            "--repo-dir",
+            repo.to_str().unwrap(),
+            "--status",
+            "--json",
+            "--gh-bin",
+            stub.to_str().unwrap(),
+        ]);
+        cmd.args(extra);
+        if let Some((key, val)) = var {
+            cmd.env(key, val);
+        }
+        cmd.output().unwrap()
+    };
+    let needle = "1234567890abcdef1234";
+
+    let clean = json_stub(
+        scratch.path(),
+        "gh-clean.sh",
+        "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{\"id\":7}'\n",
+    );
+    let shown = run(&clean, &[], None);
+    assert_code(&shown, 0, "clean gh response");
+    let shown_out = String::from_utf8_lossy(&shown.stdout);
+    assert!(shown_out.contains("{\\\"id\\\":7}"), "{shown_out}");
+
+    let plain = json_stub(
+        scratch.path(),
+        "gh-plain.sh",
+        "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{\"id\":\"ghp_1234567890abcdef1234\"}'\n",
+    );
+    let refused = run(&plain, &[], None);
+    assert_code(&refused, 6, "token in the gh response");
+    assert!(refused.stdout.is_empty(), "publish --json echoed a token");
+    assert_secret_hidden(&refused, needle, "token in the gh response");
+
+    let escaped = json_stub(
+        scratch.path(),
+        "gh-escaped.sh",
+        "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{\"id\":\"\\u0067hp_1234567890abcdef1234\"}'\n",
+    );
+    let refused = run(&escaped, &[], None);
+    assert_code(&refused, 6, "escaped token in the gh response");
+    assert!(refused.stdout.is_empty(), "publish --json echoed a token");
+    assert_secret_hidden(&refused, needle, "escaped token in the gh response");
+
+    let echo = json_stub(
+        scratch.path(),
+        "gh-env.sh",
+        "#!/bin/sh\ncat >/dev/null\nprintf '{\"id\":\"%s\"}\\n' \"$KITFU_SECRET\"\n",
+    );
+    let value = "plain-value-xyz-789";
+    let refused = run(
+        &echo,
+        &["--redact-env", "KITFU_SECRET"],
+        Some(("KITFU_SECRET", value)),
+    );
+    assert_code(&refused, 6, "redact-env value in the gh response");
+    assert!(refused.stdout.is_empty(), "publish --json echoed a value");
+    assert_secret_hidden(&refused, value, "redact-env value in the gh response");
+}
+
+#[test]
+fn strict_needs_the_request_and_its_recipe() {
+    let scratch = Scratch::new();
+    let (repo, req, out, _sha, _tree) = good_report(scratch.path(), "strict");
+    let bare = kitline(&["report", "verify", out.to_str().unwrap(), "--strict"]);
+    assert_code(&bare, 2, "verify --strict without --request");
+    assert!(bare.stdout.is_empty(), "verify wrote a summary");
+    let text = combined(&bare);
+    assert!(text.contains("--strict requires --request"), "{text}");
+
+    let publish = kitline(&[
+        "report",
+        "publish",
+        out.to_str().unwrap(),
+        "--repo",
+        "HaoZeke/demo",
+        "--strict",
+        "--dry-run",
+    ]);
+    assert_code(&publish, 2, "publish --strict without --request");
+    assert!(publish.stdout.is_empty(), "publish wrote a plan");
+    let text = combined(&publish);
+    assert!(text.contains("--strict requires --request"), "{text}");
+
+    let args = [
+        "report",
+        "verify",
+        out.to_str().unwrap(),
+        "--request",
+        req.to_str().unwrap(),
+        "--repo",
+        repo.to_str().unwrap(),
+    ];
+    let mut strict_args = args.to_vec();
+    strict_args.push("--strict");
+    assert_code(&kitline(&strict_args), 0, "strict with the request");
+
+    fs::remove_file(req.join("recipe.toml")).unwrap();
+    assert_code(&kitline(&args), 0, "plain verify without a recipe");
+    let no_recipe = kitline(&strict_args);
+    assert_code(&no_recipe, 2, "strict without a recipe");
+    let text = combined(&no_recipe);
+    assert!(text.contains("request has no recipe.toml"), "{text}");
+}
+
+#[test]
+fn runner_writes_a_relative_out_dir_where_it_was_asked() {
+    let scratch = Scratch::new();
+    let repo = scratch.path().join("repo");
+    let (sha, _) = init_repo_with_recipe(&repo);
+    let req = scratch.path().join("req");
+    assert_code(&stage_request(&repo, &sha, &req), 0, "request");
+    let ran = Command::new("sh")
+        .arg(req.join("ci-run.sh"))
+        .arg("rel/out")
+        .current_dir(scratch.path())
+        .output()
+        .unwrap();
+    assert!(
+        ran.status.success(),
+        "runner\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&ran.stdout),
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    let out = scratch.path().join("rel/out");
+    assert!(out.join("report.json").is_file(), "no report.json");
+    assert!(out.join("SHA256SUMS").is_file(), "no SHA256SUMS");
+    let verified = kitline(&[
+        "report",
+        "verify",
+        out.to_str().unwrap(),
+        "--request",
+        req.to_str().unwrap(),
+        "--repo",
+        repo.to_str().unwrap(),
+        "--strict",
+    ]);
+    assert_code(&verified, 0, "relative out verifies");
+}
+
+fn stage_timeout_recipe(scratch: &Scratch, run: &str, timeout: &str) -> PathBuf {
+    let repo = scratch.path().join("repo");
+    init_repo(&repo);
+    let recipe = [
+        "version = 1",
+        "timeout = \"30s\"",
+        "max_jobs = 2",
+        "",
+        "[[job]]",
+        "name = \"test\"",
+        "os = \"linux\"",
+        "[[job.step]]",
+        "name = \"unit\"",
+        format!("run = \"{run}\"").as_str(),
+        format!("timeout = \"{timeout}\"").as_str(),
+        "",
+    ]
+    .join("\n");
+    let (sha, _) = commit_file(&repo, ".agent-ci.toml", &recipe, "chore: recipe");
+    let req = scratch.path().join("req");
+    assert_code(&stage_request(&repo, &sha, &req), 0, "request");
+    req
+}
+
+#[test]
+fn watchdog_sleep_leaves_the_runner_pipes_closed() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    let scratch = Scratch::new();
+    let req = stage_timeout_recipe(&scratch, "echo ok", "30s");
+    let script = req.join("ci-run.sh");
+    let text = fs::read_to_string(&script).unwrap();
+    assert!(text.contains("exec >/dev/null 2>&1 </dev/null"), "{text}");
+
+    let stubs = scratch.path().join("stubs");
+    fs::create_dir_all(&stubs).unwrap();
+    write_exec(&stubs.join("pkill"), "#!/bin/sh\nexit 0\n");
+    let path = format!(
+        "{}:{}",
+        stubs.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    for shell in ["/bin/dash", "/bin/bash"] {
+        let out = scratch.path().join(shell.rsplit('/').next().unwrap());
+        let script = script.clone();
+        let path = path.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let ran = Command::new(shell)
+                .arg(&script)
+                .arg(&out)
+                .env("PATH", path)
+                .output();
+            let _ = tx.send(ran.map(|o| o.status.success()));
+        });
+        let done = rx.recv_timeout(std::time::Duration::from_secs(15));
+        assert_eq!(
+            done.ok().and_then(Result::ok),
+            Some(true),
+            "{shell} did not finish: a watchdog sleep keeps its pipes open"
+        );
+    }
+}
+
+#[test]
+fn runner_stops_and_reports_a_timed_out_step() {
+    let scratch = Scratch::new();
+    let req = stage_timeout_recipe(&scratch, "sleep 25", "1s");
+    for shell in ["/bin/dash", "/bin/bash"] {
+        let out = scratch.path().join(shell.rsplit('/').next().unwrap());
+        let started = std::time::Instant::now();
+        let ran = Command::new(shell)
+            .arg(req.join("ci-run.sh"))
+            .arg(&out)
+            .output()
+            .unwrap();
+        assert!(
+            ran.status.success(),
+            "{shell} {}",
+            String::from_utf8_lossy(&ran.stderr)
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "{shell} did not stop the timed out step"
+        );
+        let report = fs::read_to_string(out.join("report.json")).unwrap();
+        assert!(
+            report.contains("\"status\":\"timeout\""),
+            "{shell} {report}"
+        );
+        assert!(
+            report.contains("\"overall\": \"ERROR\""),
+            "{shell} {report}"
+        );
+    }
+}
+
+#[test]
+fn verify_caps_a_twenty_thousand_deep_array_inside_a_report() {
+    let scratch = Scratch::new();
+    let (repo, req, out, _sha, _tree) = good_report(scratch.path(), "deep");
+    let deep = format!("{}{}", "[".repeat(20_000), "]".repeat(20_000));
+    patch_report(&out, |text| {
+        text.replacen("{\n", &format!("{{\n\"extra\": {deep},\n"), 1)
+    });
+    let args = [
+        "report",
+        "verify",
+        out.to_str().unwrap(),
+        "--request",
+        req.to_str().unwrap(),
+        "--repo",
+        repo.to_str().unwrap(),
+    ];
+    let plain = kitline(&args);
+    assert_code(&plain, 2, "verify deep array");
+    let text = combined(&plain);
+    assert!(text.contains("nesting deeper than 128"), "{text}");
+    let mut json_args = args.to_vec();
+    json_args.push("--json");
+    let json = kitline(&json_args);
+    assert_code(&json, 2, "verify --json deep array");
+    assert!(json.stdout.is_empty(), "verify --json wrote an object");
+}
+
+#[test]
+fn publish_json_and_stderr_scrub_duplicate_surrogate_and_deep_responses() {
+    let scratch = Scratch::new();
+    let (repo, req, out, _sha, _tree) = good_report(scratch.path(), "scrub-r2");
+    let run = |stub: &Path, extra: &[&str], var: Option<(&str, &str)>| -> Output {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_kitline"));
+        cmd.args([
+            "report",
+            "publish",
+            out.to_str().unwrap(),
+            "--repo",
+            "HaoZeke/demo",
+            "--request",
+            req.to_str().unwrap(),
+            "--repo-dir",
+            repo.to_str().unwrap(),
+            "--status",
+            "--json",
+            "--gh-bin",
+            stub.to_str().unwrap(),
+        ]);
+        cmd.args(extra);
+        if let Some((key, val)) = var {
+            cmd.env(key, val);
+        }
+        cmd.output().unwrap()
+    };
+    let needle = "1234567890abcdef1234";
+
+    let dup = json_stub(
+        scratch.path(),
+        "gh-dup.sh",
+        concat!(
+            "#!/bin/sh\ncat >/dev/null\n",
+            "printf '%s\\n' '{\"id\":\"\\u0067hp_1234567890abcdef1234\",\"id\":\"ok\"}'\n",
+        ),
+    );
+    let refused = run(&dup, &[], None);
+    assert_code(&refused, 6, "duplicate key escaped token");
+    assert!(refused.stdout.is_empty(), "duplicate key echoed stdout");
+    assert_secret_hidden(&refused, needle, "duplicate key escaped token");
+    let err = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        err.contains("redaction refused output: matched ghp_"),
+        "{err}"
+    );
+
+    let surr = json_stub(
+        scratch.path(),
+        "gh-surr.sh",
+        concat!(
+            "#!/bin/sh\ncat >/dev/null\n",
+            "printf '%s\\n' ",
+            "'{\"note\":\"\\uD83D\\uDE00\",\"id\":\"\\u0067hp_1234567890abcdef1234\"}'\n",
+        ),
+    );
+    let refused = run(&surr, &[], None);
+    assert_code(&refused, 6, "surrogate pair alongside escaped token");
+    assert!(refused.stdout.is_empty(), "surrogate pair echoed stdout");
+    assert_secret_hidden(&refused, needle, "surrogate pair escaped token");
+
+    let deep_body = format!(
+        "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' \
+         '{open}{{\"id\":\"\\u0067hp_{needle}\"}}{close}'\n",
+        open = "[".repeat(200),
+        needle = needle,
+        close = "]".repeat(200),
+    );
+    let deep = json_stub(scratch.path(), "gh-deep.sh", &deep_body);
+    let refused = run(&deep, &[], None);
+    assert_code(&refused, 6, "200-deep array escaped token");
+    assert!(refused.stdout.is_empty(), "deep array echoed stdout");
+    assert_secret_hidden(&refused, needle, "deep array escaped token");
+
+    let broken = json_stub(
+        scratch.path(),
+        "gh-broken.sh",
+        "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{\"id\":\"unterminated'\n",
+    );
+    let refused = run(&broken, &[], None);
+    assert_code(&refused, 6, "unscannable response fails closed");
+    assert!(refused.stdout.is_empty(), "unscannable echoed stdout");
+
+    let surr_env = json_stub(
+        scratch.path(),
+        "gh-surr-env.sh",
+        concat!(
+            "#!/bin/sh\ncat >/dev/null\n",
+            "printf '%s\\n' ",
+            "'{\"note\":\"\\uD83D\\uDE00\",\"id\":\"\\u0070lain-secret-xyz-99\"}'\n",
+        ),
+    );
+    let refused = run(
+        &surr_env,
+        &["--redact-env", "KITFU_R2_SECRET"],
+        Some(("KITFU_R2_SECRET", "plain-secret-xyz-99")),
+    );
+    assert_code(&refused, 6, "escaped redact-env in surrogate response");
+    assert!(refused.stdout.is_empty(), "surrogate redact-env stdout");
+    assert_secret_hidden(&refused, "plain-secret-xyz-99", "surrogate redact-env");
+
+    let fail_stderr = json_stub(
+        scratch.path(),
+        "gh-fail-esc.sh",
+        concat!(
+            "#!/bin/sh\ncat >/dev/null\n",
+            "printf '%s\\n' '{\"id\":\"\\u0067hp_1234567890abcdef1234\"}' >&2\nexit 1\n",
+        ),
+    );
+    let failed = run(&fail_stderr, &[], None);
+    assert_code(&failed, 5, "failing gh with escaped token on stderr");
+    assert!(failed.stdout.is_empty(), "failing gh wrote stdout");
+    assert_secret_hidden(&failed, needle, "failing gh escaped stderr");
+    let err = String::from_utf8_lossy(&failed.stderr);
+    assert!(err.contains("[redacted]"), "{err}");
+}
+
+#[test]
+fn comment_sanitizes_newlines_and_fences_in_branch_and_env_fields() {
+    let scratch = Scratch::new();
+    let repo = scratch.path().join("repo");
+    let (sha, tree) = init_repo_with_recipe(&repo);
+    let req = scratch.path().join("req");
+    assert_code(&stage_request(&repo, &sha, &req), 0, "request");
+    let nonce = nonce_of(&req);
+    let head = banner(&tree, &sha);
+    let log = format!("{head}   ```   \n**BROKENFENCE**\n");
+    let out = scratch.path().join("out");
+    write_report(&ReportSpec {
+        out: &out,
+        req: &req,
+        repo: "HaoZeke/demo",
+        sha: &sha,
+        tree: &tree,
+        nonce: &nonce,
+        overall: "FAIL",
+        infra: false,
+        log_body: &log,
+        tamper_log_sha: false,
+        tail_lines: None,
+    });
+    patch_report(&out, |text| {
+        text.replace(
+            "\"branch\": \"develop\"",
+            "\"branch\": \"dev\\n```\\nextra\"",
+        )
+        .replace(
+            "\"os\": \"Ubuntu 24.04\"",
+            "\"os\": \"Ubuntu 24.04\\n~~~\\n\"",
+        )
+    });
+    let dry = kitline(&[
+        "report",
+        "publish",
+        out.to_str().unwrap(),
+        "--repo",
+        "HaoZeke/demo",
+        "--request",
+        req.to_str().unwrap(),
+        "--comment",
+        "--dry-run",
+    ]);
+    assert_code(&dry, 0, "comment dry-run with hostile branch and env");
+    let plan = String::from_utf8_lossy(&dry.stdout).into_owned();
+    assert!(!plan.contains("```"), "fence leaked into comment: {plan}");
+    assert!(
+        !plan.contains("~~~"),
+        "tilde fence leaked into comment: {plan}"
+    );
+    assert!(
+        !plan.contains("**BROKENFENCE**"),
+        "log content leaked into comment: {plan}"
+    );
+    assert!(plan.contains("HaoZeke/demo@dev"), "{plan}");
+}
+
+#[test]
+fn runner_timeout_stops_grandchildren_and_keeps_sha256sums_valid() {
+    for shell in ["/bin/dash", "/bin/bash"] {
+        let scratch = Scratch::new();
+        let repo = scratch.path().join("repo");
+        init_repo(&repo);
+        let pidfile = scratch.path().join("hang.pid");
+        let pid_lit = pidfile.display().to_string().replace('\'', "'\\''");
+        let hang = format!(
+            "trap '' TERM\nprintf '%s\\n' \"$$\" > '{pid_lit}'\nsleep 45\nprintf LEAKED >&2\n"
+        );
+        let recipe = [
+            "version = 1",
+            "timeout = \"30s\"",
+            "max_jobs = 2",
+            "",
+            "[[job]]",
+            "name = \"test\"",
+            "os = \"linux\"",
+            "[[job.step]]",
+            "name = \"unit\"",
+            "run = \"sh hang.sh\"",
+            "timeout = \"1s\"",
+            "",
+        ]
+        .join("\n");
+        commit_file(&repo, "hang.sh", &hang, "chore: hang script");
+        let (sha, _) = commit_file(&repo, ".agent-ci.toml", &recipe, "chore: recipe");
+        let req = scratch.path().join("req");
+        assert_code(&stage_request(&repo, &sha, &req), 0, "request");
+        let out = scratch.path().join("out");
+        let started = std::time::Instant::now();
+        let ran = Command::new(shell)
+            .arg(req.join("ci-run.sh"))
+            .arg(&out)
+            .output()
+            .unwrap();
+        assert!(
+            ran.status.success(),
+            "{shell} {}",
+            String::from_utf8_lossy(&ran.stderr)
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "{shell} did not return after the timeout"
+        );
+        let pid = fs::read_to_string(&pidfile).unwrap_or_default();
+        let pid = pid.trim();
+        assert!(!pid.is_empty(), "{shell} hang.sh did not record its pid");
+        let alive = Command::new("kill")
+            .args(["-0", pid])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(
+            !alive.success(),
+            "{shell} left pid {pid} running after timeout"
+        );
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let log = fs::read_to_string(out.join("logs/test-unit.log")).unwrap();
+        assert!(
+            !log.contains("LEAKED"),
+            "{shell} grandchild wrote after timeout: {log}"
+        );
+        let verified = kitline(&[
+            "report",
+            "verify",
+            out.to_str().unwrap(),
+            "--request",
+            req.to_str().unwrap(),
+            "--repo",
+            repo.to_str().unwrap(),
+        ]);
+        assert_code(&verified, 4, shell);
+    }
+}
+
+#[test]
+fn publish_pending_rejects_strict_with_exit_two() {
+    let scratch = Scratch::new();
+    let (_repo, req, _out, sha, _tree) = good_report(scratch.path(), "pending-strict");
+    let without_req = kitline(&[
+        "report",
+        "publish",
+        "--pending",
+        "--sha",
+        &sha,
+        "--repo",
+        "HaoZeke/demo",
+        "--strict",
+        "--dry-run",
+    ]);
+    assert_code(&without_req, 2, "pending --strict without request");
+    assert!(without_req.stdout.is_empty(), "pending --strict wrote plan");
+    let text = combined(&without_req);
+    assert!(
+        text.contains("--strict") && text.contains("--pending"),
+        "{text}"
+    );
+
+    let with_req = kitline(&[
+        "report",
+        "publish",
+        "--pending",
+        "--sha",
+        &sha,
+        "--repo",
+        "HaoZeke/demo",
+        "--request",
+        req.to_str().unwrap(),
+        "--strict",
+        "--dry-run",
+    ]);
+    assert_code(&with_req, 2, "pending --strict with request");
+    assert!(with_req.stdout.is_empty(), "pending --strict wrote plan");
+
+    let help = kitline(&["--help"]);
+    assert_code(&help, 0, "top-level help");
+    let help_text = String::from_utf8_lossy(&help.stdout);
+    assert!(
+        help_text.contains("[--strict] [--dry-run] [--json]"),
+        "{help_text}"
+    );
+}
+
+#[test]
+fn publish_commits_scrubbed_logs_to_logs_repo_and_links_only() {
+    let scratch = Scratch::new();
+    let repo = scratch.path().join("repo");
+    let (sha, tree) = init_repo_with_recipe(&repo);
+    let req = scratch.path().join("req");
+    assert_code(&stage_request(&repo, &sha, &req), 0, "request");
+    let nonce = nonce_of(&req);
+    let head = banner(&tree, &sha);
+    let log = format!("{head}PRIVATE_STEP_LOG_LINE\necho \"hello\n```\nrun ok\n");
+    let out = scratch.path().join("out");
+    write_report(&ReportSpec {
+        out: &out,
+        req: &req,
+        repo: "HaoZeke/demo",
+        sha: &sha,
+        tree: &tree,
+        nonce: &nonce,
+        overall: "FAIL",
+        infra: false,
+        log_body: &log,
+        tamper_log_sha: false,
+        tail_lines: None,
+    });
+
+    // 1. --dry-run shows planned PUT with content_bytes and content_sha256, not content
+    let dry = kitline(&[
+        "report",
+        "publish",
+        out.to_str().unwrap(),
+        "--repo",
+        "HaoZeke/demo",
+        "--request",
+        req.to_str().unwrap(),
+        "--logs-repo",
+        "HaoZeke/agent-ci-logs",
+        "--status",
+        "--comment",
+        "--dry-run",
+    ]);
+    assert_code(&dry, 0, "logs-repo dry-run");
+    let plan = String::from_utf8_lossy(&dry.stdout);
+    let want_path = format!("HaoZeke/demo/{sha}.md");
+    let want_url = format!("https://github.com/HaoZeke/agent-ci-logs/blob/HEAD/{want_path}");
+    assert!(
+        plan.contains(&format!(
+            "/repos/HaoZeke/agent-ci-logs/contents/{want_path}"
+        )),
+        "{plan}"
+    );
+    assert!(plan.contains("\"method\":\"PUT\""), "{plan}");
+    assert!(plan.contains("\"content_bytes\":"), "{plan}");
+    assert!(plan.contains("\"content_sha256\":"), "{plan}");
+    assert!(
+        !plan.contains("\"content\":"),
+        "dry-run leaked content: {plan}"
+    );
+    assert!(
+        !plan.contains("PRIVATE_STEP_LOG_LINE"),
+        "log leaked: {plan}"
+    );
+    assert!(plan.contains(&want_url), "{plan}");
+
+    // 2. Live run (new file: GET 404 -> PUT without sha, status & comment link to html_url)
+    let log_dir = scratch.path().join("gh-capture");
+    fs::create_dir_all(&log_dir).unwrap();
+    let stub = scratch.path().join("gh-logs.sh");
+    let existing_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let stub_body = format!(
+        concat!(
+            "#!/bin/sh\n",
+            "mode_file=\"{dir}/mode\"\n",
+            "calls_file=\"{dir}/calls.txt\"\n",
+            "body_file=\"{dir}/put-body.json\"\n",
+            "printf '%s\\n' \"$*\" >> \"$calls_file\"\n",
+            "if [ \"$2\" = \"-X\" ] && [ \"$3\" = \"GET\" ]; then\n",
+            "  if [ -f \"$mode_file\" ]; then\n",
+            "    printf '{{\"sha\":\"{es}\"}}\\n'\n",
+            "    exit 0\n",
+            "  fi\n",
+            "  printf 'HTTP 404 Not Found\\n' >&2\n",
+            "  exit 1\n",
+            "fi\n",
+            "if [ \"$2\" = \"-X\" ] && [ \"$3\" = \"PUT\" ]; then\n",
+            "  cat > \"$body_file\"\n",
+            "  printf '{{\"content\":{{\"html_url\":\"{url}\"}}}}\\n'\n",
+            "  exit 0\n",
+            "fi\n",
+            "cat >> \"{dir}/follow-bodies.txt\"\n",
+            "printf '\\n' >> \"{dir}/follow-bodies.txt\"\n",
+            "printf '{{\"id\":1}}\\n'\n",
+        ),
+        dir = log_dir.display(),
+        es = existing_sha,
+        url = want_url,
+    );
+    write_exec(&stub, &stub_body);
+
+    let live = kitline(&[
+        "report",
+        "publish",
+        out.to_str().unwrap(),
+        "--repo",
+        "HaoZeke/demo",
+        "--request",
+        req.to_str().unwrap(),
+        "--logs-repo",
+        "HaoZeke/agent-ci-logs",
+        "--status",
+        "--comment",
+        "--gh-bin",
+        stub.to_str().unwrap(),
+    ]);
+    assert_code(&live, 0, "live logs-repo publish");
+    let calls = fs::read_to_string(log_dir.join("calls.txt")).unwrap();
+    assert!(
+        calls.contains(&format!(
+            "-X PUT /repos/HaoZeke/agent-ci-logs/contents/{want_path}"
+        )),
+        "{calls}"
+    );
+    let put_body = fs::read_to_string(log_dir.join("put-body.json")).unwrap();
+    assert!(put_body.contains("\"content\":\""), "{put_body}");
+    assert!(
+        !put_body.contains("\"sha\":"),
+        "new file included sha: {put_body}"
+    );
+    let follow = fs::read_to_string(log_dir.join("follow-bodies.txt")).unwrap();
+    assert!(follow.contains(&want_url), "{follow}");
+    assert!(
+        !follow.contains("PRIVATE_STEP_LOG_LINE"),
+        "log leaked: {follow}"
+    );
+
+    // 3. Existing-file case (GET returns existing blob sha -> PUT includes sha)
+    fs::write(log_dir.join("mode"), "exists").unwrap();
+    let update = Command::new(env!("CARGO_BIN_EXE_kitline"))
+        .env("KITLINE_REPORT_LOGS_REPO", "HaoZeke/agent-ci-logs")
+        .args([
+            "report",
+            "publish",
+            out.to_str().unwrap(),
+            "--repo",
+            "HaoZeke/demo",
+            "--request",
+            req.to_str().unwrap(),
+            "--status",
+            "--gh-bin",
+            stub.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_code(&update, 0, "existing file update via env var");
+    let put_body2 = fs::read_to_string(log_dir.join("put-body.json")).unwrap();
+    assert!(
+        put_body2.contains(&format!("\"sha\":\"{existing_sha}\"")),
+        "update missing blob sha: {put_body2}"
+    );
+
+    // 4. Secret in log refuses publish with exit 6 and makes NO PUT call
+    let tok_calls = scratch.path().join("tok-calls.txt");
+    let tok_stub = scratch.path().join("gh-tok.sh");
+    write_exec(
+        &tok_stub,
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\nexit 0\n",
+            tok_calls.display()
+        ),
+    );
+    let out_tok = scratch.path().join("out-tok");
+    let log_tok = format!("{head}leaked ghp_1234567890abcdef1234\n");
+    write_report(&ReportSpec {
+        out: &out_tok,
+        req: &req,
+        repo: "HaoZeke/demo",
+        sha: &sha,
+        tree: &tree,
+        nonce: &nonce,
+        overall: "FAIL",
+        infra: false,
+        log_body: &log_tok,
+        tamper_log_sha: false,
+        tail_lines: None,
+    });
+    let refused = kitline(&[
+        "report",
+        "publish",
+        out_tok.to_str().unwrap(),
+        "--repo",
+        "HaoZeke/demo",
+        "--request",
+        req.to_str().unwrap(),
+        "--logs-repo",
+        "HaoZeke/agent-ci-logs",
+        "--status",
+        "--gh-bin",
+        tok_stub.to_str().unwrap(),
+    ]);
+    assert_code(&refused, 6, "secret in log refuses PUT");
+    assert!(refused.stdout.is_empty(), "refusal wrote stdout");
+    assert!(!tok_calls.exists(), "gh was called despite secret in log");
+
+    // 5. Invalid --logs-repo rejected before any gh call
+    let bad_lr = kitline(&[
+        "report",
+        "publish",
+        out.to_str().unwrap(),
+        "--repo",
+        "HaoZeke/demo",
+        "--request",
+        req.to_str().unwrap(),
+        "--logs-repo",
+        "../bad",
+        "--status",
+        "--gh-bin",
+        tok_stub.to_str().unwrap(),
+    ]);
+    assert_code(&bad_lr, 1, "invalid logs-repo");
+    let bad_err = String::from_utf8_lossy(&bad_lr.stderr);
+    assert!(
+        bad_err.contains("--logs-repo (or KITLINE_REPORT_LOGS_REPO) must be OWNER/NAME"),
+        "{bad_err}"
+    );
+    assert!(!bad_err.contains("--repo must"), "{bad_err}");
+    assert!(!tok_calls.exists(), "gh called with invalid logs-repo");
+}
+
+#[test]
+fn publish_uses_logs_repo_from_recipe_toml() {
+    let scratch = Scratch::new();
+    let (repo, req, out, sha, _tree) = good_report(scratch.path(), "recipe-logs");
+    let recipe_path = req.join("recipe.toml");
+    let mut recipe = fs::read_to_string(&recipe_path).unwrap();
+    recipe.insert_str(0, "logs_repo = \"HaoZeke/agent-ci-logs\"\n");
+    fs::write(&recipe_path, recipe).unwrap();
+    let dry = kitline(&[
+        "report",
+        "publish",
+        out.to_str().unwrap(),
+        "--repo",
+        "HaoZeke/demo",
+        "--request",
+        req.to_str().unwrap(),
+        "--repo-dir",
+        repo.to_str().unwrap(),
+        "--dry-run",
+    ]);
+    assert_code(&dry, 0, "recipe logs_repo dry-run");
+    let plan = String::from_utf8_lossy(&dry.stdout);
+    let want = format!("/repos/HaoZeke/agent-ci-logs/contents/HaoZeke/demo/{sha}.md");
+    assert!(plan.contains(&want), "{plan}");
+    assert!(plan.contains("\"content_bytes\":"), "{plan}");
+    assert!(plan.contains("\"content_sha256\":"), "{plan}");
+    assert!(!plan.contains("\"content\":"), "{plan}");
+}
+
+fn publish_dry_run(dirs: (&Path, &Path, &Path), extra: &[&str], logs_var: Option<&str>) -> Output {
+    let (out, req, repo) = dirs;
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_kitline"));
+    cmd.env_remove("KITLINE_REPORT_LOGS_REPO");
+    if let Some(value) = logs_var {
+        cmd.env("KITLINE_REPORT_LOGS_REPO", value);
+    }
+    cmd.args(["report", "publish"])
+        .arg(out)
+        .args(["--repo", "HaoZeke/demo", "--request"])
+        .arg(req)
+        .arg("--repo-dir")
+        .arg(repo)
+        .arg("--dry-run")
+        .args(extra)
+        .output()
+        .unwrap()
+}
+
+fn assert_slug_error(out: &Output, code: i32, want: &str, what: &str) {
+    assert_code(out, code, what);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains(want), "{what}: {err}");
+    assert!(out.stdout.is_empty(), "{what} wrote stdout");
+}
+
+#[test]
+fn bad_logs_repo_errors_name_the_flag_variable_or_recipe_key() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    let scratch = Scratch::new();
+    let (repo, req, out, _sha, _tree) = good_report(scratch.path(), "bad-logs-repo");
+    let dirs = (out.as_path(), req.as_path(), repo.as_path());
+    let flag_msg = "--logs-repo (or KITLINE_REPORT_LOGS_REPO) must be OWNER/NAME";
+    for bad in ["../bad", "not-a-slug", "owner/a/b", "owner/name "] {
+        let flagged = publish_dry_run(dirs, &["--logs-repo", bad], None);
+        assert_slug_error(&flagged, 1, flag_msg, bad);
+        let err = String::from_utf8_lossy(&flagged.stderr);
+        assert!(!err.contains("--repo must"), "{bad}: {err}");
+        let via_var = publish_dry_run(dirs, &[], Some(bad));
+        assert_slug_error(&via_var, 1, flag_msg, bad);
+        let err = String::from_utf8_lossy(&via_var.stderr);
+        assert!(!err.contains("--repo must"), "{bad}: {err}");
+    }
+
+    let bad_repo = kitline(&[
+        "report",
+        "publish",
+        out.to_str().unwrap(),
+        "--repo",
+        "not-a-slug",
+        "--request",
+        req.to_str().unwrap(),
+        "--logs-repo",
+        "HaoZeke/agent-ci-logs",
+        "--dry-run",
+    ]);
+    assert_slug_error(&bad_repo, 1, "--repo must be OWNER/NAME", "bad --repo");
+    let err = String::from_utf8_lossy(&bad_repo.stderr);
+    assert!(!err.contains("--logs-repo"), "{err}");
+
+    let recipe_path = req.join("recipe.toml");
+    let mut recipe = fs::read_to_string(&recipe_path).unwrap();
+    recipe.insert_str(0, "logs_repo = \"../bad\"\n");
+    fs::write(&recipe_path, recipe).unwrap();
+    let from_recipe = publish_dry_run(dirs, &[], None);
+    assert_slug_error(
+        &from_recipe,
+        2,
+        "logs_repo in recipe.toml must be OWNER/NAME",
+        "bad recipe logs_repo",
+    );
+    let overridden = publish_dry_run(dirs, &["--logs-repo", "HaoZeke/agent-ci-logs"], None);
+    assert_code(&overridden, 0, "flag overrides a bad recipe key");
+}
+
+#[test]
+fn publish_help_does_not_print_the_logs_repo_variable() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    let marker = "HaoZeke/logs-marker-not-for-help";
+    let out = Command::new(env!("CARGO_BIN_EXE_kitline"))
+        .env("KITLINE_REPORT_LOGS_REPO", marker)
+        .args(["report", "publish", "--help"])
+        .output()
+        .unwrap();
+    assert_code(&out, 0, "publish help");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("--logs-repo"), "{text}");
+    assert!(text.contains("KITLINE_REPORT_LOGS_REPO"), "{text}");
+    assert!(
+        !text.contains(marker),
+        "help printed the variable value: {text}"
+    );
+    let top = kitline(&["--help"]);
+    assert_code(&top, 0, "top-level help");
+    let top_text = String::from_utf8_lossy(&top.stdout);
+    assert!(top_text.contains("private logs repository"), "{top_text}");
+}
+
+/// PATH of every current executable except the session launchers, so the
+/// runner has to fall back to a plain `sh -c` for a timed step.
+fn path_without(dir: &Path, deny: &[&str]) -> String {
+    let path = std::env::var("PATH").unwrap_or_default();
+    let mut seen = std::collections::BTreeSet::new();
+    for entry in std::env::split_paths(&path) {
+        let rd = match fs::read_dir(&entry) {
+            Ok(rd) => rd,
+            Err(_) => continue,
+        };
+        for item in rd.flatten() {
+            let name = item.file_name();
+            let name = name.to_string_lossy();
+            let kind = match item.file_type() {
+                Ok(kind) => kind,
+                Err(_) => continue,
+            };
+            if kind.is_dir()
+                || deny.iter().any(|den| *den == name)
+                || !seen.insert(name.to_string())
+            {
+                continue;
+            }
+            let dest = dir.join(name.as_ref());
+            let _ = std::os::unix::fs::symlink(item.path(), dest);
+        }
+    }
+    dir.display().to_string()
+}
+
+/// Runs one timed step under dash and bash and checks that no survivor
+/// appends to the hashed log. `@LOG@` is the log path inside the output.
+fn assert_timeout_leaves_no_writer(script: &str, hide_session_tools: bool) {
+    for shell in ["/bin/dash", "/bin/bash"] {
+        let scratch = Scratch::new();
+        let repo = scratch.path().join("repo");
+        init_repo(&repo);
+        let out = scratch.path().join("out");
+        let log = out.join("logs/test-unit.log");
+        let log_lit = log.display().to_string().replace('\'', "'\\''");
+        commit_file(
+            &repo,
+            "hang.sh",
+            &script.replace("@LOG@", &log_lit),
+            "chore: hang script",
+        );
+        let recipe = [
+            "version = 1",
+            "timeout = \"30s\"",
+            "max_jobs = 2",
+            "",
+            "[[job]]",
+            "name = \"test\"",
+            "os = \"linux\"",
+            "[[job.step]]",
+            "name = \"unit\"",
+            "run = \"sh hang.sh\"",
+            "timeout = \"1s\"",
+            "",
+        ]
+        .join("\n");
+        let (sha, _) = commit_file(&repo, ".agent-ci.toml", &recipe, "chore: recipe");
+        let req = scratch.path().join("req");
+        assert_code(&stage_request(&repo, &sha, &req), 0, "request");
+        let mut cmd = Command::new(shell);
+        cmd.arg(req.join("ci-run.sh")).arg(&out);
+        if hide_session_tools {
+            let bin = scratch.path().join("bin");
+            fs::create_dir_all(&bin).unwrap();
+            let path = path_without(&bin, &["setsid", "perl"]);
+            let probe = Command::new(shell)
+                .arg("-c")
+                .arg("command -v setsid >/dev/null || command -v perl >/dev/null")
+                .env("PATH", &path)
+                .status()
+                .unwrap();
+            assert!(!probe.success(), "{shell} can still launch a session");
+            cmd.env("PATH", &path);
+        }
+        let started = std::time::Instant::now();
+        let ran = cmd.output().unwrap();
+        assert!(
+            ran.status.success(),
+            "{shell} {}\n{}",
+            String::from_utf8_lossy(&ran.stderr),
+            String::from_utf8_lossy(&ran.stdout)
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "{shell} did not return after the timeout"
+        );
+        std::thread::sleep(std::time::Duration::from_secs(4));
+        let text = fs::read_to_string(&log).unwrap();
+        assert!(
+            !text.contains("LEAKED"),
+            "{shell} wrote after timeout: {text}"
+        );
+        let verified = kitline(&[
+            "report",
+            "verify",
+            out.to_str().unwrap(),
+            "--request",
+            req.to_str().unwrap(),
+            "--repo",
+            repo.to_str().unwrap(),
+        ]);
+        assert_code(&verified, 4, shell);
+    }
+}
+
+#[test]
+fn timeout_ignoring_parent_cannot_background_a_writer_after_its_child_dies() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    assert_timeout_leaves_no_writer(
+        "trap '' TERM\n\
+         (trap - TERM; sleep 45)\n\
+         (trap '' TERM HUP; sleep 3; printf LEAKED >> '@LOG@') &\n",
+        false,
+    );
+}
+
+#[test]
+fn timeout_term_handler_cannot_fork_a_writer_above_a_running_child() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    assert_timeout_leaves_no_writer(
+        "writer() { trap '' TERM HUP; sleep 3; printf LEAKED >> '@LOG@'; }\n\
+         on_term() { writer & exit 0; }\n\
+         trap on_term TERM\n\
+         sleep 45 &\n\
+         wait\n",
+        false,
+    );
+}
+
+#[test]
+fn timeout_leaf_term_handler_writer_is_killed_with_the_group() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    assert_timeout_leaves_no_writer(
+        "writer() { trap '' TERM HUP; sleep 3; printf LEAKED >> '@LOG@'; }\n\
+         on_term() { writer & exit 0; }\n\
+         trap on_term TERM\n\
+         while :; do :; done\n",
+        false,
+    );
+}
+
+#[test]
+fn timeout_leaf_term_handler_setpgid_writer_is_killed_with_session() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    assert_timeout_leaves_no_writer(
+        "ready=\"$PWD/pgid-ready\"\n\
+         on_term() {\n\
+           perl -e '\n\
+             use POSIX ();\n\
+             POSIX::setpgid(0, 0) or die $!;\n\
+             $SIG{TERM} = \"IGNORE\";\n\
+             $SIG{HUP} = \"IGNORE\";\n\
+             open my $r, \">\", $ARGV[1] or die $!;\n\
+             close $r;\n\
+             sleep 3;\n\
+             open my $fh, \">>\", $ARGV[0] or die $!;\n\
+             print $fh \"LEAKED\\n\";\n\
+           ' '@LOG@' \"$ready\" &\n\
+           i=0\n\
+           while [ ! -f \"$ready\" ] && [ \"$i\" -lt 50 ]; do\n\
+             sleep 0.01\n\
+             i=$((i + 1))\n\
+           done\n\
+           exit 0\n\
+         }\n\
+         trap on_term TERM\n\
+         while :; do :; done\n",
+        false,
+    );
+}
+
+#[test]
+fn timeout_ignoring_parent_is_stopped_without_setsid_or_perl() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    assert_timeout_leaves_no_writer(
+        "trap '' TERM\n\
+         (trap - TERM; sleep 45)\n\
+         (trap '' TERM HUP; sleep 3; printf LEAKED >> '@LOG@') &\n",
+        true,
+    );
+}
+
+#[test]
+fn publish_pending_refuses_bad_logs_repo_before_calling_gh() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    let scratch = Scratch::new();
+    let (_repo, req, _out, sha, _tree) = good_report(scratch.path(), "pending-bad-logs-repo");
+    let called = scratch.path().join("gh-called");
+    let stub = scratch.path().join("gh-stub.sh");
+    let script = format!(
+        "#!/bin/sh\nprintf called > '{}'\nprintf '{{\"id\":1}}\\n'\n",
+        called.display()
+    );
+    write_exec(&stub, &script);
+
+    let flag_msg = "--logs-repo (or KITLINE_REPORT_LOGS_REPO) must be OWNER/NAME";
+    let run_pending = |extra: &[&str], logs_var: Option<&str>| -> Output {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_kitline"));
+        cmd.env_remove("KITLINE_REPORT_LOGS_REPO");
+        if let Some(value) = logs_var {
+            cmd.env("KITLINE_REPORT_LOGS_REPO", value);
+        }
+        cmd.args([
+            "report",
+            "publish",
+            "--pending",
+            "--sha",
+            &sha,
+            "--repo",
+            "HaoZeke/demo",
+            "--gh-bin",
+            stub.to_str().unwrap(),
+        ])
+        .args(extra)
+        .output()
+        .unwrap()
+    };
+
+    for bad in ["../bad", "not-a-slug", "owner/a/b", "owner/name "] {
+        let flagged = run_pending(&["--logs-repo", bad], None);
+        assert_slug_error(&flagged, 1, flag_msg, bad);
+        let err = String::from_utf8_lossy(&flagged.stderr);
+        assert!(!err.contains("--repo must"), "{bad}: {err}");
+        assert!(!called.exists(), "gh stub was called for --logs-repo {bad}");
+
+        let via_var = run_pending(&[], Some(bad));
+        assert_slug_error(&via_var, 1, flag_msg, bad);
+        let err = String::from_utf8_lossy(&via_var.stderr);
+        assert!(!err.contains("--repo must"), "{bad}: {err}");
+        assert!(!called.exists(), "gh stub was called for env {bad}");
+    }
+
+    let recipe_path = req.join("recipe.toml");
+    let mut recipe = fs::read_to_string(&recipe_path).unwrap();
+    recipe.insert_str(0, "logs_repo = \"../bad\"\n");
+    fs::write(&recipe_path, recipe).unwrap();
+
+    let from_recipe = run_pending(&["--request", req.to_str().unwrap()], None);
+    assert_slug_error(
+        &from_recipe,
+        2,
+        "logs_repo in recipe.toml must be OWNER/NAME",
+        "pending bad recipe logs_repo",
+    );
+    assert!(!called.exists(), "gh stub was called for bad recipe key");
+
+    let overridden = run_pending(
+        &[
+            "--request",
+            req.to_str().unwrap(),
+            "--logs-repo",
+            "HaoZeke/agent-ci-logs",
+            "--dry-run",
+        ],
+        None,
+    );
+    assert_code(&overridden, 0, "pending flag overrides a bad recipe key");
+    assert!(!called.exists(), "gh stub was called during --dry-run");
 }

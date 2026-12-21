@@ -34,9 +34,9 @@ kitline grades a pile of branches, lands them safely, stamps a change, and packs
       [--kit KITDIR] [--max-part-mb 50]
   kitline report verify <out-dir> [--request DIR] [--repo PATH] [--json] [--strict]
   kitline report publish <out-dir> --repo OWNER/REPO [--also SHA]...
-      [--status] [--comment] [--gist] [--comment-on fail|always]
+      [--status] [--comment] [--comment-on fail|always] [--logs-repo OWNER/NAME]
       [--prose-gate CMD] [--redact-env NAME]... [--pending]
-      [--request DIR] [--repo-dir PATH] [--dry-run] [--json]
+      [--request DIR] [--repo-dir PATH] [--strict] [--dry-run] [--json]
   kitline --workspace FILE --report FILE --script FILE [--tickets] [--capnp-out FILE]
   kitline --version
 
@@ -62,7 +62,8 @@ stamp prints a message carrying Kitline-Change. track prints that id (or patch-i
 restack replays BASE..TIP onto NEW, keeps each change id, and prints one line per commit.
 A replay is unchanged, replayed, empty, or conflict. Empty means the commit was kept but its tree matches its new parent.
 report resolves a recipe, stages a credential-free request, verifies a kitline.report/1
-directory, and publishes an agent-ci status through gh. It does not read GH_TOKEN.
+directory, and publishes an agent-ci status through gh, optionally committing scrubbed
+logs to a private logs repository. It does not read GH_TOKEN.
 ";
 
 pub fn run() -> i32 {

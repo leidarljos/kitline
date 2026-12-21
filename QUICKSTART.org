@@ -84,8 +84,29 @@ a credential-free request bundle, verifies a =kitline.report/1= output
 directory, and publishes =agent-ci= commit statuses via =gh api=.
 The runner is POSIX =sh=. kitline does not read =GH_TOKEN=; =gh=
 inherits it from the caller. A missing report directory is an I/O
-error. =publish= checks the API path and the comment link before it
+error (exit 1), except that =verify --strict= or =publish --strict=
+without =--request= exits 2 first. =publish= checks the API path and the comment link before it
 posts.
+=verify --strict= and =publish --strict= need =--request= with
+=recipe.toml= and exit 2 without it.
+=publish --pending --strict= exits 2 because pending runs have no
+report to check.
+=ci-run.sh= takes a relative output directory.
+=publish --json= and =--dry-run= scan output raw and across every
+decoded string literal, failing closed on unscannable bodies.
+A secret match exits 6 with empty stdout and a stderr line naming
+only the matched prefix or env label, never the value.
+An invalid logs repository is refused before any API call, including
+under =--pending=, and the error names the flag, variable, or recipe key
+it came from.
+Gist publishing is removed, and comments carry no log content;
+single-line rendered fields are sanitized against newlines and fence
+runs.
+Configure a private logs repository with =--logs-repo OWNER/NAME=,
+=KITLINE_REPORT_LOGS_REPO=, or =logs_repo= in =recipe.toml=.
+Code sets no default (for example, use =HaoZeke/agent-ci-logs=).
+When set, =publish= commits scrubbed step logs there and links
+statuses and comments to that file.
 
 #+begin_src sh
 git init -q -b develop /tmp/agent-ci-demo

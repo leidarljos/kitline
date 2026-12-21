@@ -113,6 +113,7 @@ enum Action {
         #[arg(long)]
         json: bool,
         /// Require one executed step and every recipe step to run, none skipped.
+        /// Needs --request (with recipe.toml).
         #[arg(long)]
         strict: bool,
     },
@@ -136,6 +137,7 @@ enum Action {
         #[arg(long)]
         repo_dir: Option<PathBuf>,
         /// Require one executed step and every recipe step to run, none skipped.
+        /// Needs --request (with recipe.toml); rejected with --pending.
         #[arg(long)]
         strict: bool,
         /// Post the "agent-ci" commit status (enabled by default if no action flag is set).
@@ -144,9 +146,10 @@ enum Action {
         /// Post a commit comment summarizing the report.
         #[arg(long)]
         comment: bool,
-        /// Upload the full report and log tails as a secret gist.
-        #[arg(long)]
-        gist: bool,
+        /// Private OWNER/NAME repo where scrubbed logs are committed
+        /// (or set KITLINE_REPORT_LOGS_REPO, or logs_repo in recipe.toml).
+        #[arg(long, env = "KITLINE_REPORT_LOGS_REPO", hide_env_values = true)]
+        logs_repo: Option<String>,
         /// When to post a commit comment: on non-PASS runs only, or always.
         #[arg(long, value_enum, default_value_t = CommentOn::Fail)]
         comment_on: CommentOn,
@@ -220,7 +223,7 @@ pub fn run_report() -> i32 {
 /// Error text can quote report file names and `SHA256SUMS` paths that no
 /// field scan has seen yet.
 fn scrub_error_msg(msg: &str, env_secrets: &[(String, String)]) -> String {
-    if scan_for_secrets(msg, env_secrets).is_some() {
+    if find_secret_in_response(msg, env_secrets).is_some() {
         scrub_with_env(msg, env_secrets)
     } else {
         msg.to_string()
@@ -286,7 +289,7 @@ fn dispatch(cmd: Action) -> Result<i32, CmdErr> {
             strict,
             status,
             comment,
-            gist,
+            logs_repo,
             comment_on,
             prose_gate,
             redact_env,
@@ -304,7 +307,7 @@ fn dispatch(cmd: Action) -> Result<i32, CmdErr> {
             strict,
             status,
             comment,
-            gist,
+            logs_repo,
             comment_on,
             prose_gate,
             redact_env,
@@ -338,6 +341,8 @@ pub struct Recipe {
     pub skip: Vec<SkipSpec>,
     #[serde(default)]
     pub standards: Option<StandardsSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logs_repo: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -577,6 +582,7 @@ fn autodetect_recipe(repo_dir: &Path, sha: &str) -> Option<Recipe> {
         }],
         skip: Vec::new(),
         standards: None,
+        logs_repo: None,
     })
 }
 
@@ -646,6 +652,7 @@ fn derive_from_workflows(repo_dir: &Path, sha: &str) -> Result<Option<Recipe>, C
         job: Vec::new(),
         skip: Vec::new(),
         standards: None,
+        logs_repo: None,
     };
     for rel in paths {
         if let Some(yaml) = git_show_file(repo_dir, sha, &rel) {
@@ -1078,7 +1085,7 @@ fn step_needs_secret(
     cell: &BTreeMap<String, String>,
 ) -> bool {
     secret_in_step_fields(st, run, with)
-        || reads_secret_env(st, run, merged_env, cell)
+        || reads_secret_env(st, run, with, merged_env, cell)
         || reads_secret_matrix(st, run, cell)
 }
 
@@ -1093,6 +1100,7 @@ fn secret_in_step_fields(st: &WfStep, run: &str, with: &BTreeMap<String, String>
 fn reads_secret_env(
     st: &WfStep,
     run: &str,
+    with: &BTreeMap<String, String>,
     merged_env: &BTreeMap<String, String>,
     cell: &BTreeMap<String, String>,
 ) -> bool {
@@ -1104,8 +1112,18 @@ fn reads_secret_env(
             && (shell_var_used(run, key)
                 || shell_var_used(original, key)
                 || env_expr_used(original, key)
+                || env_expr_in_fields(st, with, key)
                 || st.env.contains_key(key))
     })
+}
+
+/// `${{ env.NAME }}` read by a `with:` input or a step `env:` value.
+fn env_expr_in_fields(st: &WfStep, with: &BTreeMap<String, String>, key: &str) -> bool {
+    st.with
+        .values()
+        .chain(with.values())
+        .chain(st.env.values())
+        .any(|value| env_expr_used(value, key))
 }
 
 fn reads_secret_matrix(st: &WfStep, run: &str, cell: &BTreeMap<String, String>) -> bool {
@@ -2656,6 +2674,7 @@ OUT_DIR=${1:-$PWD/out}
 WORK_DIR=$(mktemp -d)
 trap 'rm -rf "$WORK_DIR"' EXIT
 mkdir -p "$OUT_DIR/logs"
+OUT_DIR=$(CDPATH= cd -- "$OUT_DIR" && pwd)
 "#
 }
 
@@ -2714,7 +2733,142 @@ fn emit_step_call(out: &mut String, job: &JobSpec, step: &StepSpec, fallback: u6
 }
 
 fn include_str_run_step() -> &'static str {
-    r#"run_step() {
+    r#"collect_tree() {
+  (
+    ps -eo pid=,ppid=,pgid=,sid= 2>/dev/null ||
+      ps -eo pid=,ppid=,pgid= 2>/dev/null
+  ) | awk -v root="$1" -v grp="$2" -v me="$$" '
+    { kids[$2] = kids[$2] " " $1; pg[$1] = $3; sid[$1] = $4; ids[NR] = $1 }
+    function walk(p,   a, n, i) {
+      if (p in done) return
+      done[p] = 1
+      n = split(kids[p], a, " ")
+      for (i = 1; i <= n; i++) {
+        if (a[i] != "") walk(a[i])
+      }
+      print p
+    }
+    END {
+      self_pg = pg[me]
+      self_sid = sid[me]
+      walk(root)
+      if (grp != "") {
+        for (j = 1; j <= NR; j++) {
+          id = ids[j]
+          in_pg = (pg[id] == grp && grp != self_pg)
+          in_sid = (sid[id] == grp && grp != self_sid)
+          if (in_pg || in_sid) walk(id)
+        }
+      }
+    }
+  '
+}
+live_pids() {
+  ps -eo pid=,stat= 2>/dev/null | awk -v list="$1" '
+    BEGIN { n = split(list, a, " "); for (i = 1; i <= n; i++) want[a[i]] = 1 }
+    ($1 in want) && $2 !~ /^Z/ { print $1 }
+  '
+}
+leaf_pids() {
+  ps -eo pid=,ppid= 2>/dev/null | awk -v list="$1" '
+    BEGIN { n = split(list, a, " "); for (i = 1; i <= n; i++) want[a[i]] = 1 }
+    ($1 in want) { here[$1] = 1; if ($2 in want) parent[$2] = 1 }
+    END { for (p in here) if (!(p in parent)) print p }
+  '
+}
+st_own() {
+  case "$1" in
+    ""|0|1|$$) return 0 ;;
+  esac
+  return 1
+}
+FROZEN=" "
+freeze_new() {
+  st_fresh=1
+  for st_p in $(collect_tree "$1" "$2"); do
+    if st_own "$st_p"; then
+      continue
+    fi
+    case "$FROZEN" in
+      *" $st_p "*) ;;
+      *)
+        if kill -s STOP "$st_p" 2>/dev/null; then
+          FROZEN="$FROZEN$st_p "
+          st_fresh=0
+        fi
+        ;;
+    esac
+  done
+  return "$st_fresh"
+}
+freeze_tree() {
+  st_n=0
+  while freeze_new "$1" "$2"; do
+    st_n=$((st_n + 1))
+    if [ "$st_n" -ge 50 ]; then
+      break
+    fi
+  done
+}
+st_group_kill() {
+  st_grp=$1
+  if [ -z "$st_grp" ]; then
+    return 0
+  fi
+  st_self=$(ps -o pgid= -p $$ 2>/dev/null | awk 'NR==1{print $1}')
+  if [ -n "$st_self" ] && [ "$st_grp" = "$st_self" ]; then
+    return 0
+  fi
+  kill -s KILL -- "-$st_grp" 2>/dev/null || true
+}
+stop_tree() {
+  FROZEN=" "
+  freeze_tree "$1" "$2"
+  st_leaves=$(leaf_pids "$FROZEN")
+  for st_p in $st_leaves; do
+    if st_own "$st_p"; then
+      continue
+    fi
+    kill -s TERM "$st_p" 2>/dev/null || true
+    kill -s CONT "$st_p" 2>/dev/null || true
+  done
+  st_i=0
+  while [ "$st_i" -lt 10 ]; do
+    freeze_new "$1" "$2" || true
+    if [ -z "$(live_pids "$st_leaves")" ]; then
+      break
+    fi
+    sleep 0.1
+    st_i=$((st_i + 1))
+  done
+  freeze_tree "$1" "$2"
+  for st_p in $FROZEN; do
+    if st_own "$st_p"; then
+      continue
+    fi
+    kill -s KILL "$st_p" 2>/dev/null || true
+  done
+  st_group_kill "$2"
+  st_i=0
+  while [ "$st_i" -lt 30 ]; do
+    st_left=$(live_pids "$(collect_tree "$1" "$2")")
+    if [ -z "$st_left" ]; then
+      break
+    fi
+    freeze_new "$1" "$2" || true
+    for st_p in $st_left; do
+      if st_own "$st_p"; then
+        continue
+      fi
+      kill -s KILL "$st_p" 2>/dev/null || true
+    done
+    st_group_kill "$2"
+    sleep 0.1
+    st_i=$((st_i + 1))
+  done
+  return 0
+}
+run_step() {
   step_id=$1
   job=$2
   name=$3
@@ -2725,39 +2879,57 @@ fn include_str_run_step() -> &'static str {
   slug=$(printf '%s' "$step_id" | tr '/ ' '--')
   log_rel="logs/${slug}.log"
   log_abs="$OUT_DIR/$log_rel"
+  tmp_log="$WORK_DIR/log-${slug}.tmp"
   flag=""
   printf '=== agent-ci step=%s tree=%s sha=%s ===\n' \
-    "$step_id" "$ACTUAL_TREE" "$TARGET_SHA" > "$log_abs"
+    "$step_id" "$ACTUAL_TREE" "$TARGET_SHA" > "$tmp_log"
   t0=$(date +%s%3N 2>/dev/null || expr "$(date +%s)" '*' 1000)
   set +e
   if [ "$secs" -gt 0 ]; then
     flag="$WORK_DIR/to-$slug"
     rm -f "$flag"
-    sh -c "$cmd" >> "$log_abs" 2>&1 &
-    cpid=$!
+    step_grp=""
+    if command -v setsid >/dev/null 2>&1; then
+      setsid sh -c "$cmd" >> "$tmp_log" 2>&1 &
+      cpid=$!
+      step_grp=$cpid
+    elif command -v perl >/dev/null 2>&1; then
+      perl -e 'use POSIX (); POSIX::setsid(); exec @ARGV or exit 127' \
+        sh -c "$cmd" >> "$tmp_log" 2>&1 &
+      cpid=$!
+      step_grp=$cpid
+    else
+      sh -c "$cmd" >> "$tmp_log" 2>&1 &
+      cpid=$!
+    fi
     (
+      exec >/dev/null 2>&1 </dev/null
       set +e
       sleep "$secs"
       status=$?
       if [ "$status" -eq 0 ]; then
         : > "$flag"
-        kill -TERM "$cpid" 2>/dev/null || true
+        stop_tree "$cpid" "$step_grp"
       fi
     ) &
     kpid=$!
+    trap 'stop_tree "$kpid" ""; stop_tree "$cpid" "$step_grp"; exit 130' INT TERM HUP
     wait "$cpid"
     rc=$?
-    pkill -P "$kpid" >/dev/null 2>&1 || true
-    kill -TERM "$kpid" 2>/dev/null || true
-    wait "$kpid" 2>/dev/null || true
+    trap - INT TERM HUP
     if [ -f "$flag" ]; then
+      wait "$kpid" 2>/dev/null || true
       rc=124
+    else
+      stop_tree "$kpid" ""
+      wait "$kpid" 2>/dev/null || true
     fi
   else
-    sh -c "$cmd" >> "$log_abs" 2>&1
+    sh -c "$cmd" >> "$tmp_log" 2>&1
     rc=$?
   fi
   set -e
+  cp "$tmp_log" "$log_abs"
   t1=$(date +%s%3N 2>/dev/null || expr "$(date +%s)" '*' 1000)
   dur=$((t1 - t0))
   if [ "$dur" -lt 0 ]; then
@@ -3159,7 +3331,6 @@ fn sum_step_durations(steps: &[VerifiedStep]) -> Result<i64, CmdErr> {
 // ---------------------------------------------------------------------------
 
 struct VerifiedReport {
-    raw_json: JsonValue,
     repo: String,
     branch: String,
     sha: String,
@@ -3173,6 +3344,7 @@ struct VerifiedReport {
     env_summary: String,
     toolchain_summary: String,
     standards_summary: Option<String>,
+    logs_repo: Option<String>,
 }
 
 struct VerifiedStep {
@@ -3181,7 +3353,7 @@ struct VerifiedStep {
     cmd: String,
     exit: i64,
     duration_ms: i64,
-    tail: Vec<String>,
+    log: String,
     allow_fail: bool,
 }
 
@@ -3209,7 +3381,7 @@ fn cmd_verify(
             JsonValue::Bool(verified.infra_failure),
         );
         obj.insert("exit_code".to_string(), JsonValue::Int(i64::from(code)));
-        println!("{}", json_stringify(&JsonValue::Object(obj)));
+        println!("{}", render_checked_json(&JsonValue::Object(obj), &[])?);
     } else {
         let passed = verified.steps.iter().filter(|s| s.status == "pass").count();
         println!(
@@ -3241,6 +3413,12 @@ fn verify_report(
     strict: bool,
     env_secrets: &[(String, String)],
 ) -> Result<VerifiedReport, CmdErr> {
+    if strict && request_dir.is_none() {
+        return Err(CmdErr::new(
+            EXIT_INVALID,
+            "--strict requires --request, the source of the recipe it checks",
+        ));
+    }
     verify_sha256sums(out_dir)?;
 
     let report_text = fs::read_to_string(out_dir.join("report.json"))
@@ -3323,13 +3501,13 @@ fn verify_report(
 
     if strict {
         ensure_executed(&steps)?;
-        if let Some(recipe) = &recipe_opt {
-            verify_strict_steps(recipe, &steps)?;
-        }
+        let recipe = recipe_opt
+            .as_ref()
+            .ok_or_else(|| CmdErr::new(EXIT_INVALID, "strict: request has no recipe.toml"))?;
+        verify_strict_steps(recipe, &steps)?;
     }
 
     Ok(VerifiedReport {
-        raw_json: doc.clone(),
         repo,
         branch,
         sha,
@@ -3346,6 +3524,7 @@ fn verify_report(
         env_summary: format_env_summary(&doc),
         toolchain_summary: format_toolchain_summary(&doc),
         standards_summary: format_standards_summary(&doc),
+        logs_repo: recipe_opt.and_then(|r| r.logs_repo),
     })
 }
 
@@ -3668,7 +3847,7 @@ fn verify_steps(
             cmd,
             exit,
             duration_ms,
-            tail,
+            log,
             allow_fail,
         });
     }
@@ -3811,7 +3990,7 @@ fn format_standards_summary(doc: &JsonValue) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------
-// Publish (status, comment, gist, redaction, prose gate, dry-run)
+// Publish (status, comment, private logs repo, redaction, prose gate, dry-run)
 // ---------------------------------------------------------------------------
 
 struct PublishOpts {
@@ -3824,7 +4003,7 @@ struct PublishOpts {
     strict: bool,
     status: bool,
     comment: bool,
-    gist: bool,
+    logs_repo: Option<String>,
     comment_on: CommentOn,
     prose_gate: Option<String>,
     redact_env: Vec<String>,
@@ -3847,6 +4026,16 @@ fn cmd_publish(opts: PublishOpts) -> Result<i32, CmdErr> {
         .map_err(|err| CmdErr::new(err.code, scrub_error_msg(&err.msg, &env_secrets)))
 }
 
+fn resolve_logs_repo<'a>(
+    opts: &'a PublishOpts,
+    recipe_logs_repo: Option<&'a str>,
+) -> Option<&'a str> {
+    opts.logs_repo
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or_else(|| recipe_logs_repo.filter(|s| !s.is_empty()))
+}
+
 fn publish_with(opts: &PublishOpts, env_secrets: &[(String, String)]) -> Result<i32, CmdErr> {
     let gh = resolve_gh_bin(opts.gh_bin.as_deref());
     if opts.pending {
@@ -3865,7 +4054,7 @@ fn publish_with(opts: &PublishOpts, env_secrets: &[(String, String)]) -> Result<
         env_secrets,
     )?;
 
-    let post_status = opts.status || (!opts.comment && !opts.gist);
+    let post_status = opts.status || !opts.comment;
     let post_comment =
         opts.comment && (opts.comment_on == CommentOn::Always || verified.overall != "PASS");
 
@@ -3879,14 +4068,22 @@ fn publish_with(opts: &PublishOpts, env_secrets: &[(String, String)]) -> Result<
         None
     };
 
+    let logs_repo = resolve_logs_repo(opts, verified.logs_repo.as_deref());
+
     scan_dir_secrets(out_dir, env_secrets)?;
     refuse_if_secret(&gh.display().to_string(), env_secrets)?;
     refuse_if_secret(&opts.repo, env_secrets)?;
     refuse_if_secret(&verified.sha, env_secrets)?;
+    if let Some(lr) = logs_repo {
+        refuse_if_secret(lr, env_secrets)?;
+    }
     for extra in &opts.also {
         refuse_if_secret(extra, env_secrets)?;
     }
     require_repo_slug(&opts.repo)?;
+    if let Some(lr) = logs_repo {
+        require_logs_repo_slug(opts, lr)?;
+    }
     for extra in &opts.also {
         require_object_id(extra, "--also")?;
     }
@@ -3897,85 +4094,99 @@ fn publish_with(opts: &PublishOpts, env_secrets: &[(String, String)]) -> Result<
         collect_status_shas(&verified, &opts.also, opts.repo_dir.as_deref())?
     };
 
+    let logs_plan = if let Some(lr) = logs_repo {
+        let path = logs_repo_path(&opts.repo, &verified.sha)?;
+        let md = render_logs_markdown(out_dir, &verified)?;
+        if let Some(hit) = find_secret_in_loose_text(&md, env_secrets) {
+            return Err(output_refused(&hit));
+        }
+        let message = format!(
+            "agent-ci logs for {} ({})",
+            short_sha(&verified.sha),
+            sanitize_inline(&opts.repo)
+        );
+        let default_url = logs_blob_url(lr, &path);
+        refuse_if_secret(&default_url, env_secrets)?;
+        Some((lr.to_string(), path, md, message, default_url))
+    } else {
+        None
+    };
+
+    let preview_url = logs_plan.as_ref().map(|p| p.4.as_str());
+
     if let Some(cmd) = opts.prose_gate.as_deref() {
-        if opts.gist || post_comment {
+        if post_comment {
             if let Some(md) = report_md.as_deref() {
                 run_prose_gate(cmd, md, env_secrets)?;
             }
-        }
-        if post_comment {
-            let body = render_comment(&verified, &out_dir.display().to_string());
+            let body = render_comment(&verified, preview_url);
             run_prose_gate(cmd, &body, env_secrets)?;
         }
     }
 
-    let fallback = out_dir.display().to_string();
-    let preview = PublishParts {
-        status_shas: &status_shas,
-        status_target: "",
-        comment_link: &fallback,
-        include_gist: true,
-        post_status,
-        post_comment,
-    };
-    let planned =
-        plan_publish_requests(opts, &verified, report_md.as_deref(), &preview, env_secrets)?;
     if opts.dry_run {
-        return execute_planned(&planned, &gh, true, opts.json, env_secrets);
-    }
-    let (gist, follow) = split_gist(&planned);
-    let gist_url = match gist {
-        Some(req) => post_gist(&gh, req, env_secrets)?,
-        None => String::new(),
-    };
-    let follow = if gist_url.is_empty() {
-        follow
-    } else {
-        let posted = PublishParts {
-            status_shas: &status_shas,
-            status_target: &gist_url,
-            comment_link: &gist_url,
-            include_gist: false,
+        let mut planned = Vec::new();
+        if let Some((lr, path, md, message, _)) = &logs_plan {
+            let put_preview = build_logs_put_dry_run(lr, path, md, message);
+            check_outbound(&put_preview, env_secrets)?;
+            planned.push(put_preview);
+        }
+        let follow = plan_publish_requests(
+            opts,
+            &verified,
+            &status_shas,
+            preview_url,
             post_status,
             post_comment,
-        };
-        plan_publish_requests(opts, &verified, report_md.as_deref(), &posted, env_secrets)?
-    };
-    execute_planned(&follow, &gh, false, opts.json, env_secrets)
-}
+            env_secrets,
+        )?;
+        planned.extend(follow);
+        return execute_planned(&planned, &gh, true, opts.json, Vec::new(), env_secrets);
+    }
 
-struct PublishParts<'a> {
-    status_shas: &'a [String],
-    status_target: &'a str,
-    comment_link: &'a str,
-    include_gist: bool,
-    post_status: bool,
-    post_comment: bool,
+    let mut prior_responses = Vec::new();
+    let live_url = if let Some((lr, path, md, message, default_url)) = &logs_plan {
+        let (url, put_resp) =
+            commit_logs_to_repo(&gh, lr, path, md, message, default_url, env_secrets)?;
+        prior_responses.push(put_resp);
+        Some(url)
+    } else {
+        None
+    };
+
+    let follow = plan_publish_requests(
+        opts,
+        &verified,
+        &status_shas,
+        live_url.as_deref(),
+        post_status,
+        post_comment,
+        env_secrets,
+    )?;
+    execute_planned(&follow, &gh, false, opts.json, prior_responses, env_secrets)
 }
 
 fn plan_publish_requests(
     opts: &PublishOpts,
     verified: &VerifiedReport,
-    report_md: Option<&str>,
-    parts: &PublishParts<'_>,
+    status_shas: &[String],
+    logs_url: Option<&str>,
+    post_status: bool,
+    post_comment: bool,
     env_secrets: &[(String, String)],
 ) -> Result<Vec<PlannedRequest>, CmdErr> {
     let mut planned = Vec::new();
-    if parts.include_gist && opts.gist {
-        let req = build_gist_request(verified, report_md)?;
-        check_outbound(&req, env_secrets)?;
-        planned.push(req);
-    }
-    if parts.post_status {
+    let target = logs_url.unwrap_or("");
+    if post_status {
         let (state, desc) = status_state_and_desc(verified);
-        for sha in parts.status_shas {
-            let req = build_status_request(&opts.repo, sha, state, &desc, parts.status_target);
+        for sha in status_shas {
+            let req = build_status_request(&opts.repo, sha, state, &desc, target);
             check_outbound(&req, env_secrets)?;
             planned.push(req);
         }
     }
-    if parts.post_comment {
-        let body_text = render_comment(verified, parts.comment_link);
+    if post_comment {
+        let body_text = render_comment(verified, logs_url);
         let req = build_comment_request(&opts.repo, &verified.sha, &body_text);
         check_outbound(&req, env_secrets)?;
         planned.push(req);
@@ -3983,33 +4194,203 @@ fn plan_publish_requests(
     Ok(planned)
 }
 
-fn split_gist(planned: &[PlannedRequest]) -> (Option<&PlannedRequest>, Vec<PlannedRequest>) {
-    let mut gist = None;
-    let mut follow = Vec::new();
-    for req in planned {
-        if req.endpoint == "/gists" && gist.is_none() {
-            gist = Some(req);
-        } else {
-            follow.push(req.clone());
-        }
-    }
-    (gist, follow)
+/// Validates path parts and returns `<owner>/<repo>/<sha>.md` for the private
+/// logs repository: hex-only SHA and `[A-Za-z0-9._-]` owner/repo names with
+/// no `..` segments.
+fn logs_repo_path(repo_slug: &str, sha: &str) -> Result<String, CmdErr> {
+    require_repo_slug(repo_slug)?;
+    require_object_id(sha, "logs path sha")?;
+    Ok(format!("{repo_slug}/{sha}.md"))
 }
 
-fn post_gist(
+fn logs_blob_url(logs_repo: &str, path: &str) -> String {
+    format!("https://github.com/{logs_repo}/blob/HEAD/{path}")
+}
+
+fn render_logs_markdown(out_dir: &Path, v: &VerifiedReport) -> Result<String, CmdErr> {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "# agent-ci logs for {} ({}@{}) {}\n\n",
+        short_sha(&v.sha),
+        sanitize_inline(&v.repo),
+        sanitize_inline(&v.branch),
+        v.overall
+    ));
+    out.push_str(&format!("- sha: {}\n", v.sha));
+    out.push_str(&format!("- tree: {}\n", v.tree));
+    let env_line = sanitize_inline(&v.env_summary);
+    if v.toolchain_summary.is_empty() {
+        out.push_str(&format!("- system: {env_line}\n"));
+    } else {
+        out.push_str(&format!(
+            "- system: {env_line} | {}\n",
+            sanitize_inline(&v.toolchain_summary)
+        ));
+    }
+    for st in &v.steps {
+        out.push_str(&format!(
+            "\n## {} ({}, exit {})\n\n",
+            sanitize_inline(&st.id),
+            st.status,
+            st.exit
+        ));
+        if st.log.is_empty() {
+            continue;
+        }
+        let bytes = fs::read(out_dir.join(&st.log))
+            .map_err(|e| CmdErr::new(EXIT_USAGE, format!("read {}: {e}", st.log)))?;
+        let text = String::from_utf8_lossy(&bytes);
+        let fence = fence_for(&text);
+        out.push_str(&fence);
+        out.push('\n');
+        out.push_str(&text);
+        if !text.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&fence);
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+fn build_logs_put_dry_run(logs_repo: &str, path: &str, md: &str, message: &str) -> PlannedRequest {
+    let mut obj = BTreeMap::new();
+    obj.insert("message".to_string(), JsonValue::Str(message.to_string()));
+    obj.insert("content_bytes".to_string(), JsonValue::Int(md.len() as i64));
+    obj.insert(
+        "content_sha256".to_string(),
+        JsonValue::Str(sha256_hex(md.as_bytes())),
+    );
+    PlannedRequest {
+        method: "PUT".to_string(),
+        endpoint: format!("/repos/{logs_repo}/contents/{path}"),
+        body: JsonValue::Object(obj),
+    }
+}
+
+fn build_logs_put_request(
+    logs_repo: &str,
+    path: &str,
+    md: &str,
+    message: &str,
+    existing_sha: Option<&str>,
+) -> PlannedRequest {
+    let mut obj = BTreeMap::new();
+    obj.insert("message".to_string(), JsonValue::Str(message.to_string()));
+    obj.insert(
+        "content".to_string(),
+        JsonValue::Str(base64_encode(md.as_bytes())),
+    );
+    if let Some(sha) = existing_sha {
+        obj.insert("sha".to_string(), JsonValue::Str(sha.to_string()));
+    }
+    PlannedRequest {
+        method: "PUT".to_string(),
+        endpoint: format!("/repos/{logs_repo}/contents/{path}"),
+        body: JsonValue::Object(obj),
+    }
+}
+
+fn fetch_existing_blob_sha(
     gh: &Path,
-    req: &PlannedRequest,
+    logs_repo: &str,
+    path: &str,
     env_secrets: &[(String, String)],
-) -> Result<String, CmdErr> {
-    let resp = call_gh_api(gh, req, env_secrets)?;
-    let Ok(parsed) = parse_json(&resp) else {
-        return Ok(String::new());
+) -> Result<Option<String>, CmdErr> {
+    let endpoint = format!("/repos/{logs_repo}/contents/{path}");
+    refuse_if_secret(&endpoint, env_secrets)?;
+    let out = Command::new(gh)
+        .args(["api", "-X", "GET", &endpoint])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| CmdErr::new(EXIT_API, format!("spawn {}: {e}", gh.display())))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let missing = stderr.contains("404")
+            || stderr.contains("Not Found")
+            || stdout.contains("\"Not Found\"");
+        if missing {
+            return Ok(None);
+        }
+        let scrubbed = scrub_with_env(&stderr, env_secrets);
+        return Err(CmdErr::new(
+            EXIT_API,
+            format!("gh api {endpoint} failed: {}", scrubbed.trim()),
+        ));
+    }
+    let resp = String::from_utf8_lossy(&out.stdout).into_owned();
+    if let Some(hit) = find_secret_in_response(&resp, env_secrets) {
+        return Err(output_refused(&hit));
+    }
+    let Ok(doc) = parse_json(&resp) else {
+        return Ok(None);
     };
-    let Some(url) = json_opt_str(&parsed, "html_url") else {
-        return Ok(String::new());
+    let Some(sha) = json_opt_str(&doc, "sha") else {
+        return Ok(None);
     };
+    if require_object_id(&sha, "existing blob sha").is_ok() {
+        Ok(Some(sha))
+    } else {
+        Ok(None)
+    }
+}
+
+fn commit_logs_to_repo(
+    gh: &Path,
+    logs_repo: &str,
+    path: &str,
+    md: &str,
+    message: &str,
+    default_url: &str,
+    env_secrets: &[(String, String)],
+) -> Result<(String, String), CmdErr> {
+    let existing = fetch_existing_blob_sha(gh, logs_repo, path, env_secrets)?;
+    let req = build_logs_put_request(logs_repo, path, md, message, existing.as_deref());
+    check_outbound(&req, env_secrets)?;
+    let resp = call_gh_api(gh, &req, env_secrets)?;
+    if let Some(hit) = find_secret_in_response(&resp, env_secrets) {
+        return Err(output_refused(&hit));
+    }
+    let url = sanitize_inline(
+        &parse_json(&resp)
+            .ok()
+            .and_then(|doc| {
+                json_get_path(&doc, &["content", "html_url"])
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| default_url.to_string()),
+    );
     refuse_if_secret(&url, env_secrets)?;
-    Ok(url)
+    Ok((url, resp))
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let mut i = 0;
+    while i < input.len() {
+        let b0 = input[i];
+        let b1 = if i + 1 < input.len() { input[i + 1] } else { 0 };
+        let b2 = if i + 2 < input.len() { input[i + 2] } else { 0 };
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if i + 1 < input.len() {
+            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if i + 2 < input.len() {
+            out.push(TABLE[(b2 & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        i += 3;
+    }
+    out
 }
 
 fn publish_pending(
@@ -4017,11 +4398,36 @@ fn publish_pending(
     gh: &Path,
     env_secrets: &[(String, String)],
 ) -> Result<i32, CmdErr> {
+    if opts.strict {
+        return Err(CmdErr::new(
+            EXIT_INVALID,
+            "--strict cannot be used with --pending (there is no report to check)",
+        ));
+    }
     let sha = opts
         .sha
         .as_deref()
         .ok_or_else(|| CmdErr::new(EXIT_USAGE, "--pending requires --sha"))?;
+    let recipe_logs_repo = match opts.request.as_deref() {
+        Some(req_dir) => {
+            let recipe_file = req_dir.join("recipe.toml");
+            if recipe_file.is_file() {
+                let raw = fs::read_to_string(&recipe_file)
+                    .map_err(|e| CmdErr::new(EXIT_INVALID, format!("read recipe.toml: {e}")))?;
+                parse_recipe_toml(&raw)?.logs_repo
+            } else {
+                None
+            }
+        }
+        None => None,
+    };
+    let logs_repo = resolve_logs_repo(opts, recipe_logs_repo.as_deref());
     refuse_if_secret(&gh.display().to_string(), env_secrets)?;
+    refuse_if_secret(&opts.repo, env_secrets)?;
+    refuse_if_secret(sha, env_secrets)?;
+    if let Some(lr) = logs_repo {
+        refuse_if_secret(lr, env_secrets)?;
+    }
     let req = build_status_request(
         opts.repo.as_str(),
         sha,
@@ -4031,8 +4437,11 @@ fn publish_pending(
     );
     check_outbound(&req, env_secrets)?;
     require_repo_slug(&opts.repo)?;
+    if let Some(lr) = logs_repo {
+        require_logs_repo_slug(opts, lr)?;
+    }
     require_object_id(sha, "--sha")?;
-    execute_planned(&[req], gh, opts.dry_run, opts.json, env_secrets)
+    execute_planned(&[req], gh, opts.dry_run, opts.json, Vec::new(), env_secrets)
 }
 
 /// The report and `--also` values are spliced into `gh api` paths, so only a
@@ -4049,6 +4458,26 @@ fn require_object_id(text: &str, what: &str) -> Result<(), CmdErr> {
 }
 
 fn require_repo_slug(repo: &str) -> Result<(), CmdErr> {
+    check_repo_slug(repo, "--repo", EXIT_USAGE)
+}
+
+/// Names the input that failed so a bad logs repository is not reported as
+/// `--repo`. A flag or `KITLINE_REPORT_LOGS_REPO` is a usage error, same as
+/// `--repo`. A value from `recipe.toml` is an invalid request, same as a
+/// request that has no recipe under `--strict`.
+fn require_logs_repo_slug(opts: &PublishOpts, logs_repo: &str) -> Result<(), CmdErr> {
+    if opts.logs_repo.as_deref().is_some_and(|s| !s.is_empty()) {
+        check_repo_slug(
+            logs_repo,
+            "--logs-repo (or KITLINE_REPORT_LOGS_REPO)",
+            EXIT_USAGE,
+        )
+    } else {
+        check_repo_slug(logs_repo, "logs_repo in recipe.toml", EXIT_INVALID)
+    }
+}
+
+fn check_repo_slug(repo: &str, what: &str, code: i32) -> Result<(), CmdErr> {
     let part_ok = |part: &str| {
         !part.is_empty()
             && part != "."
@@ -4063,7 +4492,7 @@ fn require_repo_slug(repo: &str) -> Result<(), CmdErr> {
     {
         return Ok(());
     }
-    Err(CmdErr::new(EXIT_USAGE, "--repo must be OWNER/NAME"))
+    Err(CmdErr::new(code, format!("{what} must be OWNER/NAME")))
 }
 
 fn check_outbound(req: &PlannedRequest, env_secrets: &[(String, String)]) -> Result<(), CmdErr> {
@@ -4108,16 +4537,27 @@ fn refuse_secret_fields(
 /// left to the directory scan, so a failing report with a leaked token in a
 /// tail keeps its verify exit code.
 fn find_secret_field(value: &JsonValue, env_secrets: &[(String, String)]) -> Option<String> {
+    find_secret_in(value, env_secrets, true)
+}
+
+/// Walks decoded strings and keys. Output scans pass `skip_tails` as false,
+/// since a tail that is printed has to be clean.
+fn find_secret_in(
+    value: &JsonValue,
+    env_secrets: &[(String, String)],
+    skip_tails: bool,
+) -> Option<String> {
     match value {
         JsonValue::Str(text) => scan_for_secrets(text, env_secrets),
         JsonValue::Array(items) => items
             .iter()
-            .find_map(|item| find_secret_field(item, env_secrets)),
+            .find_map(|item| find_secret_in(item, env_secrets, skip_tails)),
         JsonValue::Object(map) => map.iter().find_map(|(key, item)| {
-            if key == "tail" {
+            if skip_tails && key == "tail" {
                 return None;
             }
-            scan_for_secrets(key, env_secrets).or_else(|| find_secret_field(item, env_secrets))
+            scan_for_secrets(key, env_secrets)
+                .or_else(|| find_secret_in(item, env_secrets, skip_tails))
         }),
         _ => None,
     }
@@ -4174,7 +4614,7 @@ fn status_state_and_desc(v: &VerifiedReport) -> (&'static str, String) {
         v.overall,
         passed,
         v.steps.len(),
-        v.agent_model,
+        sanitize_inline(&v.agent_model),
         dur
     );
     truncate_on_char_boundary(&mut desc, 140);
@@ -4230,64 +4670,23 @@ fn build_comment_request(repo: &str, sha: &str, body_text: &str) -> PlannedReque
     }
 }
 
-fn build_gist_request(
-    v: &VerifiedReport,
-    report_md: Option<&str>,
-) -> Result<PlannedRequest, CmdErr> {
-    let mut files = BTreeMap::new();
-    let mut rj = BTreeMap::new();
-    rj.insert(
-        "content".to_string(),
-        JsonValue::Str(json_stringify(&v.raw_json)),
-    );
-    files.insert("report.json".to_string(), JsonValue::Object(rj));
-    if let Some(md) = report_md {
-        let mut rm = BTreeMap::new();
-        rm.insert("content".to_string(), JsonValue::Str(md.to_string()));
-        files.insert("REPORT.md".to_string(), JsonValue::Object(rm));
-    }
-    for step in &v.steps {
-        if step.tail.is_empty() {
-            continue;
-        }
-        let mut tail_file = BTreeMap::new();
-        tail_file.insert("content".to_string(), JsonValue::Str(step.tail.join("\n")));
-        let name = format!("tails/{}.txt", step.id.replace('/', "-"));
-        files.insert(name, JsonValue::Object(tail_file));
-    }
-    let mut obj = BTreeMap::new();
-    obj.insert(
-        "description".to_string(),
-        JsonValue::Str(format!(
-            "agent-ci report for {} ({})",
-            short_sha(&v.sha),
-            v.repo
-        )),
-    );
-    obj.insert("public".to_string(), JsonValue::Bool(false));
-    obj.insert("files".to_string(), JsonValue::Object(files));
-    Ok(PlannedRequest {
-        method: "POST".to_string(),
-        endpoint: "/gists".to_string(),
-        body: JsonValue::Object(obj),
-    })
-}
-
-fn render_comment(v: &VerifiedReport, full_link: &str) -> String {
+fn render_comment(v: &VerifiedReport, logs_url: Option<&str>) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "agent-ci report for {} ({}@{})  {}\n",
+        "agent-ci report for {} (tree {}, {}@{})  {}\n",
         short_sha(&v.sha),
-        v.repo,
-        v.branch,
+        short_sha(&v.tree),
+        sanitize_inline(&v.repo),
+        sanitize_inline(&v.branch),
         v.overall
     ));
+    let env_line = sanitize_inline(&v.env_summary);
     if v.toolchain_summary.is_empty() {
-        out.push_str(&format!("System: {}\n", v.env_summary));
+        out.push_str(&format!("System: {env_line}\n"));
     } else {
         out.push_str(&format!(
-            "System: {} | {}\n",
-            v.env_summary, v.toolchain_summary
+            "System: {env_line} | {}\n",
+            sanitize_inline(&v.toolchain_summary)
         ));
     }
     let passed = v.steps.iter().filter(|s| s.status == "pass").count();
@@ -4303,7 +4702,7 @@ fn render_comment(v: &VerifiedReport, full_link: &str) -> String {
         let parts: Vec<String> = v
             .skipped_jobs
             .iter()
-            .map(|(n, r)| format!("{n} job not run: {r}"))
+            .map(|(n, r)| format!("{} job not run: {}", sanitize_inline(n), sanitize_inline(r)))
             .collect();
         format!(" ({})", parts.join("; "))
     };
@@ -4314,24 +4713,20 @@ fn render_comment(v: &VerifiedReport, full_link: &str) -> String {
     if !step_line.is_empty() {
         out.push_str(&format!("  {step_line}\n"));
     }
-    for st in &v.steps {
-        if st.status != "pass" && st.status != "skip" && !st.tail.is_empty() {
-            let start = st.tail.len().saturating_sub(20);
-            out.push_str(&format!(
-                "Tail of {} (last {} lines):\n```\n{}\n```\n",
-                st.id,
-                st.tail.len() - start,
-                st.tail[start..].join("\n")
-            ));
-        }
-    }
     if let Some(st_line) = &v.standards_summary {
-        out.push_str(&format!("{st_line}\n"));
+        out.push_str(&format!("{}\n", sanitize_inline(st_line)));
     }
-    out.push_str(&format!(
-        "Reported by an agent run, verified by kitline report verify (tree, logs). \
-         Full report: {full_link}\n"
-    ));
+    match logs_url {
+        Some(url) => out.push_str(&format!(
+            "Reported by an agent run, verified by kitline report verify (tree, logs). \
+             Logs: {}\n",
+            sanitize_inline(url)
+        )),
+        None => out.push_str(
+            "Reported by an agent run, verified by kitline report verify (tree, logs). \
+             Logs are kept locally in the report output directory.\n",
+        ),
+    }
     if out.chars().count() > MAX_COMMENT_CHARS {
         let truncated: String = out.chars().take(MAX_COMMENT_CHARS - 32).collect();
         out = format!("{truncated}\n...[truncated to 60000 chars]\n");
@@ -4339,17 +4734,73 @@ fn render_comment(v: &VerifiedReport, full_link: &str) -> String {
     out
 }
 
+/// Keeps a single-line rendered field on one line and free of Markdown fence
+/// runs (three or more backticks or tildes) so it cannot open a code block
+/// ahead of a fenced log tail.
+fn sanitize_inline(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\r' || ch == '\n' {
+            out.push(' ');
+            if ch == '\r' && chars.get(i + 1) == Some(&'\n') {
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '`' || ch == '~' {
+            let start = i;
+            while i < chars.len() && chars[i] == ch {
+                i += 1;
+            }
+            let run = i - start;
+            if run >= 3 {
+                out.push(' ');
+            } else {
+                for _ in 0..run {
+                    out.push(ch);
+                }
+            }
+            continue;
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
+/// A backtick fence one longer than the longest backtick run anywhere in
+/// `text` (including space-padded lines, three at least), so no line of the
+/// text can close it.
+fn fence_for(text: &str) -> String {
+    let mut longest = 0usize;
+    let mut run = 0usize;
+    for ch in text.chars() {
+        if ch == '`' {
+            run += 1;
+            longest = longest.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    "`".repeat((longest + 1).max(3))
+}
+
 fn format_step_summary_line(steps: &[VerifiedStep]) -> String {
     steps
         .iter()
         .map(|st| {
             let dur = format_duration_short(st.duration_ms.max(0) / 1000);
+            let id = sanitize_inline(&st.id);
             if st.status == "pass" {
-                format!("\u{2714} {} {dur}", st.id)
+                format!("\u{2714} {id} {dur}")
             } else if st.status == "skip" {
-                format!("- {}", st.id)
+                format!("- {id}")
             } else {
-                format!("\u{2718} {} exit {} (see tail)", st.id, st.exit)
+                format!("\u{2718} {id} exit {}", st.exit)
             }
         })
         .collect::<Vec<_>>()
@@ -4361,6 +4812,7 @@ fn execute_planned(
     gh_bin: &Path,
     dry_run: bool,
     as_json: bool,
+    prior_responses: Vec<String>,
     env_secrets: &[(String, String)],
 ) -> Result<i32, CmdErr> {
     if dry_run {
@@ -4374,19 +4826,263 @@ fn execute_planned(
                 JsonValue::Object(obj)
             })
             .collect();
-        println!("{}", json_stringify(&JsonValue::Array(arr)));
+        println!(
+            "{}",
+            render_checked_json(&JsonValue::Array(arr), env_secrets)?
+        );
         return Ok(EXIT_PASS);
     }
-    let mut responses = Vec::new();
+    let mut responses = prior_responses;
     for req in reqs {
         let resp = call_gh_api(gh_bin, req, env_secrets)?;
         responses.push(resp);
     }
     if as_json {
-        let arr: Vec<JsonValue> = responses.into_iter().map(JsonValue::Str).collect();
-        println!("{}", json_stringify(&JsonValue::Array(arr)));
+        let mut arr = Vec::with_capacity(responses.len());
+        for resp in responses {
+            if let Some(hit) = find_secret_in_response(&resp, env_secrets) {
+                return Err(output_refused(&hit));
+            }
+            arr.push(JsonValue::Str(resp));
+        }
+        println!(
+            "{}",
+            render_checked_json(&JsonValue::Array(arr), env_secrets)?
+        );
     }
     Ok(EXIT_PASS)
+}
+
+fn output_refused(hit: &str) -> CmdErr {
+    CmdErr::new(
+        EXIT_POLICY,
+        format!("redaction refused output: matched {hit}"),
+    )
+}
+
+/// Renders JSON for stdout after the scan the outbound payloads get. The
+/// scan reads decoded strings and keys as well as the rendered text, so a
+/// value that JSON escaping would split still matches. Nothing is returned
+/// to print on a hit.
+fn render_checked_json(
+    value: &JsonValue,
+    env_secrets: &[(String, String)],
+) -> Result<String, CmdErr> {
+    let rendered = json_stringify(value);
+    let hit = find_secret_in(value, env_secrets, false)
+        .or_else(|| scan_for_secrets(&rendered, env_secrets));
+    match hit {
+        Some(hit) => Err(output_refused(&hit)),
+        None => Ok(rendered),
+    }
+}
+
+/// Parses four ASCII hex digits at `bytes[pos..pos + 4]` into a `u16`.
+fn parse_hex4(bytes: &[u8], pos: usize) -> Option<u16> {
+    let slice = bytes.get(pos..pos + 4)?;
+    let hex = std::str::from_utf8(slice).ok()?;
+    u16::from_str_radix(hex, 16).ok()
+}
+
+/// Decodes a `\uXXXX` escape (and an immediately following UTF-16 low
+/// surrogate when the first unit is a high surrogate) starting right after
+/// `\u`. Lone surrogates decode to `'\u{FFFD}'`.
+fn decode_u_escape_at(bytes: &[u8], pos: usize) -> Option<(char, usize)> {
+    let first = parse_hex4(bytes, pos)?;
+    let mut next = pos + 4;
+    if (0xD800..=0xDBFF).contains(&first) {
+        if bytes.get(next..next + 2) == Some(b"\\u") {
+            if let Some(second) = parse_hex4(bytes, next + 2) {
+                if (0xDC00..=0xDFFF).contains(&second) {
+                    next += 6;
+                    let code = 0x10000
+                        + ((u32::from(first) - 0xD800) << 10)
+                        + (u32::from(second) - 0xDC00);
+                    let ch = char::from_u32(code).unwrap_or('\u{FFFD}');
+                    return Some((ch, next));
+                }
+            }
+        }
+        return Some(('\u{FFFD}', next));
+    }
+    if (0xDC00..=0xDFFF).contains(&first) {
+        return Some(('\u{FFFD}', next));
+    }
+    Some((char::from_u32(u32::from(first)).unwrap_or('\u{FFFD}'), next))
+}
+
+/// Replaces every valid `\uXXXX` escape (including UTF-16 surrogate pairs)
+/// anywhere in `text` with its decoded Unicode scalar.
+fn decode_u_escapes(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && bytes.get(i + 1) == Some(&b'u') {
+            if let Some((ch, next)) = decode_u_escape_at(bytes, i + 2) {
+                out.push(ch);
+                i = next;
+                continue;
+            }
+        }
+        let start = i;
+        i += 1;
+        while i < bytes.len() && bytes[i] != b'\\' {
+            i += 1;
+        }
+        out.push_str(&text[start..i]);
+    }
+    out
+}
+
+/// Scans every double-quoted string literal in `text` after decoding JSON
+/// escapes (including UTF-16 surrogate pairs) without building a parse tree.
+/// Duplicate keys, deep nesting, and trailing bytes are all covered. When
+/// `strict` is set, an unterminated string or malformed `\u` escape is
+/// `Err` so callers fail closed. Otherwise those bytes are decoded as far
+/// as they can be and scanning continues, which is what a build log needs.
+fn scan_json_string_literals(
+    text: &str,
+    env_secrets: &[(String, String)],
+    strict: bool,
+) -> Result<Option<String>, &'static str> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'"' {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        let mut decoded = String::new();
+        let mut closed = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'"' {
+                i += 1;
+                closed = true;
+                break;
+            }
+            if b == b'\\' {
+                let Some(esc) = bytes.get(i + 1).copied() else {
+                    if strict {
+                        return Err("unscannable-json");
+                    }
+                    decoded.push('\\');
+                    i += 1;
+                    continue;
+                };
+                match esc {
+                    b'"' => {
+                        decoded.push('"');
+                        i += 2;
+                    }
+                    b'\\' => {
+                        decoded.push('\\');
+                        i += 2;
+                    }
+                    b'/' => {
+                        decoded.push('/');
+                        i += 2;
+                    }
+                    b'b' => {
+                        decoded.push('\u{0008}');
+                        i += 2;
+                    }
+                    b'f' => {
+                        decoded.push('\u{000c}');
+                        i += 2;
+                    }
+                    b'n' => {
+                        decoded.push('\n');
+                        i += 2;
+                    }
+                    b'r' => {
+                        decoded.push('\r');
+                        i += 2;
+                    }
+                    b't' => {
+                        decoded.push('\t');
+                        i += 2;
+                    }
+                    b'u' => match decode_u_escape_at(bytes, i + 2) {
+                        Some((ch, next)) => {
+                            decoded.push(ch);
+                            i = next;
+                        }
+                        None if strict => return Err("unscannable-json"),
+                        None => {
+                            decoded.push('\\');
+                            i += 1;
+                        }
+                    },
+                    _ => {
+                        decoded.push('\\');
+                        i += 1;
+                    }
+                }
+            } else {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'"' && bytes[i] != b'\\' {
+                    i += 1;
+                }
+                decoded.push_str(&text[start..i]);
+            }
+        }
+        if !closed {
+            if strict {
+                return Err("unscannable-json");
+            }
+            if let Some(hit) = scan_for_secrets(&decoded, env_secrets) {
+                return Ok(Some(hit));
+            }
+            break;
+        }
+        if let Some(hit) = scan_for_secrets(&decoded, env_secrets) {
+            return Ok(Some(hit));
+        }
+    }
+    Ok(None)
+}
+
+/// A `gh api` response is raw text. It is scanned raw, after `\u` decoding,
+/// and across every decoded string literal (duplicate keys, surrogate pairs,
+/// and deep nesting included) without a full parse. An unscannable string
+/// literal or `\u` escape fails closed.
+fn find_secret_in_response(resp: &str, env_secrets: &[(String, String)]) -> Option<String> {
+    if let Some(hit) = scan_for_secrets(resp, env_secrets) {
+        return Some(hit);
+    }
+    let decoded_u = decode_u_escapes(resp);
+    if let Some(hit) = scan_for_secrets(&decoded_u, env_secrets) {
+        return Some(hit);
+    }
+    match scan_json_string_literals(resp, env_secrets, true) {
+        Ok(hit) => hit,
+        Err(reason) => Some(reason.to_string()),
+    }
+}
+
+/// Same three views as `find_secret_in_response` (raw, `\u`-decoded, and
+/// decoded string literals) for text that is not a JSON document. A build
+/// log often contains a stray quote; that is not a reason to refuse the
+/// publish, but a secret hidden by a `\u` escape or by `\"` inside a quoted
+/// string still matches.
+fn find_secret_in_loose_text(text: &str, env_secrets: &[(String, String)]) -> Option<String> {
+    if let Some(hit) = scan_for_secrets(text, env_secrets) {
+        return Some(hit);
+    }
+    let decoded_u = decode_u_escapes(text);
+    if decoded_u != text {
+        if let Some(hit) = scan_for_secrets(&decoded_u, env_secrets) {
+            return Some(hit);
+        }
+    }
+    match scan_json_string_literals(text, env_secrets, false) {
+        Ok(hit) => hit,
+        Err(reason) => Some(reason.to_string()),
+    }
 }
 
 fn call_gh_api(
@@ -4487,7 +5183,7 @@ fn check_payload_redaction(
     env_secrets: &[(String, String)],
 ) -> Result<(), CmdErr> {
     let rendered = json_stringify(value);
-    if let Some(hit) = scan_for_secrets(&rendered, env_secrets) {
+    if let Some(hit) = find_secret_in_response(&rendered, env_secrets) {
         return Err(CmdErr::new(
             EXIT_POLICY,
             format!("redaction refused publish: matched {hit}"),
@@ -4544,7 +5240,7 @@ fn scrub_secret_text(text: &str) -> String {
     out
 }
 
-fn scrub_with_env(text: &str, env_secrets: &[(String, String)]) -> String {
+fn scrub_literal_with_env(text: &str, env_secrets: &[(String, String)]) -> String {
     let mut out = text.to_string();
     for (_, value) in env_secrets {
         if !value.is_empty() {
@@ -4552,6 +5248,22 @@ fn scrub_with_env(text: &str, env_secrets: &[(String, String)]) -> String {
         }
     }
     scrub_secret_text(&out)
+}
+
+fn scrub_with_env(text: &str, env_secrets: &[(String, String)]) -> String {
+    let out = scrub_literal_with_env(text, env_secrets);
+    let decoded = decode_u_escapes(&out);
+    let scrubbed = if decoded == out {
+        out
+    } else {
+        scrub_literal_with_env(&decoded, env_secrets)
+    };
+    let loose = scan_json_string_literals(&scrubbed, env_secrets, false);
+    if matches!(loose, Ok(Some(_)) | Err(_)) {
+        "[redacted]".to_string()
+    } else {
+        scrubbed
+    }
 }
 
 const TOKEN_PREFIXES: &[&str] = &[
@@ -5384,6 +6096,7 @@ jobs:
             job: Vec::new(),
             skip: Vec::new(),
             standards: None,
+            logs_repo: None,
         };
         apply_workflow_jobs(
             &mut recipe,
@@ -5429,6 +6142,7 @@ jobs:
             job: Vec::new(),
             skip: Vec::new(),
             standards: None,
+            logs_repo: None,
         };
         apply_workflow_jobs(
             &mut recipe,
@@ -5510,6 +6224,7 @@ jobs:
             job: Vec::new(),
             skip: Vec::new(),
             standards: None,
+            logs_repo: None,
         };
         apply_workflow_jobs(
             &mut recipe,
@@ -6092,5 +6807,209 @@ jobs:
             "{}",
             refused.msg
         );
+    }
+
+    #[test]
+    fn fence_outgrows_every_backtick_run() {
+        assert_eq!(fence_for(""), "```");
+        assert_eq!(fence_for("one `tick` and ``two"), "```");
+        assert_eq!(fence_for("a\n```\nb"), "````");
+        assert_eq!(fence_for("   ```   \n"), "````");
+        assert_eq!(fence_for("\r\n ```` \r\n"), "`````");
+        assert_eq!(fence_for("`````"), "``````");
+        assert_eq!(fence_for("```\n````\n`"), "`````");
+    }
+
+    #[test]
+    fn sanitize_inline_blocks_newlines_and_fence_runs() {
+        assert_eq!(sanitize_inline("develop"), "develop");
+        assert_eq!(sanitize_inline("run `make`"), "run `make`");
+        let branch = sanitize_inline("dev\n```\nextra");
+        assert!(!branch.contains('\n'), "{branch}");
+        assert!(!branch.contains('`'), "{branch}");
+        let os = sanitize_inline("linux\r\n~~~\r\n   ````   ");
+        assert!(!os.contains('\r') && !os.contains('\n'), "{os}");
+        assert!(!os.contains("~~~") && !os.contains("```"), "{os}");
+    }
+
+    #[test]
+    fn step_input_that_reads_a_secret_env_is_needs_secret() {
+        let yaml = r#"
+env:
+  TOKEN: ${{ secrets.API_KEY }}
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      JOB_TOKEN: ${{ secrets['JOB_KEY'] }}
+    steps:
+      - name: deploy
+        uses: owner/deploy@v1
+        with:
+          token: ${{ env.TOKEN }}
+      - name: via-job
+        uses: owner/other@v1
+        with:
+          token: ${{ env.JOB_TOKEN || 'none' }}
+      - name: via-step-env
+        run: echo hi
+        env:
+          COPY: ${{ env.TOKEN }}
+      - name: plain
+        run: echo hello
+"#;
+        let recipe = recipe_from_workflow(yaml);
+        let skipped: Vec<&str> = recipe
+            .skip
+            .iter()
+            .filter(|s| s.reason == "needs-secret")
+            .map(|s| s.job.as_str())
+            .collect();
+        assert_eq!(
+            skipped,
+            ["test/deploy", "test/via-job", "test/via-step-env"],
+            "{recipe:?}"
+        );
+        let runs: Vec<&str> = recipe
+            .job
+            .iter()
+            .flat_map(|job| job.step.iter().map(|s| s.run.as_str()))
+            .collect();
+        assert_eq!(runs, ["echo hello"], "{recipe:?}");
+    }
+
+    #[test]
+    fn checked_json_reads_decoded_strings_and_tails() {
+        let env = vec![("RED".to_string(), "a\"b-secret".to_string())];
+        let quoted = JsonValue::Str("x a\"b-secret y".to_string());
+        assert!(!json_stringify(&quoted).contains("a\"b-secret"));
+        let err = render_checked_json(&quoted, &env).unwrap_err();
+        assert_eq!(err.code, EXIT_POLICY);
+        assert!(!err.msg.contains("b-secret"), "{}", err.msg);
+
+        let parse = |text: &str| match parse_json(text) {
+            Ok(doc) => doc,
+            Err(_) => panic!("fixture is valid JSON"),
+        };
+        let tail = parse("{\"tail\": [\"ghp_1234567890abcdef1234\"]}");
+        assert!(find_secret_field(&tail, &[]).is_none());
+        let err = render_checked_json(&tail, &[]).unwrap_err();
+        assert_eq!(err.code, EXIT_POLICY);
+        assert!(!err.msg.contains("1234567890"), "{}", err.msg);
+
+        let clean = parse("{\"n\": 3, \"ok\": \"fine\"}");
+        let shown = render_checked_json(&clean, &[]).unwrap();
+        assert_eq!(shown, "{\"n\":3,\"ok\":\"fine\"}");
+    }
+
+    #[test]
+    fn response_scan_decodes_json_escapes() {
+        let esc = "{\"id\":\"\\u0067hp_1234567890abcdef1234\"}";
+        assert_eq!(find_secret_in_response(esc, &[]).as_deref(), Some("ghp_"));
+        let raw = "{\"id\":\"ghp_1234567890abcdef1234\"}";
+        assert_eq!(find_secret_in_response(raw, &[]).as_deref(), Some("ghp_"));
+        let dup = "{\"id\":\"\\u0067hp_1234567890abcdef1234\",\"id\":\"ok\"}";
+        assert_eq!(find_secret_in_response(dup, &[]).as_deref(), Some("ghp_"));
+        let surr = "{\"note\":\"\\uD83D\\uDE00\",\"id\":\"\\u0067hp_1234567890abcdef1234\"}";
+        assert_eq!(find_secret_in_response(surr, &[]).as_deref(), Some("ghp_"));
+        let lone = "{\"note\":\"\\ud800\",\"id\":\"\\u0067hp_1234567890abcdef1234\"}";
+        assert_eq!(find_secret_in_response(lone, &[]).as_deref(), Some("ghp_"));
+        let deep = format!(
+            "{}{{\"id\":\"\\u0067hp_1234567890abcdef1234\"}}{}",
+            "[".repeat(200),
+            "]".repeat(200)
+        );
+        assert_eq!(find_secret_in_response(&deep, &[]).as_deref(), Some("ghp_"));
+        let trailing = "{\"id\":\"\\u0067hp_1234567890abcdef1234\"} junk";
+        assert_eq!(
+            find_secret_in_response(trailing, &[]).as_deref(),
+            Some("ghp_")
+        );
+        assert_eq!(
+            find_secret_in_response("{\"id\":\"unterminated", &[]).as_deref(),
+            Some("unscannable-json")
+        );
+        assert_eq!(
+            find_secret_in_response("{\"id\":\"\\u006\"}", &[]).as_deref(),
+            Some("unscannable-json")
+        );
+        let env = vec![("RED".to_string(), "plain-secret-value-xyz".to_string())];
+        let by_env = "{\"note\":\"\\uD83D\\uDE00\",\"id\":\"\\u0070lain-secret-value-xyz\"}";
+        assert_eq!(
+            find_secret_in_response(by_env, &env).as_deref(),
+            Some("env:RED")
+        );
+        let scrubbed = scrub_with_env(esc, &[]);
+        assert!(!scrubbed.contains("1234567890abcdef1234"), "{scrubbed}");
+        assert!(scrubbed.contains("[redacted]"), "{scrubbed}");
+        let scrubbed_env = scrub_with_env(by_env, &env);
+        assert!(
+            !scrubbed_env.contains("plain-secret-value-xyz"),
+            "{scrubbed_env}"
+        );
+        assert!(scrubbed_env.contains("[redacted]"), "{scrubbed_env}");
+        assert!(find_secret_in_response("{\"id\":7}", &[]).is_none());
+        assert!(find_secret_in_response("not json", &[]).is_none());
+    }
+
+    #[test]
+    fn base64_encode_matches_rfc4648_vectors() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"foob"), "Zm9vYg==");
+        assert_eq!(base64_encode(b"fooba"), "Zm9vYmE=");
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn logs_repo_path_rejects_traversal_and_non_hex_sha() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(
+            logs_repo_path("HaoZeke/demo", sha).unwrap(),
+            format!("HaoZeke/demo/{sha}.md")
+        );
+        assert!(logs_repo_path("../demo", sha).is_err());
+        assert!(logs_repo_path("owner/..", sha).is_err());
+        assert!(logs_repo_path("owner/a/b", sha).is_err());
+        assert!(logs_repo_path("owner/demo", "not-a-hex-sha").is_err());
+    }
+
+    #[test]
+    fn loose_log_scan_keeps_plain_quotes_and_reads_escapes() {
+        let quoted = "echo \"hello\nbuild failed\n";
+        assert!(find_secret_in_loose_text(quoted, &[]).is_none(), "{quoted}");
+        assert_eq!(
+            find_secret_in_response(quoted, &[]).as_deref(),
+            Some("unscannable-json")
+        );
+        let hidden = "note \"open\n{\"id\":\"\\u0067hp_1234567890abcdef1234\"}";
+        assert_eq!(
+            find_secret_in_loose_text(hidden, &[]).as_deref(),
+            Some("ghp_")
+        );
+        let env = vec![("RED".to_string(), "a\"b-secret-value-xyz".to_string())];
+        let escaped = "log \"a\\\"b-secret-value-xyz";
+        assert_eq!(
+            find_secret_in_loose_text(escaped, &env).as_deref(),
+            Some("env:RED")
+        );
+    }
+
+    #[test]
+    fn repo_slug_errors_name_their_source() {
+        let flag = check_repo_slug("../bad", "--logs-repo", EXIT_USAGE);
+        let err = flag.unwrap_err();
+        assert_eq!(err.code, EXIT_USAGE);
+        assert_eq!(err.msg, "--logs-repo must be OWNER/NAME");
+        let recipe = check_repo_slug("a/b/c", "logs_repo in recipe.toml", EXIT_INVALID);
+        let err = recipe.unwrap_err();
+        assert_eq!(err.code, EXIT_INVALID);
+        assert_eq!(err.msg, "logs_repo in recipe.toml must be OWNER/NAME");
+        assert!(check_repo_slug("HaoZeke/agent-ci-logs", "--logs-repo", EXIT_USAGE).is_ok());
+        let repo = require_repo_slug("nope").unwrap_err();
+        assert_eq!(repo.msg, "--repo must be OWNER/NAME");
+        assert_eq!(repo.code, EXIT_USAGE);
     }
 }
