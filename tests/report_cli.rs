@@ -3944,6 +3944,24 @@ fn timeout_ignoring_parent_is_stopped_without_setsid_or_perl() {
 }
 
 #[test]
+fn timeout_reparented_setpgid_writer_is_killed_with_session() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    assert_timeout_leaves_no_writer(
+        "(perl -e '\n\
+           use POSIX ();\n\
+           POSIX::setpgid(0, 0) or die $!;\n\
+           $SIG{TERM} = \"IGNORE\";\n\
+           $SIG{HUP} = \"IGNORE\";\n\
+           sleep 4;\n\
+           open my $fh, \">>\", $ARGV[0] or die $!;\n\
+           print $fh \"LEAKED\\n\";\n\
+         ' '@LOG@' &)\n\
+         sleep 45\n",
+        false,
+    );
+}
+
+#[test]
 fn publish_pending_refuses_bad_logs_repo_before_calling_gh() {
     let _lock = ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
     let scratch = Scratch::new();
