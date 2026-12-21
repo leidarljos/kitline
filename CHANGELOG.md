@@ -63,6 +63,8 @@
   Code sets no default.
   It updates existing files by blob SHA and links status `target_url`
   and comments there.
+  Step logs are read only from inside the report directory, so a
+  skipped step's log path outside it is an invalid report (exit 2).
   `--dry-run` prints the planned `PUT` with content byte length and
   SHA-256 instead of the log body.
   Single-line rendered comment and status fields are sanitized against

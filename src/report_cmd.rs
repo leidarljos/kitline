@@ -4207,6 +4207,8 @@ fn logs_blob_url(logs_repo: &str, path: &str) -> String {
     format!("https://github.com/{logs_repo}/blob/HEAD/{path}")
 }
 
+/// Step logs go through `read_regular_file` because `verify` does not check
+/// the log path of a skipped step with a non-zero exit.
 fn render_logs_markdown(out_dir: &Path, v: &VerifiedReport) -> Result<String, CmdErr> {
     let mut out = String::new();
     out.push_str(&format!(
@@ -4237,8 +4239,7 @@ fn render_logs_markdown(out_dir: &Path, v: &VerifiedReport) -> Result<String, Cm
         if st.log.is_empty() {
             continue;
         }
-        let bytes = fs::read(out_dir.join(&st.log))
-            .map_err(|e| CmdErr::new(EXIT_USAGE, format!("read {}: {e}", st.log)))?;
+        let bytes = read_regular_file(out_dir, &st.log)?;
         let text = String::from_utf8_lossy(&bytes);
         let fence = fence_for(&text);
         out.push_str(&fence);

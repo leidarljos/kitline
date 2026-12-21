@@ -4020,3 +4020,54 @@ fn publish_pending_refuses_bad_logs_repo_before_calling_gh() {
     assert_code(&overridden, 0, "pending flag overrides a bad recipe key");
     assert!(!called.exists(), "gh stub was called during --dry-run");
 }
+
+#[test]
+fn publish_refuses_a_skipped_step_log_outside_the_report() {
+    let scratch = Scratch::new();
+    let (_repo, req, out, _sha, _tree) = good_report(scratch.path(), "skip-log-escape");
+    let outside = scratch.path().join("outside.txt");
+    fs::write(&outside, "OUTSIDE_FILE_MARKER\n").unwrap();
+    let called = scratch.path().join("gh-called");
+    let stub = scratch.path().join("gh-stub.sh");
+    let script = format!(
+        "#!/bin/sh\nprintf called > '{}'\ncat > /dev/null\nprintf '{{\"id\":1}}\\n'\n",
+        called.display()
+    );
+    write_exec(&stub, &script);
+    let original = fs::read_to_string(out.join("report.json")).unwrap();
+    let anchor = "\"skip_reason\": null\n}";
+    assert!(original.contains(anchor), "{original}");
+    let absolute = outside.display().to_string();
+    for log in [absolute.as_str(), "../../outside.txt"] {
+        let step = format!(
+            "{anchor}, {{\"id\": \"test/skipped\", \"job\": \"test\", \"name\": \"skipped\", \
+             \"cmd\": \"echo no\", \"status\": \"skip\", \"exit\": 1, \"duration_ms\": 0, \
+             \"log\": \"{log}\", \"log_sha256\": \"\", \"log_bytes\": 0, \"tail\": [], \
+             \"skip_reason\": \"needs-secret\"}}"
+        );
+        patch_report(&out, |_| original.replacen(anchor, &step, 1));
+        for extra in [&["--dry-run"][..], &[][..]] {
+            let published = Command::new(env!("CARGO_BIN_EXE_kitline"))
+                .env_remove("KITLINE_REPORT_LOGS_REPO")
+                .args(["report", "publish"])
+                .arg(&out)
+                .args(["--repo", "HaoZeke/demo", "--request"])
+                .arg(&req)
+                .args([
+                    "--logs-repo",
+                    "HaoZeke/agent-ci-logs",
+                    "--status",
+                    "--gh-bin",
+                ])
+                .arg(&stub)
+                .args(extra)
+                .output()
+                .unwrap();
+            assert_code(&published, 2, log);
+            assert!(published.stdout.is_empty(), "{log} wrote stdout");
+            let err = String::from_utf8_lossy(&published.stderr);
+            assert!(!err.contains("OUTSIDE_FILE_MARKER"), "{log}: {err}");
+            assert!(!called.exists(), "gh was called for skipped log {log}");
+        }
+    }
+}
