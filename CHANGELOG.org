@@ -9,6 +9,7 @@
 
 ** Fixed
 
+- Keep hidden steps out of the public schedule and node labels on one line.
 - Bound Git pipeline waits and check batch sizes before reading object data.
 - Check that a patch series starts at its stated base and ends at its tip.
 - Reject =.= and =..= as review or patch set identifiers.

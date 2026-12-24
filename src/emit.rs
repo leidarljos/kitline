@@ -1,4 +1,4 @@
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct NodeRep {
     pub id: String,
     pub kind: String,
@@ -69,7 +69,7 @@ pub struct ConflictRep {
     pub private: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Report {
     pub exit: i32,
     pub reasons: Vec<String>,
@@ -105,7 +105,7 @@ pub fn render(rep: &Report, public: bool) -> String {
         if public && n.private {
             continue;
         }
-        s.push_str(&format!("** {}\n\n", n.id));
+        s.push_str(&format!("** {}\n\n", n.id.replace(['\n', '\r'], " ")));
         s.push_str(&format!("kind: {}\n", n.kind));
         s.push_str(&format!("repo: {}\n", n.repo));
         s.push_str(&format!("branch: {}\n", n.branch));
@@ -211,19 +211,30 @@ pub fn render(rep: &Report, public: bool) -> String {
             .collect();
         if !visible_waves.is_empty() {
             s.push_str("* Schedule\n\n");
+            let parallelism = if public {
+                visible_waves
+                    .iter()
+                    .map(|(_, ids)| ids.len())
+                    .max()
+                    .unwrap_or(0)
+            } else {
+                rep.max_parallelism
+            };
             s.push_str(&format!(
                 "waves: {} max parallelism: {}\n",
                 visible_waves.len(),
-                rep.max_parallelism
+                parallelism
             ));
-            let visible_cp: Vec<&str> = rep
-                .critical_path
-                .iter()
-                .filter(|id| !public || !rep.nodes.iter().any(|n| &n.id == *id && n.private))
-                .map(String::as_str)
-                .collect();
-            if !visible_cp.is_empty() {
-                s.push_str(&format!("critical path: {}\n", visible_cp.join(" -> ")));
+            let hide_cp = public
+                && rep
+                    .critical_path
+                    .iter()
+                    .any(|id| rep.nodes.iter().any(|n| &n.id == id && n.private));
+            if !hide_cp && !rep.critical_path.is_empty() {
+                s.push_str(&format!(
+                    "critical path: {}\n",
+                    rep.critical_path.join(" -> ")
+                ));
             }
             for (wave, ids) in visible_waves {
                 s.push_str(&format!("wave {wave}: {}\n", ids.join(", ")));
@@ -272,7 +283,8 @@ pub fn render(rep: &Report, public: bool) -> String {
             if public && priv_node {
                 continue;
             }
-            s.push_str(&format!("command block: {}\n", b.id));
+            let name = b.id.replace(['\n', '\r'], " ");
+            s.push_str(&format!("command block: {name}\n"));
             for line in &b.lines {
                 s.push_str(line);
                 s.push('\n');
@@ -286,7 +298,8 @@ pub fn render(rep: &Report, public: bool) -> String {
 pub fn script_of(blocks: &[Block]) -> String {
     let mut s = String::from("#!/bin/sh\nset -eu\n");
     for b in blocks {
-        s.push_str(&format!("\n# node: {}\n", sh_quote(&b.id)));
+        let name = b.id.replace(['\n', '\r'], " ");
+        s.push_str(&format!("\n# node: {}\n", sh_quote(&name)));
         for line in &b.lines {
             s.push_str(line);
             s.push('\n');
@@ -298,4 +311,54 @@ pub fn script_of(blocks: &[Block]) -> String {
 
 pub fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn public_schedule_does_not_join_across_a_hidden_step() {
+        let report = Report {
+            nodes: vec![NodeRep {
+                private: true,
+                id: "hidden".into(),
+                ..Default::default()
+            }],
+            waves: vec![ScheduleWave {
+                wave: 1,
+                nodes: vec!["visible".into(), "hidden".into()],
+            }],
+            critical_path: vec!["visible".into(), "hidden".into(), "end".into()],
+            max_parallelism: 2,
+            ..Default::default()
+        };
+        let public = render(&report, true);
+        assert!(public.contains("max parallelism: 1"));
+        assert!(!public.contains("hidden"));
+        assert!(!public.contains("critical path:"));
+        let full = render(&report, false);
+        assert!(full.contains("max parallelism: 2"));
+        assert!(full.contains("visible -> hidden -> end"));
+    }
+
+    #[test]
+    fn node_names_stay_within_one_comment_or_heading() {
+        let report = Report {
+            nodes: vec![NodeRep {
+                id: "one\n* extra".into(),
+                ..Default::default()
+            }],
+            blocks: vec![Block {
+                id: "two\r\nextra".into(),
+                lines: vec!["true".into()],
+            }],
+            ..Default::default()
+        };
+        assert!(!render(&report, false).contains("\n* extra"));
+        let script = script_of(&report.blocks);
+        assert!(!script.contains("\nextra"));
+        assert!(!script.contains('\r'));
+        assert!(script.lines().any(|line| line == "true"));
+    }
 }
