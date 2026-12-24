@@ -261,3 +261,39 @@ fn cli_default_store_uses_xdg_deedar_store_and_emits_capnp() {
     );
     assert!(url_store.join("deeds").is_dir());
 }
+
+#[test]
+fn preflight_reports_every_missing_identity_and_pins_valid_endpoints() {
+    let scratch = Scratch::new();
+    let repo = scratch.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    git(repo, &["config", "user.name", "Test User"]);
+    git(repo, &["config", "user.email", "test@example.invalid"]);
+    let commit = |msg: &str| {
+        fs::write(repo.join("item"), msg).unwrap();
+        git(repo, &["add", "item"]);
+        git(repo, &["commit", "-q", "-m", msg]);
+        git(repo, &["rev-parse", "HEAD"])
+    };
+    let base = commit("initial");
+    let one = commit("first");
+    let two = commit("second");
+    let run = |range: &str| kitline(&["kit", "preflight", range, "--repo", repo.to_str().unwrap()]);
+    let failed = run(&format!("{base}..{two}"));
+    assert!(!failed.status.success());
+    let err = String::from_utf8_lossy(&failed.stderr);
+    for expected in [&one[..], &two, "kitline stamp", "kitline track --strict"] {
+        assert!(err.contains(expected), "{err}");
+    }
+    let stamp = kitline(&["stamp", "-m", "third"]);
+    assert!(stamp.status.success());
+    let tip = commit(std::str::from_utf8(&stamp.stdout).unwrap());
+    let result = run(&format!("{two}..{tip}"));
+    assert!(result.status.success(), "{result:?}");
+    let output = String::from_utf8_lossy(&result.stdout);
+    assert!(output.contains(&format!("base {two}")));
+    assert!(output.contains(&format!("tip  {tip}")));
+    assert!(output.contains("rev  "));
+    assert!(!run(&format!("{tip}..{tip}")).status.success());
+    assert!(git(repo, &["status", "--porcelain"]).is_empty());
+}

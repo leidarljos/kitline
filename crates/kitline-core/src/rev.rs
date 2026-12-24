@@ -73,7 +73,7 @@ struct CommitMeta {
     parents: Vec<String>,
 }
 
-fn resolve(repo: &Path, spec: &str) -> Result<ObjectId> {
+pub(crate) fn resolve(repo: &Path, spec: &str) -> Result<ObjectId> {
     if spec.is_empty() || spec.starts_with('-') {
         return Err(Error::Git(format!("invalid revision spec `{spec}`")));
     }

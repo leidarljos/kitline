@@ -18,6 +18,14 @@ struct KitCli {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Check a series and its change IDs without writing a kit or a deed.
+    Preflight {
+        /// Commit range BASE..TIP.
+        range: String,
+        /// Repository containing the range.
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
+    },
     /// Pack BASE..TIP into a kit directory (bundle, mbox, manifest, sums).
     Make {
         /// Commit range BASE..TIP; every commit in the range must carry Kitline-Change.
@@ -175,6 +183,14 @@ fn emit_summary(
 
 fn dispatch(cmd: Action) -> Result<(), String> {
     match cmd {
+        Action::Preflight { range, repo } => {
+            let (series, tip) =
+                kitline_core::kit_preflight(&repo, &range).map_err(|e| e.to_string())?;
+            println!("base {}", series.base.as_str());
+            println!("tip  {}", tip.as_str());
+            println!("rev  {}", series.rev);
+            Ok(())
+        }
         Action::Make {
             range,
             out,
