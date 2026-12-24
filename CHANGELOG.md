@@ -53,6 +53,7 @@
 
 ### Fixed
 
+- Bound Git pipeline waits and check batch sizes before reading object data.
 - Check that a patch series starts at its stated base and ends at its tip.
 - Reject `.` and `..` as review or patch set identifiers.
 - Secret-gist publishing (`--gist`) is removed because unlisted gists

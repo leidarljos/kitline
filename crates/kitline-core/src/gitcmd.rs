@@ -9,6 +9,7 @@ use crate::error::{Error, Result};
 pub const GIT_TIMEOUT_ENV: &str = "KITLINE_GIT_TIMEOUT_SECS";
 /// Default timeout for a single git subprocess or pipeline.
 pub const DEFAULT_GIT_TIMEOUT_SECS: u64 = 120;
+const MAX_GIT_TIMEOUT_SECS: u64 = 24 * 60 * 60;
 const WAIT_BACKOFF_MS: &[u64] = &[1, 2, 4, 8, 20];
 
 #[derive(Debug)]
@@ -108,19 +109,29 @@ fn kill_process_group(pid: u32) {
 #[cfg(not(unix))]
 fn kill_process_group(_pid: u32) {}
 
+fn deadline_after(timeout: Duration) -> Instant {
+    Instant::now()
+        .checked_add(timeout)
+        .unwrap_or_else(|| Instant::now() + Duration::from_secs(MAX_GIT_TIMEOUT_SECS))
+}
+
 fn poll_child_until(
     child: &mut Child,
     timeout: Duration,
     label: &str,
     kill_pgrp: bool,
+    drained: impl Fn() -> bool,
 ) -> std::io::Result<ExitStatus> {
-    let deadline = Instant::now() + timeout;
+    let deadline = deadline_after(timeout);
     let mut step = 0usize;
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return Ok(status),
-            Ok(None) => {}
+            Ok(Some(status)) if !kill_pgrp || drained() => return Ok(status),
+            Ok(_) => {}
             Err(err) => {
+                if kill_pgrp {
+                    kill_process_group(child.id());
+                }
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(err);
@@ -149,6 +160,8 @@ fn poll_child_until(
 }
 
 fn kill_and_reap(child: &mut Child, status: &mut Option<ExitStatus>) {
+    // A pipe may still have a writer in the group after its leader exits.
+    kill_process_group(child.id());
     if status.is_none() {
         let _ = child.kill();
         let _ = child.wait();
@@ -160,8 +173,9 @@ fn poll_pair_until(
     right: &mut Child,
     timeout: Duration,
     label: &str,
+    drained: impl Fn() -> bool,
 ) -> std::io::Result<(ExitStatus, ExitStatus)> {
-    let deadline = Instant::now() + timeout;
+    let deadline = deadline_after(timeout);
     let mut step = 0usize;
     let mut left_status: Option<ExitStatus> = None;
     let mut right_status: Option<ExitStatus> = None;
@@ -189,7 +203,9 @@ fn poll_pair_until(
             }
         }
         if let (Some(ls), Some(rs)) = (left_status, right_status) {
-            return Ok((ls, rs));
+            if drained() {
+                return Ok((ls, rs));
+            }
         }
         let now = Instant::now();
         if now >= deadline {
@@ -208,6 +224,10 @@ fn poll_pair_until(
         let remaining = deadline.saturating_duration_since(now);
         std::thread::sleep(wait.min(remaining));
     }
+}
+
+fn finished<T>(thread: &Option<std::thread::ScopedJoinHandle<'_, T>>) -> bool {
+    thread.as_ref().is_none_or(|handle| handle.is_finished())
 }
 
 fn wait_output_inner(
@@ -240,7 +260,9 @@ fn wait_output_inner(
         let out_reader = spawn_drain(scope, stdout_pipe);
         let err_reader = spawn_drain(scope, stderr_pipe);
 
-        let status = poll_child_until(&mut child, timeout, label, kill_pgrp);
+        let status = poll_child_until(&mut child, timeout, label, kill_pgrp, || {
+            finished(&feeder) && finished(&out_reader) && finished(&err_reader)
+        });
 
         stdin_err = join_feeder(feeder);
         stdout_res = join_drain(out_reader);
@@ -296,7 +318,8 @@ pub fn wait_pgrp_output_with_timeout(
 }
 
 /// Wait for a two-child pipeline (`left | right`) with concurrent pipe draining and a shared timeout.
-/// Kills and reaps both children if `timeout` elapses.
+/// Call [`set_process_group`] on each command before spawning it. A timeout
+/// then stops both process groups, including writers still holding pipes open.
 pub fn wait_pipeline_with_timeout(
     mut left: Child,
     mut right: Child,
@@ -330,7 +353,12 @@ pub fn wait_pipeline_with_timeout(
         let r_out_reader = spawn_drain(scope, right_out_pipe);
         let r_err_reader = spawn_drain(scope, right_err_pipe);
 
-        let pair = poll_pair_until(&mut left, &mut right, timeout, label);
+        let pair = poll_pair_until(&mut left, &mut right, timeout, label, || {
+            finished(&feeder)
+                && finished(&l_err_reader)
+                && finished(&r_out_reader)
+                && finished(&r_err_reader)
+        });
 
         stdin_err = join_feeder(feeder);
         left_err_res = join_drain(l_err_reader);
@@ -376,10 +404,10 @@ pub fn git_stdin(repo: Option<&Path>, args: &[&str], stdin: Option<&[u8]>) -> Re
         cmd.stdin(Stdio::null());
     }
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    set_process_group(&mut cmd);
     let child = cmd.spawn().map_err(|e| Error::Git(e.to_string()))?;
     let label = args.first().copied().unwrap_or("git");
-    let out = wait_output_with_timeout(child, stdin, git_timeout(), label)
-        .map_err(|e| Error::Git(e.to_string()))?;
+    let out = wait_pgrp_output_with_timeout(child, stdin, git_timeout(), label)?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         return Err(Error::Git(format!("{}: {}", args.join(" "), err.trim())));
@@ -411,9 +439,13 @@ pub fn cat_file_batch(repo: &Path, specs: &[String]) -> Result<Vec<Option<BatchO
         input.push(b'\n');
     }
     let raw = git_stdin(Some(repo), &["cat-file", "--batch"], Some(&input))?;
-    let mut out = Vec::with_capacity(specs.len());
+    parse_batch(&raw, specs.len())
+}
+
+fn parse_batch(raw: &[u8], count: usize) -> Result<Vec<Option<BatchObject>>> {
+    let mut out = Vec::with_capacity(count);
     let mut pos = 0usize;
-    for _ in specs {
+    for _ in 0..count {
         let Some(rel_nl) = raw[pos..].iter().position(|&b| b == b'\n') else {
             return Err(Error::Git("truncated cat-file --batch header".into()));
         };
@@ -434,11 +466,14 @@ pub fn cat_file_batch(repo: &Path, specs: &[String]) -> Result<Vec<Option<BatchO
         let size: usize = parts[2]
             .parse()
             .map_err(|_| Error::Git(format!("bad cat-file --batch size: {header}")))?;
-        if pos + size + 1 > raw.len() {
+        let Some(end) = pos.checked_add(size).and_then(|n| n.checked_add(1)) else {
+            return Err(Error::Git(format!("bad cat-file --batch size: {header}")));
+        };
+        if end > raw.len() || raw[end - 1] != b'\n' {
             return Err(Error::Git("truncated cat-file --batch body".into()));
         }
-        let body = raw[pos..pos + size].to_vec();
-        pos += size + 1;
+        let body = raw[pos..end - 1].to_vec();
+        pos = end;
         out.push(Some((kind, body)));
     }
     Ok(out)
@@ -619,6 +654,7 @@ impl DiffRepo {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        set_process_group(&mut diff_cmd);
         let mut diff_child = diff_cmd.spawn().map_err(|e| Error::Git(e.to_string()))?;
         let diff_stdout = diff_child
             .stdout
@@ -634,9 +670,11 @@ impl DiffRepo {
             .stdin(Stdio::from(diff_stdout))
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        set_process_group(&mut pid_cmd);
         let pid_child = match pid_cmd.spawn() {
             Ok(child) => child,
             Err(e) => {
+                kill_process_group(diff_child.id());
                 let _ = diff_child.kill();
                 let _ = diff_child.wait();
                 return Err(Error::Git(e.to_string()));
@@ -645,7 +683,14 @@ impl DiffRepo {
 
         let label = format!("{} | patch-id", args.first().copied().unwrap_or("diff"));
         let piped = wait_pipeline_with_timeout(diff_child, pid_child, None, git_timeout(), &label)
-            .map_err(|e| Error::Git(e.to_string()))?;
+            .map_err(|e| {
+                let text = e.to_string();
+                if e.kind() == std::io::ErrorKind::TimedOut {
+                    Error::Timeout(text)
+                } else {
+                    Error::Git(text)
+                }
+            })?;
         if !piped.left.status.success() {
             let err = String::from_utf8_lossy(&piped.left.stderr);
             return Err(Error::Git(format!("{}: {}", args.join(" "), err.trim())));
@@ -726,6 +771,29 @@ fn remove_checkout_guard(info: &Path) -> Result<()> {
 mod timeout_tests {
     use super::*;
     use std::process::Command;
+
+    #[test]
+    fn extreme_deadline_and_batch_sizes_are_checked() {
+        assert!(deadline_after(Duration::MAX) > Instant::now());
+        let header = format!("oid blob {}\n", usize::MAX);
+        assert!(parse_batch(header.as_bytes(), 1).is_err());
+        assert!(parse_batch(b"oid blob 1\nx?", 1).is_err());
+        assert!(parse_batch(b"oid blob 1\nx\n", 1).is_ok());
+    }
+
+    #[test]
+    fn pipeline_times_out_even_after_one_leader_exits() {
+        let mut left = Command::new("true");
+        let mut right = Command::new("sleep");
+        right.arg("5");
+        set_process_group(&mut left);
+        set_process_group(&mut right);
+        let left = left.spawn().unwrap();
+        let right = right.spawn().unwrap();
+        let timeout = Duration::from_millis(100);
+        let err = wait_pipeline_with_timeout(left, right, None, timeout, "pipeline").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    }
 
     #[test]
     fn wait_output_kills_hung_subprocess_on_timeout() {
