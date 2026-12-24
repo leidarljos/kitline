@@ -139,6 +139,11 @@ Code sets no default (for example, use =HaoZeke/agent-ci-logs=).
 When set, =publish= commits scrubbed step logs there and links
 statuses and comments to that file.
 
+This example keeps its recipe beside the repository. The file
+=owner-repo.toml= corresponds to =owner/repo=. Both recipe lookup and
+request staging use that directory. The last command prints the
+status that would be published.
+
 #+begin_src sh
 (
     set -eu
@@ -147,12 +152,15 @@ statuses and comments to that file.
     cd "$run/repo"
     git config user.email >/dev/null || git config user.email example@example.invalid
     git config user.name >/dev/null || git config user.name "Example"
+    printf '%s\n' 'ok' > sample.txt
+    git add sample.txt
+    git commit -q -m "test: add report input"
+    mkdir "$run/recipes"
     printf '%s\n' 'version = 1' '[[job]]' 'name = "test"' '[[job.step]]' \
-      'name = "unit"' 'run = "echo ok"' > .agent-ci.toml
-    git add .agent-ci.toml
-    git commit -q -m "chore: add agent-ci recipe"
-    kitline report recipe . --sha HEAD
-    kitline report request . --sha HEAD --out "$run/req" --repo owner/repo
+      'name = "unit"' 'run = "cat sample.txt"' > "$run/recipes/owner-repo.toml"
+    kitline report recipe . --sha HEAD --repo owner/repo --override-dir "$run/recipes"
+    kitline report request . --sha HEAD --out "$run/req" --repo owner/repo \
+      --override-dir "$run/recipes"
     sh "$run/req/ci-run.sh" "$run/out"
     kitline report verify "$run/out" --request "$run/req" --repo . --strict
     kitline report publish "$run/out" --repo owner/repo --request "$run/req" \
