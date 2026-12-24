@@ -55,6 +55,7 @@
 
 ### Fixed
 
+- Verify branch tips by their exact bytes when the ref name is not valid UTF-8.
 - Require each kit checksum exactly once and refuse symlinks or special files among the five members.
 - Report missing change IDs together and check the pinned series with `kitline kit preflight BASE..TIP`.
 - Keep hidden steps out of the public schedule and node labels on one line.

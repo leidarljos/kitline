@@ -131,7 +131,7 @@ git branch -D tmp-nbsp
 git update-ref "$(printf 'refs/heads/trail\302\240')" "$fork"
 
 # A byte that is not UTF-8. Ancestor of trunk, so the row is DROP.
-git update-ref "$(printf 'refs/heads/bad\377name')" "$fork"
+printf 'create refs/heads/bad\377name\000%s\000' "$fork" | git update-ref --stdin -z
 
 # A bar in the name. Unique work, so the row is open / rest.
 git checkout -q -b tmp-bar "$fork"

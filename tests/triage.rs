@@ -232,15 +232,32 @@ fn git_raw(dir: &Path, args: &[&[u8]]) -> Vec<u8> {
     out.stdout
 }
 
-fn move_drop(repo: &Path, name: &[u8]) {
-    git_raw(repo, &[b"checkout", b"-q", b"--detach", name]);
+// Keep ref names as bytes throughout the fixture, including the one
+// that cannot be represented as a UTF-8 command argument.
+fn set_branch_tip(repo: &Path, name: &[u8], oid: &[u8]) {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let mut child = Command::new("git")
+        .args(["update-ref", "--stdin", "-z"])
+        .current_dir(repo)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let request = [b"update ".as_slice(), name, b"\0", oid, b"\0\0"].concat();
+    child.stdin.take().unwrap().write_all(&request).unwrap();
+    assert!(child.wait().unwrap().success());
+}
+
+fn move_drop(repo: &Path, name: &[u8], base: &[u8]) {
+    git_raw(repo, &[b"checkout", b"-q", b"--detach", base]);
     fs::write(repo.join("moved.txt"), b"moved\n").unwrap();
     git_raw(repo, &[b"add", b"moved.txt"]);
     git_raw(repo, &[b"commit", b"-qm", b"move the drop head"]);
     let tip = fs::read_to_string(repo.join(".git/HEAD")).unwrap();
     let tip = tip.trim().as_bytes().to_vec();
     assert_eq!(tip.len(), 40, "{}", String::from_utf8_lossy(&tip));
-    git_raw(repo, &[b"update-ref", name, &tip]);
+    set_branch_tip(repo, name, &tip);
 }
 
 fn verify_names(plan: &Path, needle: &str) {
@@ -648,8 +665,6 @@ fn p22_verify_fails_after_drop_moves() {
     assert_eq!(plan.section.get(&trail).map(String::as_str), Some("DROP"));
     let bad = "refs/heads/bad\\377name";
     assert_eq!(plan.section.get(bad).map(String::as_str), Some("DROP"));
-    move_drop(&repo, trail.as_bytes());
-    verify_names(&plan_path, &trail);
     let trail_sha = plan
         .rows
         .get(&trail)
@@ -658,10 +673,10 @@ fn p22_verify_fails_after_drop_moves() {
         .unwrap()
         .as_bytes()
         .to_vec();
-    git_raw(&repo, &[b"update-ref", trail.as_bytes(), &trail_sha]);
+    move_drop(&repo, trail.as_bytes(), &trail_sha);
+    verify_names(&plan_path, &trail);
+    set_branch_tip(&repo, trail.as_bytes(), &trail_sha);
     git_raw(&repo, &[b"checkout", b"-qf", b"main"]);
-    move_drop(&repo, b"refs/heads/bad\xffname");
-    verify_names(&plan_path, bad);
     let bad_sha = plan
         .rows
         .get(bad)
@@ -670,7 +685,9 @@ fn p22_verify_fails_after_drop_moves() {
         .unwrap()
         .as_bytes()
         .to_vec();
-    git_raw(&repo, &[b"update-ref", b"refs/heads/bad\xffname", &bad_sha]);
+    move_drop(&repo, b"refs/heads/bad\xffname", &bad_sha);
+    verify_names(&plan_path, bad);
+    set_branch_tip(&repo, b"refs/heads/bad\xffname", &bad_sha);
     git_raw(&repo, &[b"checkout", b"-qf", b"main"]);
     let tag = git(&repo, &["rev-parse", "refs/tags/v1"]);
     // checkout of the full ref detaches, so point the branch at the new commit.
