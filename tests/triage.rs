@@ -789,7 +789,9 @@ fn p22_verify_fails_after_drop_moves() {
         named_dir.canonicalize().unwrap().to_str().unwrap()
     );
     assert!(recorded.ends_with('\u{00a0}'), "{recorded}");
-    move_drop(&named_dir, b"refs/heads/v1");
+    let named_v1 = git(&named_dir, &["rev-parse", "--verify", "refs/heads/v1"]);
+    move_drop(&named_dir, b"refs/heads/v1", named_v1.as_bytes());
+    assert_ne!(git(&named_dir, &["rev-parse", "refs/heads/v1"]), named_v1);
     assert_eq!(git(&plain_dir, &["rev-parse", "refs/heads/v1"]), plain_v1);
     let moved_repo = Command::new(env!("CARGO_BIN_EXE_kitline"))
         .args(["triage", "verify", repo_plan.to_str().unwrap()])
