@@ -12,8 +12,13 @@ those flags are set.
 replays that range onto a new base.
 
 #+begin_src sh
-git clone --bare https://github.com/leidarljos/ljos.git /tmp/ljos.git
-kitline triage /tmp/ljos.git --trunk main --out plan.org
+(
+    set -eu
+    run=$(mktemp -d "${TMPDIR:-/tmp}/kitline-bare.XXXXXXXX")
+    git clone --bare https://github.com/leidarljos/ljos.git "$run/ljos.git"
+    kitline triage "$run/ljos.git" --trunk main --out "$run/plan.org"
+    printf '%s\n' "$run/plan.org"
+)
 #+end_src
 
 plan.org lists KEEP, DROP, REBASE, REST, UNSORTED, STACKS, and ORDER.
@@ -23,19 +28,26 @@ private checkout of the clean merge tree, apart from =applies= and
 =conflicts=. =--resume= continues from =<out>.partial= when the
 branch, sha, trunk, check command, and keep globs match.
 
+Each example prints the location of its work. The second makes two
+empty commits in a fresh repository. It uses your Git identity when
+configured and sets a local example identity for any missing fields.
+
 #+begin_src sh
-rm -rf /tmp/kitline-qs
-git init -b main /tmp/kitline-qs
-cd /tmp/kitline-qs
-git config user.email rgoswami@ieee.org
-git config user.name "Rohit Goswami"
-git config commit.gpgsign false
-git commit --allow-empty -m "init"
-kitline triage . --trunk main --out plan.org
-kitline triage verify plan.org
-kitline stamp -m "subject line" > msg.txt
-git commit --allow-empty -F msg.txt
-kitline track HEAD
+(
+    set -eu
+    run=$(mktemp -d "${TMPDIR:-/tmp}/kitline-qs.XXXXXXXX")
+    git init -b main "$run"
+    cd "$run"
+    git config user.email >/dev/null || git config user.email example@example.invalid
+    git config user.name >/dev/null || git config user.name "Example"
+    git commit --allow-empty -m "init"
+    kitline triage . --trunk main --out plan.org
+    kitline triage verify plan.org
+    kitline stamp -m "subject line" > msg.txt
+    git commit --allow-empty -F msg.txt
+    kitline track HEAD
+    pwd
+)
 #+end_src
 
 verify re-checks every DROP row, parent-before-child order, cited
