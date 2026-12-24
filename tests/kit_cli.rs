@@ -53,6 +53,20 @@ fn kitline(args: &[&str]) -> Output {
 }
 
 #[test]
+fn help_lists_the_read_only_check_and_the_expected_range() {
+    let output = kitline(&["--help"]);
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("kitline kit preflight BASE..TIP"), "{text}");
+    assert!(
+        text.lines().any(|line| {
+            line.contains("kitline kit verify") && line.contains("--expect BASE..TIP")
+        }),
+        "{text}"
+    );
+}
+
+#[test]
 fn cli_make_no_deed_then_verify_and_freeze_round_trip() {
     let scratch = Scratch::new();
     let repo = scratch.path().join("repo");

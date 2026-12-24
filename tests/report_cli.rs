@@ -97,6 +97,9 @@ fn init_repo(dir: &Path) {
     git(dir, &["config", "user.name", "Test User"]);
     git(dir, &["config", "user.email", "test@example.invalid"]);
     git(dir, &["config", "commit.gpgsign", "false"]);
+    // Git reads the user's XDG ignore file even with an empty global config.
+    // Keep recipe inputs independent of patterns on the host.
+    git(dir, &["config", "core.excludesFile", ".git/info/exclude"]);
 }
 
 fn commit_file(dir: &Path, name: &str, body: &str, message: &str) -> (String, String) {
@@ -3756,34 +3759,65 @@ fn publish_help_does_not_print_the_logs_repo_variable() {
     assert!(top_text.contains("private logs repository"), "{top_text}");
 }
 
-/// PATH of every current executable except the session launchers, so the
-/// runner has to fall back to a plain `sh -c` for a timed step.
-fn path_without(dir: &Path, deny: &[&str]) -> String {
-    let path = std::env::var("PATH").unwrap_or_default();
+/// Hide the session launchers while keeping the other PATH entries in
+/// order. A wrapper can need the next executable with the same name.
+fn path_without(dir: &Path, deny: &[&str]) -> std::ffi::OsString {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    filtered_path(dir, std::env::split_paths(&path), deny)
+}
+
+fn filtered_path(
+    dir: &Path,
+    entries: impl IntoIterator<Item = PathBuf>,
+    deny: &[&str],
+) -> std::ffi::OsString {
+    let mut result = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
-    for entry in std::env::split_paths(&path) {
-        let rd = match fs::read_dir(&entry) {
-            Ok(rd) => rd,
-            Err(_) => continue,
+    for entry in entries {
+        let Ok(source) = entry.canonicalize() else {
+            continue;
         };
+        let Ok(rd) = fs::read_dir(&source) else {
+            continue;
+        };
+        if !seen.insert(source) {
+            continue;
+        }
+        let dest = dir.join(result.len().to_string());
+        fs::create_dir(&dest).unwrap();
         for item in rd.flatten() {
             let name = item.file_name();
-            let name = name.to_string_lossy();
-            let kind = match item.file_type() {
-                Ok(kind) => kind,
-                Err(_) => continue,
-            };
-            if kind.is_dir()
-                || deny.iter().any(|den| *den == name)
-                || !seen.insert(name.to_string())
-            {
+            if deny.iter().any(|den| name == *den) || item.file_type().is_ok_and(|t| t.is_dir()) {
                 continue;
             }
-            let dest = dir.join(name.as_ref());
-            let _ = std::os::unix::fs::symlink(item.path(), dest);
+            std::os::unix::fs::symlink(item.path(), dest.join(name)).unwrap();
+        }
+        result.push(dest);
+    }
+    std::env::join_paths(result).unwrap()
+}
+
+#[test]
+fn filtered_path_keeps_wrappers_and_their_delegates_in_order() {
+    let scratch = Scratch::new();
+    let dirs = ["first", "second"].map(|name| scratch.path().join(name));
+    for dir in &dirs {
+        fs::create_dir(dir).unwrap();
+        for tool in ["program", "setsid", "perl"] {
+            write_exec(&dir.join(tool), "#!/bin/sh\nexit 0\n");
         }
     }
-    dir.display().to_string()
+    let path = filtered_path(scratch.path(), dirs.clone(), &["setsid", "perl"]);
+    let filtered: Vec<_> = std::env::split_paths(&path).collect();
+    assert_eq!(filtered.len(), dirs.len());
+    for (bin, source) in filtered.iter().zip(dirs) {
+        assert_eq!(
+            bin.join("program").canonicalize().unwrap(),
+            source.join("program").canonicalize().unwrap()
+        );
+        assert!(!bin.join("setsid").exists());
+        assert!(!bin.join("perl").exists());
+    }
 }
 
 /// Runs one timed step under dash and bash and checks that no survivor

@@ -12,8 +12,13 @@ those flags are set.
 replays that range onto a new base.
 
 #+begin_src sh
-git clone --bare https://github.com/leidarljos/ljos.git /tmp/ljos.git
-kitline triage /tmp/ljos.git --trunk main --out plan.org
+(
+    set -eu
+    run=$(mktemp -d "${TMPDIR:-/tmp}/kitline-bare.XXXXXXXX")
+    git clone --bare https://github.com/leidarljos/ljos.git "$run/ljos.git"
+    kitline triage "$run/ljos.git" --trunk main --out "$run/plan.org"
+    printf '%s\n' "$run/plan.org"
+)
 #+end_src
 
 plan.org lists KEEP, DROP, REBASE, REST, UNSORTED, STACKS, and ORDER.
@@ -23,19 +28,26 @@ private checkout of the clean merge tree, apart from =applies= and
 =conflicts=. =--resume= continues from =<out>.partial= when the
 branch, sha, trunk, check command, and keep globs match.
 
+Each example prints the location of its work. The second makes two
+empty commits in a fresh repository. It uses your Git identity when
+configured and sets a local example identity for any missing fields.
+
 #+begin_src sh
-rm -rf /tmp/kitline-qs
-git init -b main /tmp/kitline-qs
-cd /tmp/kitline-qs
-git config user.email rgoswami@ieee.org
-git config user.name "Rohit Goswami"
-git config commit.gpgsign false
-git commit --allow-empty -m "init"
-kitline triage . --trunk main --out plan.org
-kitline triage verify plan.org
-kitline stamp -m "subject line" > msg.txt
-git commit --allow-empty -F msg.txt
-kitline track HEAD
+(
+    set -eu
+    run=$(mktemp -d "${TMPDIR:-/tmp}/kitline-qs.XXXXXXXX")
+    git init -b main "$run"
+    cd "$run"
+    git config user.email >/dev/null || git config user.email example@example.invalid
+    git config user.name >/dev/null || git config user.name "Example"
+    git commit --allow-empty -m "init"
+    kitline triage . --trunk main --out plan.org
+    kitline triage verify plan.org
+    kitline stamp -m "subject line" > msg.txt
+    git commit --allow-empty -F msg.txt
+    kitline track HEAD
+    pwd
+)
 #+end_src
 
 verify re-checks every DROP row, parent-before-child order, cited
@@ -72,11 +84,22 @@ to =make= and to the recipient's =verify --expect=. A branch name, short
 ID or mismatch fails before the recipient opens or writes a store.
 Use the same pins when freezing the verified series.
 
+Run this example in a repository with a stamped series above =main=.
+It keeps the sample store under the same private directory as the kit.
+For a handoff the recipient takes the full IDs from the agreed request.
+
 #+begin_src sh
-kitline kit preflight BASE..TIP --repo .
-kitline kit make "$base..$tip" --out /tmp/kit --repo . --no-deed
-kitline kit verify /tmp/kit --repo . --expect "$base..$tip" --no-deed
-kitline kit verify /tmp/kit --repo . --expect "$base..$tip" --freeze
+(
+    set -eu
+    run=$(mktemp -d "${TMPDIR:-/tmp}/kitline-receive.XXXXXXXX")
+    base=$(git rev-parse --verify 'main^{commit}')
+    tip=$(git rev-parse --verify 'HEAD^{commit}')
+    kitline kit preflight "$base..$tip" --repo .
+    kitline kit make "$base..$tip" --out "$run/kit" --repo . --no-deed
+    kitline kit verify "$run/kit" --repo . --expect "$base..$tip" --no-deed
+    kitline kit verify "$run/kit" --repo . --expect "$base..$tip" --freeze --store "$run/store"
+    printf '%s\n' "$run"
+)
 #+end_src
 
 =kitline restack= replays =BASE..TIP= onto =NEW= and prints one round
@@ -116,19 +139,32 @@ Code sets no default (for example, use =HaoZeke/agent-ci-logs=).
 When set, =publish= commits scrubbed step logs there and links
 statuses and comments to that file.
 
+This example keeps its recipe beside the repository. The file
+=owner-repo.toml= corresponds to =owner/repo=. Both recipe lookup and
+request staging use that directory. The last command prints the
+status that would be published.
+
 #+begin_src sh
-git init -q -b develop /tmp/agent-ci-demo
-cd /tmp/agent-ci-demo
-git config user.email rgoswami@ieee.org
-git config user.name "Rohit Goswami"
-printf '%s\n' 'version = 1' '[[job]]' 'name = "test"' '[[job.step]]' \
-  'name = "unit"' 'run = "echo ok"' > .agent-ci.toml
-git add .agent-ci.toml
-git commit -q -m "chore: add agent-ci recipe"
-kitline report recipe . --sha HEAD
-kitline report request . --sha HEAD --out /tmp/req --repo owner/repo
-sh /tmp/req/ci-run.sh /tmp/out
-kitline report verify /tmp/out --request /tmp/req --repo . --strict
-kitline report publish /tmp/out --repo owner/repo --request /tmp/req \
-  --repo-dir . --status --dry-run
+(
+    set -eu
+    run=$(mktemp -d "${TMPDIR:-/tmp}/kitline-report.XXXXXXXX")
+    git init -q -b develop "$run/repo"
+    cd "$run/repo"
+    git config user.email >/dev/null || git config user.email example@example.invalid
+    git config user.name >/dev/null || git config user.name "Example"
+    printf '%s\n' 'ok' > sample.txt
+    git add sample.txt
+    git commit -q -m "test: add report input"
+    mkdir "$run/recipes"
+    printf '%s\n' 'version = 1' '[[job]]' 'name = "test"' '[[job.step]]' \
+      'name = "unit"' 'run = "cat sample.txt"' > "$run/recipes/owner-repo.toml"
+    kitline report recipe . --sha HEAD --repo owner/repo --override-dir "$run/recipes"
+    kitline report request . --sha HEAD --out "$run/req" --repo owner/repo \
+      --override-dir "$run/recipes"
+    sh "$run/req/ci-run.sh" "$run/out"
+    kitline report verify "$run/out" --request "$run/req" --repo . --strict
+    kitline report publish "$run/out" --repo owner/repo --request "$run/req" \
+      --repo-dir . --status --dry-run
+    printf '%s\n' "$run"
+)
 #+end_src
