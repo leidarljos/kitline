@@ -562,9 +562,17 @@ fn write_sums(dir: &Path) -> Result<()> {
 }
 
 fn check_sums(dir: &Path) -> Result<()> {
+    for name in FILES {
+        let meta = std::fs::symlink_metadata(dir.join(name))
+            .map_err(|e| Error::Kit(format!("{name}: {e}")))?;
+        if !meta.is_file() {
+            return Err(Error::Kit(format!("{name} must be a regular file")));
+        }
+    }
     let text =
         std::fs::read_to_string(dir.join("SHA256SUMS")).map_err(|e| Error::Kit(e.to_string()))?;
-    let mut n = 0u32;
+    let mut remaining = BTreeSet::from(FILES);
+    remaining.remove("SHA256SUMS");
     for line in text.lines() {
         if line.is_empty() {
             continue;
@@ -575,14 +583,19 @@ fn check_sums(dir: &Path) -> Result<()> {
         if name == "SHA256SUMS" {
             return Err(Error::Kit("SHA256SUMS lists itself".into()));
         }
-        let got = file_sha(&kit_child(dir, name)?)?;
+        let path = kit_child(dir, name)?;
+        if !remaining.remove(name) {
+            return Err(Error::Kit(
+                "SHA256SUMS has a duplicate or unknown member".into(),
+            ));
+        }
+        let got = file_sha(&path)?;
         if got != hex {
             return Err(Error::Kit(format!("{name} checksum mismatch")));
         }
-        n += 1;
     }
-    if n != 4 {
-        return Err(Error::Kit(format!("SHA256SUMS has {n} entries")));
+    if let Some(missing) = remaining.first() {
+        return Err(Error::Kit(format!("SHA256SUMS omits {missing}")));
     }
     Ok(())
 }
@@ -1204,6 +1217,49 @@ pub fn kit_provenance(kit_dir: &Path, builder_id: &str) -> Result<String> {
 #[cfg(test)]
 mod private_temp_tests {
     use super::*;
+
+    fn sample_members() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        for name in FILES {
+            write_bytes(&dir.path().join(name), name.as_bytes()).unwrap();
+        }
+        write_sums(dir.path()).unwrap();
+        check_sums(dir.path()).unwrap();
+        dir
+    }
+
+    #[test]
+    fn sums_cover_each_member_once_even_when_the_count_is_right() {
+        let dir = sample_members();
+        let path = dir.path().join("SHA256SUMS");
+        let original = std::fs::read_to_string(&path).unwrap();
+        let first = original.lines().next().unwrap();
+        write_bytes(&path, format!("{first}\n").repeat(4).as_bytes()).unwrap();
+        assert!(check_sums(dir.path()).is_err());
+        write_bytes(&dir.path().join("other"), b"MSG.txt").unwrap();
+        write_bytes(&path, original.replace("  MSG.txt", "  other").as_bytes()).unwrap();
+        assert!(check_sums(dir.path()).is_err());
+        write_bytes(
+            &path,
+            original.replace("  MSG.txt", "  ./MSG.txt").as_bytes(),
+        )
+        .unwrap();
+        assert!(check_sums(dir.path()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn every_member_including_the_sum_file_must_be_a_regular_file() {
+        for name in FILES {
+            let dir = sample_members();
+            let path = dir.path().join(name);
+            let other = dir.path().join("other");
+            std::fs::rename(&path, &other).unwrap();
+            std::os::unix::fs::symlink(&other, &path).unwrap();
+            let err = check_sums(dir.path()).unwrap_err().to_string();
+            assert!(err.contains(name) && err.contains("regular file"), "{err}");
+        }
+    }
 
     fn scratch_names(dir: &std::path::Path) -> Vec<String> {
         std::fs::read_dir(dir)
