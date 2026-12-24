@@ -140,18 +140,23 @@ When set, =publish= commits scrubbed step logs there and links
 statuses and comments to that file.
 
 #+begin_src sh
-git init -q -b develop /tmp/agent-ci-demo
-cd /tmp/agent-ci-demo
-git config user.email rgoswami@ieee.org
-git config user.name "Rohit Goswami"
-printf '%s\n' 'version = 1' '[[job]]' 'name = "test"' '[[job.step]]' \
-  'name = "unit"' 'run = "echo ok"' > .agent-ci.toml
-git add .agent-ci.toml
-git commit -q -m "chore: add agent-ci recipe"
-kitline report recipe . --sha HEAD
-kitline report request . --sha HEAD --out /tmp/req --repo owner/repo
-sh /tmp/req/ci-run.sh /tmp/out
-kitline report verify /tmp/out --request /tmp/req --repo . --strict
-kitline report publish /tmp/out --repo owner/repo --request /tmp/req \
-  --repo-dir . --status --dry-run
+(
+    set -eu
+    run=$(mktemp -d "${TMPDIR:-/tmp}/kitline-report.XXXXXXXX")
+    git init -q -b develop "$run/repo"
+    cd "$run/repo"
+    git config user.email >/dev/null || git config user.email example@example.invalid
+    git config user.name >/dev/null || git config user.name "Example"
+    printf '%s\n' 'version = 1' '[[job]]' 'name = "test"' '[[job.step]]' \
+      'name = "unit"' 'run = "echo ok"' > .agent-ci.toml
+    git add .agent-ci.toml
+    git commit -q -m "chore: add agent-ci recipe"
+    kitline report recipe . --sha HEAD
+    kitline report request . --sha HEAD --out "$run/req" --repo owner/repo
+    sh "$run/req/ci-run.sh" "$run/out"
+    kitline report verify "$run/out" --request "$run/req" --repo . --strict
+    kitline report publish "$run/out" --repo owner/repo --request "$run/req" \
+      --repo-dir . --status --dry-run
+    printf '%s\n' "$run"
+)
 #+end_src
