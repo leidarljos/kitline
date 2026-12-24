@@ -29,8 +29,8 @@ pub use gitcmd::{
 };
 pub use kit::{
     default_deedar_store, kit_check, kit_diff, kit_freeze, kit_make, kit_pack, kit_preflight,
-    kit_provenance, kit_verify, kit_verify_made, parse_kit_patches, KitDiffItem, KitDiffReport,
-    KitPatchEntry, Made, PatchStatus, SeriesRelation,
+    kit_provenance, kit_verify, kit_verify_made, kit_verify_with, parse_kit_patches, KitDiffItem,
+    KitDiffReport, KitPatchEntry, KitStore, Made, PatchStatus, SeriesRelation,
 };
 pub use rev::{identical, patch_equal, revision, tree_equal, Revision};
 pub use trailer::{carry, mint, read, read_commit, read_lenient, stamp, LenientTrailers, Stamped};

@@ -67,13 +67,16 @@ Use =kitline stamp= when preparing each new commit message.
 =kitline track --strict REV= checks an existing commit.
 =kitline kit preflight BASE..TIP= prints the resolved endpoints and
 revision or reports the missing change IDs. It writes no kit or deed.
-Pass the printed endpoints to =make= and compare them with the result
-of an independent =verify= in the receiving repository.
+Record the two full object IDs through a trusted channel. Supply them
+to =make= and to the recipient's =verify --expect=. A branch name, short
+ID or mismatch fails before the recipient opens or writes a store.
+Use the same pins when freezing the verified series.
 
 #+begin_src sh
 kitline kit preflight BASE..TIP --repo .
-kitline kit make BASE..TIP --out /tmp/kit --repo . --no-deed
-kitline kit verify /tmp/kit --repo . --no-deed
+kitline kit make "$base..$tip" --out /tmp/kit --repo . --no-deed
+kitline kit verify /tmp/kit --repo . --expect "$base..$tip" --no-deed
+kitline kit verify /tmp/kit --repo . --expect "$base..$tip" --freeze
 #+end_src
 
 =kitline restack= replays =BASE..TIP= onto =NEW= and prints one round

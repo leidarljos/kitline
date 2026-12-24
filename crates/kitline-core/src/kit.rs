@@ -243,19 +243,66 @@ fn verify_git_kit(repo: &Path, kit_dir: &Path, manifest: &Manifest) -> Result<Re
     Ok(checked)
 }
 
-/// Check `SHA256SUMS`, the bundle, `series.mbox` regeneration, `git am`,
-/// and the revision against `repo`, without opening a deedar store.
-pub fn kit_check(repo: &Path, kit_dir: &Path) -> Result<Made> {
+/// Choose whether to use the receiving store when verifying a kit.
+#[derive(Clone, Copy, Debug)]
+pub enum KitStore<'a> {
+    Skip,
+    Verify(&'a Path),
+    Freeze {
+        store: &'a Path,
+        supersedes: Option<&'a DeedId>,
+    },
+}
+
+/// Verify the series and optionally require both full object IDs from an
+/// independent source. Check the pins before invoking Git or opening a store.
+pub fn kit_verify_with(
+    repo: &Path,
+    kit_dir: &Path,
+    expected: Option<&str>,
+    mode: KitStore<'_>,
+) -> Result<Made> {
     let repo = abs(repo)?;
     let kit_dir = abs(kit_dir)?;
     let (manifest, deed_id) = read_manifest(&kit_dir)?;
-    let checked = verify_git_kit(&repo, &kit_dir, &manifest)?;
+    let base = ObjectId::parse(&manifest.base)?;
     let tip = ObjectId::parse(&manifest.tip)?;
+    if base.as_str() != manifest.base || tip.as_str() != manifest.tip {
+        return Err(Error::Kit("manifest requires canonical object IDs".into()));
+    }
+    if let Some(range) = expected {
+        let (want_base, want_tip) = split_range(range)?;
+        if ObjectId::parse(want_base)? != base || ObjectId::parse(want_tip)? != tip {
+            return Err(Error::Kit(format!(
+                "expected {range}, received {}..{}",
+                base.as_str(),
+                tip.as_str()
+            )));
+        }
+    }
+    if let KitStore::Verify(store) = mode {
+        verify_deed_members(&kit_dir, &abs(store)?, &deed_id)?;
+    }
+    let revision = verify_git_kit(&repo, &kit_dir, &manifest)?;
+    if let KitStore::Freeze { store, supersedes } = mode {
+        store_set_deed(&kit_dir, store, &deed_id, &revision, supersedes)?;
+        let (stored, _) = read_manifest(&kit_dir)?;
+        if stored != manifest {
+            return Err(Error::Kit("kit manifest changed during freeze".into()));
+        }
+        verify_deed_members(&kit_dir, &abs(store)?, &deed_id)?;
+    }
     Ok(Made {
         deed_id,
-        revision: checked,
+        revision,
         tip,
     })
+}
+
+/// Check `SHA256SUMS`, the bundle, `series.mbox` regeneration, `git am`,
+/// and the revision against `repo`, without opening a deedar store.
+pub fn kit_check(repo: &Path, kit_dir: &Path) -> Result<Made> {
+    kit_verify_with(repo, kit_dir, None, KitStore::Skip)
 }
 
 /// Verify `kit_dir` against `repo` and freeze its files into `store`.
@@ -265,16 +312,7 @@ pub fn kit_freeze(
     store: &Path,
     supersedes: Option<&DeedId>,
 ) -> Result<Made> {
-    let made = kit_check(repo, kit_dir)?;
-    store_set_deed(kit_dir, store, &made.deed_id, &made.revision, supersedes)?;
-    let kit_dir = abs(kit_dir)?;
-    let store = abs(store)?;
-    let (_, deed_id) = read_manifest(&kit_dir)?;
-    if deed_id != made.deed_id {
-        return Err(Error::Kit("kit manifest changed during freeze".into()));
-    }
-    verify_deed_members(&kit_dir, &store, &deed_id)?;
-    Ok(made)
+    kit_verify_with(repo, kit_dir, None, KitStore::Freeze { store, supersedes })
 }
 
 fn verify_deed_members(kit_dir: &Path, store: &Path, deed_id: &DeedId) -> Result<()> {
@@ -324,18 +362,7 @@ fn verify_deed_members(kit_dir: &Path, store: &Path, deed_id: &DeedId) -> Result
 /// `git am` of `series.mbox` onto the prerequisite must reproduce the
 /// bundle tip's tree and rev.
 pub fn kit_verify_made(repo: &Path, kit_dir: &Path, store: &Path) -> Result<Made> {
-    let repo = abs(repo)?;
-    let kit_dir = abs(kit_dir)?;
-    let store = abs(store)?;
-    let (manifest, deed_id) = read_manifest(&kit_dir)?;
-    verify_deed_members(&kit_dir, &store, &deed_id)?;
-    let checked = verify_git_kit(&repo, &kit_dir, &manifest)?;
-    let tip = ObjectId::parse(&manifest.tip)?;
-    Ok(Made {
-        deed_id,
-        revision: checked,
-        tip,
-    })
+    kit_verify_with(repo, kit_dir, None, KitStore::Verify(store))
 }
 
 /// Check member addresses, the bundle, the mbox, and the rev.
