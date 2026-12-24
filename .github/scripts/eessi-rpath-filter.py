@@ -40,7 +40,7 @@ def main() -> None:
         raise SystemExit("usage: eessi-rpath-filter.py WRAPPER_DIR FILTER")
     root = pathlib.Path(sys.argv[1])
     extra = [part for part in sys.argv[2].split(",") if part]
-    if any("'" in part or "\n" in part for part in extra):
+    if any(any(c in part for c in ("'", "\n", "\r", "\0")) for part in extra):
         raise SystemExit("rpath filter pattern cannot be embedded in the wrapper")
 
     wrappers = []
