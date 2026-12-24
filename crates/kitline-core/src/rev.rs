@@ -1,11 +1,10 @@
-use std::collections::HashMap;
 use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
 use crate::change::{ObjectId, RevId};
 use crate::error::{Error, Result};
-use crate::gitcmd::{cat_file_batch, git_stdin, git_text, DiffRepo};
+use crate::gitcmd::{cat_file_batch, git_text, DiffRepo};
 
 /// A revision is the series content and the base it sits on.
 /// The base is not an input to [`RevId`].
@@ -43,7 +42,41 @@ pub fn revision(repo: &Path, base: &str, tip: &str) -> Result<Revision> {
     Ok(Revision { rev, base: base_id })
 }
 
-pub(crate) fn resolve(repo: &Path, spec: &str) -> Result<ObjectId> {
+/// Check the same order that the mail series and revision consume.
+fn ensure_one_line(commits: &[CommitMeta], base: &str, tip: &str) -> Result<()> {
+    if let Some(merge) = commits.iter().find(|c| c.parents.len() > 1) {
+        return Err(Error::Merge(merge.sha.clone()));
+    }
+    let mut previous = base;
+    for commit in commits {
+        if !valid_oid(&commit.tree) || commit.tree.len() != base.len() {
+            return Err(Error::Git(format!("bad tree in commit {}", commit.sha)));
+        }
+        if !matches!(&commit.parents[..], [parent] if parent == previous) {
+            return Err(Error::Git(format!(
+                "{} does not continue the series from {previous}",
+                commit.sha
+            )));
+        }
+        previous = &commit.sha;
+    }
+    if previous != tip {
+        return Err(Error::Git(format!("{tip} does not descend from {base}")));
+    }
+    Ok(())
+}
+
+struct CommitMeta {
+    sha: String,
+    raw: Vec<u8>,
+    tree: String,
+    parents: Vec<String>,
+}
+
+fn resolve(repo: &Path, spec: &str) -> Result<ObjectId> {
+    if spec.is_empty() || spec.starts_with('-') {
+        return Err(Error::Git(format!("invalid revision spec `{spec}`")));
+    }
     let spec = format!("{spec}^{{commit}}");
     let text = git_text(Some(repo), &["rev-parse", "--verify", &spec])?;
     ObjectId::parse(&text)
@@ -54,7 +87,9 @@ fn rev_of(repo: &Path, base: &str, tip: &str) -> Result<RevId> {
     let listed = git_text(Some(repo), &["rev-list", "--reverse", &range])?;
     let mut hasher = Sha256::new();
     hasher.update(b"kitline-revid-v1\n");
-    if !listed.is_empty() {
+    if listed.is_empty() && base != tip {
+        return Err(Error::Git(format!("{tip} does not descend from {base}")));
+    } else if !listed.is_empty() {
         let shas: Vec<String> = listed.split_whitespace().map(str::to_string).collect();
         // One shared object repository for the whole range. Its attributes
         // are the tip's, including for earlier commits in the series.
@@ -67,25 +102,15 @@ fn rev_of(repo: &Path, base: &str, tip: &str) -> Result<RevId> {
         specs.extend(shas.iter().cloned());
         let fetched = cat_file_batch(diff.path(), &specs)?;
 
-        let mut trees: HashMap<String, String> = HashMap::with_capacity(specs.len());
-        if let Some(Some((kind, raw))) = fetched.first() {
-            if kind == "commit" {
-                if let Some((tree, _)) = parse_commit_tree_and_parents(raw) {
-                    trees.insert(base.to_string(), tree);
-                }
-            }
-        }
-
-        struct CommitMeta {
-            sha: String,
-            raw: Vec<u8>,
-            tree: String,
-            parents: Vec<String>,
-        }
-
+        let mut objects = fetched.into_iter();
+        let Some(Some((kind, base_raw))) = objects.next() else {
+            return Err(Error::Git(format!("missing base commit {base}")));
+        };
+        let (mut prior, _) = parse_commit_tree_and_parents(&base_raw)
+            .filter(|(tree, _)| kind == "commit" && valid_oid(tree) && tree.len() == base.len())
+            .ok_or_else(|| Error::Git(format!("invalid base commit {base}")))?;
         let mut commits = Vec::with_capacity(shas.len());
-        let mut missing_parents: Vec<String> = Vec::new();
-        for (sha, entry) in shas.into_iter().zip(fetched.into_iter().skip(1)) {
+        for (sha, entry) in shas.into_iter().zip(objects) {
             let Some((kind, raw)) = entry else {
                 return Err(Error::Git(format!("commit {sha} missing")));
             };
@@ -94,10 +119,6 @@ fn rev_of(repo: &Path, base: &str, tip: &str) -> Result<RevId> {
             }
             let (tree, parents) = parse_commit_tree_and_parents(&raw)
                 .ok_or_else(|| Error::Git(format!("commit {sha} has no tree header")))?;
-            trees.insert(sha.clone(), tree.clone());
-            if parents.len() == 1 && !trees.contains_key(&parents[0]) {
-                missing_parents.push(parents[0].clone());
-            }
             commits.push(CommitMeta {
                 sha,
                 raw,
@@ -106,48 +127,12 @@ fn rev_of(repo: &Path, base: &str, tip: &str) -> Result<RevId> {
             });
         }
 
-        missing_parents.sort();
-        missing_parents.dedup();
-        if !missing_parents.is_empty() {
-            let extra = cat_file_batch(diff.path(), &missing_parents)?;
-            for (parent_sha, entry) in missing_parents.into_iter().zip(extra) {
-                if let Some((kind, raw)) = entry {
-                    if kind == "commit" {
-                        if let Some((tree, _)) = parse_commit_tree_and_parents(&raw) {
-                            trees.insert(parent_sha, tree);
-                        }
-                    }
-                }
-            }
-        }
-
-        let mut empty_tree: Option<String> = None;
+        ensure_one_line(&commits, base, tip)?;
         for c in commits {
-            if c.parents.len() > 1 {
-                return Err(Error::Merge(c.sha));
-            }
-            let prior = if let Some(parent) = c.parents.first() {
-                match trees.get(parent) {
-                    Some(tree) => tree.clone(),
-                    None => git_text(
-                        Some(diff.path()),
-                        &["rev-parse", "--verify", &format!("{parent}^{{tree}}")],
-                    )?,
-                }
-            } else {
-                if empty_tree.is_none() {
-                    let raw = git_stdin(
-                        Some(diff.path()),
-                        &["hash-object", "-t", "tree", "--stdin"],
-                        Some(b""),
-                    )?;
-                    empty_tree = Some(String::from_utf8_lossy(&raw).trim().to_string());
-                }
-                empty_tree.clone().unwrap()
-            };
             if c.tree == prior {
                 return Err(Error::Empty(c.sha));
             }
+            prior = c.tree;
             let patch = patch_id(&diff, &c.sha)?;
             let (headers, message) = split_once(&c.raw, b"\n\n")
                 .ok_or_else(|| Error::Git(format!("commit {} has no message separator", c.sha)))?;
@@ -169,12 +154,16 @@ fn parse_commit_tree_and_parents(raw: &[u8]) -> Option<(String, Vec<String>)> {
     let mut parents = Vec::new();
     for line in headers.split(|b| *b == b'\n') {
         if let Some(rest) = line.strip_prefix(b"tree ") {
-            tree = Some(String::from_utf8_lossy(rest).trim().to_string());
+            tree = Some(String::from_utf8_lossy(rest).trim().to_ascii_lowercase());
         } else if let Some(rest) = line.strip_prefix(b"parent ") {
-            parents.push(String::from_utf8_lossy(rest).trim().to_string());
+            parents.push(String::from_utf8_lossy(rest).trim().to_ascii_lowercase());
         }
     }
     Some((tree?, parents))
+}
+
+fn valid_oid(s: &str) -> bool {
+    matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn feed_bytes(hasher: &mut Sha256, bytes: &[u8]) -> Result<()> {
@@ -203,6 +192,10 @@ pub(crate) fn tree_step_patch_id(
         "--no-ext-diff",
         "--no-textconv",
         "--no-color",
+        "--diff-algorithm=myers",
+        "-U3",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
         "--patch",
         "--binary",
         "-r",
@@ -241,6 +234,10 @@ fn patch_id(repo: &DiffRepo, sha: &str) -> Result<[u8; 20]> {
         "--no-ext-diff",
         "--no-textconv",
         "--no-color",
+        "--diff-algorithm=myers",
+        "-U3",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
         "--patch",
         "--binary",
         "--root",
@@ -275,6 +272,7 @@ fn hex_val(b: u8) -> Result<u8> {
     match b {
         b'0'..=b'9' => Ok(b - b'0'),
         b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
         _ => Err(Error::Git(format!("patch-id digit {}", b as char))),
     }
 }
