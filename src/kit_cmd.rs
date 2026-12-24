@@ -3,8 +3,8 @@
 use clap::{Parser, Subcommand};
 use kitline_core::wire::{encode_kit_summary, WireKitSummary};
 use kitline_core::{
-    default_deedar_store, kit_check, kit_diff, kit_freeze, kit_make, kit_pack, kit_provenance,
-    kit_verify_made, DeedId,
+    default_deedar_store, kit_diff, kit_make, kit_pack, kit_provenance, kit_verify_with, DeedId,
+    KitStore,
 };
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -59,6 +59,9 @@ enum Action {
         /// Deedar store directory (defaults to $DEEDAR_URL, $DEEDAR_STORE, or ~/.local/share/deedar/store).
         #[arg(long)]
         store: Option<PathBuf>,
+        /// Require both full commit IDs from the agreed range before using a store.
+        #[arg(long, value_name = "BASE..TIP")]
+        expect: Option<String>,
         /// Verify Git and checksums only, without checking a deedar store.
         #[arg(long, conflicts_with_all = ["store", "freeze"])]
         no_deed: bool,
@@ -241,51 +244,34 @@ fn dispatch(cmd: Action) -> Result<(), String> {
             no_deed,
             freeze,
             supersedes,
+            expect,
             capnp,
         } => {
-            if no_deed {
-                let made = kit_check(&repo, &kit_dir).map_err(|e| e.to_string())?;
-                emit_summary(
-                    &made.deed_id,
-                    made.revision.base.as_str(),
-                    made.tip.as_str(),
-                    &made.revision.rev.to_string(),
-                    false,
-                    &kit_dir,
-                    capnp,
-                )?;
-                return Ok(());
-            }
-            let store_path = match store {
-                Some(p) => p,
-                None => default_store()?,
+            let sup = parse_supersedes(supersedes.as_deref())?;
+            let store_path = match (no_deed, store) {
+                (true, _) => None,
+                (false, Some(path)) => Some(path),
+                (false, None) => Some(default_store()?),
             };
-            if freeze {
-                let sup = parse_supersedes(supersedes.as_deref())?;
-                let made = kit_freeze(&repo, &kit_dir, &store_path, sup.as_ref())
-                    .map_err(|e| e.to_string())?;
-                emit_summary(
-                    &made.deed_id,
-                    made.revision.base.as_str(),
-                    made.tip.as_str(),
-                    &made.revision.rev.to_string(),
-                    true,
-                    &kit_dir,
-                    capnp,
-                )?;
-            } else {
-                let made =
-                    kit_verify_made(&repo, &kit_dir, &store_path).map_err(|e| e.to_string())?;
-                emit_summary(
-                    &made.deed_id,
-                    made.revision.base.as_str(),
-                    made.tip.as_str(),
-                    &made.revision.rev.to_string(),
-                    true,
-                    &kit_dir,
-                    capnp,
-                )?;
-            }
+            let mode = match store_path.as_deref() {
+                None => KitStore::Skip,
+                Some(store) if freeze => KitStore::Freeze {
+                    store,
+                    supersedes: sup.as_ref(),
+                },
+                Some(store) => KitStore::Verify(store),
+            };
+            let made = kit_verify_with(&repo, &kit_dir, expect.as_deref(), mode)
+                .map_err(|e| e.to_string())?;
+            emit_summary(
+                &made.deed_id,
+                made.revision.base.as_str(),
+                made.tip.as_str(),
+                &made.revision.rev.to_string(),
+                !no_deed,
+                &kit_dir,
+                capnp,
+            )?;
             Ok(())
         }
         Action::Diff { kit_a, kit_b, json } => {

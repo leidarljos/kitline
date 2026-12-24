@@ -136,6 +136,56 @@ fn cli_make_no_deed_then_verify_and_freeze_round_trip() {
     );
     assert!(String::from_utf8_lossy(&checked.stdout).contains("stored no"));
 
+    let pinned = format!("{base}..{tip}");
+    let pin_check = |range: &str, flags: &[&str]| {
+        let mut args = vec![
+            "kit",
+            "verify",
+            kit_dir.to_str().unwrap(),
+            "--repo",
+            base_only.to_str().unwrap(),
+            "--expect",
+            range,
+        ];
+        args.extend_from_slice(flags);
+        kitline(&args)
+    };
+    let pinned_check = pin_check(&pinned, &["--no-deed"]);
+    assert!(
+        pinned_check.status.success(),
+        "{}",
+        String::from_utf8_lossy(&pinned_check.stderr)
+    );
+    let rejected_store = scratch.path().join("rejected");
+    for range in [
+        format!("{tip}..{tip}"),
+        format!("{base}..{base}"),
+        format!("{}..{tip}", &base[..12]),
+        format!("{base}..HEAD"),
+        format!("{base}...{tip}"),
+    ] {
+        for flags in [
+            &["--no-deed"][..],
+            &["--freeze", "--store", rejected_store.to_str().unwrap()],
+        ] {
+            let rejected = pin_check(&range, flags);
+            assert!(!rejected.status.success(), "accepted {range}");
+            assert!(!rejected_store.exists(), "opened a store for {range}");
+        }
+    }
+    let pinned_store = scratch.path().join("pinned");
+    let path = pinned_store.to_str().unwrap();
+    let freeze = pin_check(&pinned, &["--freeze", "--store", path]);
+    assert!(
+        freeze.status.success(),
+        "{}",
+        String::from_utf8_lossy(&freeze.stderr)
+    );
+    assert!(pin_check(&pinned, &["--store", path]).status.success());
+    let mismatch = pin_check(&format!("{tip}..{base}"), &["--store", path]);
+    assert!(!mismatch.status.success());
+    assert!(String::from_utf8_lossy(&mismatch.stderr).contains("expected "));
+
     let store = scratch.path().join("deedar");
     let frozen = kitline(&[
         "kit",

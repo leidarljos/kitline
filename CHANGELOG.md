@@ -4,6 +4,8 @@
 
 ### Added
 
+- Check full commit IDs with `kitline kit verify --expect BASE..TIP` before using the store.
+
 - `kitline report` adds `recipe`, `request`, `verify`, and `publish`
   for `kitline.report/1`.
   A private commit can be checked at an exact tree, then published
@@ -53,6 +55,7 @@
 
 ### Fixed
 
+- Require each kit checksum exactly once and refuse symlinks or special files among the five members.
 - Report missing change IDs together and check the pinned series with `kitline kit preflight BASE..TIP`.
 - Keep hidden steps out of the public schedule and node labels on one line.
 - Bound Git pipeline waits and check batch sizes before reading object data.
