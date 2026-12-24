@@ -53,6 +53,7 @@
 
 ### Fixed
 
+- Reject `.` and `..` as review or patch set identifiers.
 - Secret-gist publishing (`--gist`) is removed because unlisted gists
   expose private-repository build output.
   Commit comments and statuses carry no log content or tails.
