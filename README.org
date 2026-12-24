@@ -119,13 +119,18 @@ The verdict is =LANDED=, =NOT-USEFUL=, =UNRESOLVED=, =TEST-FAILED=,
 
 * Kit
 
+=kitline kit preflight BASE..TIP= resolves the range and checks change
+IDs without writing a kit or a deed. Keep both full commit IDs with
+the request. Use that fixed range for packing and verification.
 =kitline kit make <base..tip> --out <dir>= packs a kit:
 =kit.bundle=, =series.mbox=, =manifest.toml=, =MSG.txt=, and
 =SHA256SUMS=.
 =--repo= selects the repository. =--no-deed= skips the deedar store.
 =kitline kit verify <kit-dir>= checks the sums, the bundle, the
 mbox, =git am=, and the revision.
-=--freeze= records a received no-deed kit after that check.
+Add =--expect BASE..TIP= using the full IDs from the request. A
+mismatch stops verification before Kitline opens the store. With
+=--freeze= the recipient can record the verified kit in the store.
 =kitline kit diff <kit-a> <kit-b>= diffs two kits by Kitline-Change
 and patch-id. =--json= prints that diff as JSON.
 =kitline kit provenance <kit-dir>= writes an in-toto Statement

@@ -84,11 +84,22 @@ to =make= and to the recipient's =verify --expect=. A branch name, short
 ID or mismatch fails before the recipient opens or writes a store.
 Use the same pins when freezing the verified series.
 
+Run this example in a repository with a stamped series above =main=.
+It keeps the sample store under the same private directory as the kit.
+For a handoff the recipient takes the full IDs from the agreed request.
+
 #+begin_src sh
-kitline kit preflight BASE..TIP --repo .
-kitline kit make "$base..$tip" --out /tmp/kit --repo . --no-deed
-kitline kit verify /tmp/kit --repo . --expect "$base..$tip" --no-deed
-kitline kit verify /tmp/kit --repo . --expect "$base..$tip" --freeze
+(
+    set -eu
+    run=$(mktemp -d "${TMPDIR:-/tmp}/kitline-receive.XXXXXXXX")
+    base=$(git rev-parse --verify 'main^{commit}')
+    tip=$(git rev-parse --verify 'HEAD^{commit}')
+    kitline kit preflight "$base..$tip" --repo .
+    kitline kit make "$base..$tip" --out "$run/kit" --repo . --no-deed
+    kitline kit verify "$run/kit" --repo . --expect "$base..$tip" --no-deed
+    kitline kit verify "$run/kit" --repo . --expect "$base..$tip" --freeze --store "$run/store"
+    printf '%s\n' "$run"
+)
 #+end_src
 
 =kitline restack= replays =BASE..TIP= onto =NEW= and prints one round
