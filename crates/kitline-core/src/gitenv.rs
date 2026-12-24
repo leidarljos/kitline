@@ -61,6 +61,8 @@ const PINNED: &[&str] = &[
     "diff.noprefix=false",
     "diff.mnemonicPrefix=false",
     "diff.relative=false",
+    "diff.algorithm=myers",
+    "diff.renames=false",
 ];
 // Signing keys are left alone: kitline never creates a commit or a tag, and
 // a guard may read a signing override as skipping a safety check.

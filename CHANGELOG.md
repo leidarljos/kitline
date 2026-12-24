@@ -53,6 +53,11 @@
 
 ### Fixed
 
+- Report missing change IDs together and check the pinned series with `kitline kit preflight BASE..TIP`.
+- Keep hidden steps out of the public schedule and node labels on one line.
+- Bound Git pipeline waits and check batch sizes before reading object data.
+- Check that a patch series starts at its stated base and ends at its tip.
+- Reject `.` and `..` as review or patch set identifiers.
 - Secret-gist publishing (`--gist`) is removed because unlisted gists
   expose private-repository build output.
   Commit comments and statuses carry no log content or tails.

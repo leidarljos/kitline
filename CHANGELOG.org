@@ -9,6 +9,11 @@
 
 ** Fixed
 
+- Report missing change IDs together and check the pinned series with =kitline kit preflight BASE..TIP=.
+- Keep hidden steps out of the public schedule and node labels on one line.
+- Bound Git pipeline waits and check batch sizes before reading object data.
+- Check that a patch series starts at its stated base and ends at its tip.
+- Reject =.= and =..= as review or patch set identifiers.
 - Secret-gist publishing (=--gist=) is removed because unlisted gists expose private-repository build output. Commit comments and statuses carry no log content or tails. =kitline report publish= commits one scrubbed, backtick-fenced Markdown file per report (=<owner>/<repo>/<sha>.md=) when a private logs repository is configured via =--logs-repo=, =KITLINE_REPORT_LOGS_REPO=, or =logs_repo= in =recipe.toml=. Code sets no default. It updates existing files by blob SHA and links status =target_url= and comments there. Step logs are read only from inside the report directory, so a skipped step's log path outside it is an invalid report (exit 2). =--dry-run= prints the planned =PUT= with content byte length and SHA-256 instead of the log body. Single-line rendered comment and status fields are sanitized against newlines and fence runs.
 - =publish --json= and =--dry-run= scan output raw and across every decoded string literal (duplicate keys, UTF-16 surrogates, and deep nesting included), failing closed on unscannable bodies. A secret match exits 6 with empty stdout and a stderr line naming only the matched prefix or env label, never the value. Failing =gh api= stderr decodes =\u= escapes before redacting.
 - =verify --strict= and =publish --strict= require =--request= with =recipe.toml= and exit 2 without it. =publish --pending --strict= exits 2 because pending runs have no report to check.

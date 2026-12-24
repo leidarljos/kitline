@@ -4625,6 +4625,7 @@ fn load_patch_ids(repo: &Path, commits: &[String]) -> Result<HashMap<String, Str
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    kitline_core::set_process_group(&mut log_cmd);
     let mut log = log_cmd.spawn().map_err(|e| format!("git log: {e}"))?;
     let diff = log.stdout.take().ok_or("git log stdout was not piped")?;
     let mut ids_cmd = kitline_core::gitenv::command();
@@ -4636,6 +4637,7 @@ fn load_patch_ids(repo: &Path, commits: &[String]) -> Result<HashMap<String, Str
         .stdin(Stdio::from(diff))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    kitline_core::set_process_group(&mut ids_cmd);
     let ids = match ids_cmd.spawn() {
         Ok(child) => child,
         Err(e) => {

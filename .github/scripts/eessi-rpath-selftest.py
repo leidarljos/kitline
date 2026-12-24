@@ -112,6 +112,11 @@ def main():
 
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
+        for invalid in ("bad\nvalue", "bad\rvalue", "bad'value"):
+            proc = run_filter(tmp, invalid)
+            if proc.returncode == 0 or "cannot be embedded" not in proc.stderr:
+                fail("an unsafe filter reached wrapper discovery")
+
         rendered = {}
         for name, call_old, call_new in (
             ("rpath_wrapper_template-5.4.0.sh.in", old_540, new_540),

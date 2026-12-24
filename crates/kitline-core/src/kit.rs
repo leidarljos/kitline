@@ -34,32 +34,36 @@ pub struct Made {
     pub tip: ObjectId,
 }
 
+/// Check the exact range and all change IDs without producing a kit or a deed.
+pub fn kit_preflight(repo: &Path, range: &str) -> Result<(Revision, ObjectId)> {
+    let (base_spec, tip_spec) = split_range(range)?;
+    let repo = abs(repo)?;
+    let base = resolve(&repo, base_spec)?;
+    let tip = resolve(&repo, tip_spec)?;
+    if base == tip {
+        return Err(Error::Kit("empty series".into()));
+    }
+    let revision = revision(&repo, base.as_str(), tip.as_str())?;
+    require_change_ids(&repo, base.as_str(), tip.as_str())?;
+    Ok((revision, tip))
+}
+
 /// Write `base..tip` into `out_dir` without opening a deedar store.
 ///
 /// Files in `out_dir`: `manifest.toml`, `series.mbox`, `kit.bundle`,
 /// `MSG.txt`, and `SHA256SUMS`. Every commit in the series must carry
 /// `Kitline-Change`.
 pub fn kit_pack(repo: &Path, range: &str, out_dir: &Path) -> Result<Made> {
-    let (base_spec, tip_spec) = split_range(range)?;
+    let (revision, tip) = kit_preflight(repo, range)?;
+    let base = &revision.base;
     let repo = abs(repo)?;
-    let base = resolve(&repo, base_spec)?;
-    let tip = resolve(&repo, tip_spec)?;
-    let revision = revision(&repo, base.as_str(), tip.as_str())?;
-    let listed = git(
-        Some(&repo),
-        &["rev-list", &format!("{}..{}", base.as_str(), tip.as_str())],
-    )?;
-    if listed.iter().all(u8::is_ascii_whitespace) {
-        return Err(Error::Kit("empty series".into()));
-    }
-    require_change_ids(&repo, base.as_str(), tip.as_str())?;
     let deed_id = DeedId::parse(&format!("deed-set-kit-{}-{}", revision.rev, base.as_str()))
         .map_err(|e| Error::Deed(e.to_string()))?;
 
     std::fs::create_dir_all(out_dir).map_err(|e| Error::Kit(e.to_string()))?;
     let out_dir = abs(out_dir)?;
     let bundle = out_dir.join("kit.bundle");
-    write_bundle(&repo, &base, &tip, &bundle)?;
+    write_bundle(&repo, base, &tip, &bundle)?;
     let mbox = format_series(&repo, base.as_str(), tip.as_str())?;
     write_bytes(&out_dir.join("series.mbox"), &mbox)?;
     let manifest = Manifest {
@@ -683,6 +687,7 @@ fn require_change_ids(repo: &Path, base: &str, tip: &str) -> Result<()> {
     }
     let shas: Vec<String> = listed.split_whitespace().map(str::to_string).collect();
     let entries = cat_file_batch(repo, &shas)?;
+    let mut missing = Vec::new();
     for (sha, entry) in shas.iter().zip(entries) {
         let Some((kind, raw)) = entry else {
             return Err(Error::Git(format!("commit {sha} missing")));
@@ -699,10 +704,16 @@ fn require_change_ids(repo: &Path, base: &str, tip: &str) -> Result<()> {
             .split_once("\n\n")
             .and_then(|(_, msg)| msg.lines().next())
             .unwrap_or("");
-        let subject = subject.trim_end_matches('\r');
-        return Err(Error::Kit(format!(
-            "commit {sha} ({subject}) has no ChangeId"
-        )));
+        let subject: String = subject
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .take(100)
+            .collect();
+        missing.push(format!("commit {sha} ({subject}) has no ChangeId"));
+    }
+    if !missing.is_empty() {
+        missing.push("Use `kitline stamp` for new messages and `kitline track --strict REV` to check an existing commit.".into());
+        return Err(Error::Kit(missing.join("\n")));
     }
     Ok(())
 }

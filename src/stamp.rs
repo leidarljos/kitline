@@ -256,6 +256,7 @@ pub(crate) fn stable_patch_ids(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    kitline_core::set_process_group(&mut diff_cmd);
     let mut diff = diff_cmd.spawn().map_err(|e| format!("patch-id: {e}"))?;
     let pipe = diff
         .stdout
@@ -268,6 +269,7 @@ pub(crate) fn stable_patch_ids(
         .stdin(Stdio::from(pipe))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    kitline_core::set_process_group(&mut pid_cmd);
     let pid = match pid_cmd.spawn() {
         Ok(child) => child,
         Err(err) => {

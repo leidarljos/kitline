@@ -63,10 +63,15 @@ pushes the verified commit.
 kitline land --plan plan.org --check-cmd "make test" --push
 #+end_src
 
-=kitline kit make= packs a =BASE..TIP= range whose commits carry
-Kitline-Change. =kitline kit verify= checks that kit against a repo.
+Use =kitline stamp= when preparing each new commit message.
+=kitline track --strict REV= checks an existing commit.
+=kitline kit preflight BASE..TIP= prints the resolved endpoints and
+revision or reports the missing change IDs. It writes no kit or deed.
+Pass the printed endpoints to =make= and compare them with the result
+of an independent =verify= in the receiving repository.
 
 #+begin_src sh
+kitline kit preflight BASE..TIP --repo .
 kitline kit make BASE..TIP --out /tmp/kit --repo . --no-deed
 kitline kit verify /tmp/kit --repo . --no-deed
 #+end_src
