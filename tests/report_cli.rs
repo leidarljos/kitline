@@ -97,6 +97,9 @@ fn init_repo(dir: &Path) {
     git(dir, &["config", "user.name", "Test User"]);
     git(dir, &["config", "user.email", "test@example.invalid"]);
     git(dir, &["config", "commit.gpgsign", "false"]);
+    // Git reads the user's XDG ignore file even with an empty global config.
+    // Keep recipe inputs independent of patterns on the host.
+    git(dir, &["config", "core.excludesFile", ".git/info/exclude"]);
 }
 
 fn commit_file(dir: &Path, name: &str, body: &str, message: &str) -> (String, String) {
