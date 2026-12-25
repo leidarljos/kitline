@@ -70,6 +70,7 @@ For a node that pushes or requests a pull request, =branch= names a local
 head in that checkout, such as =fix/replay= or =refs/heads/fix/replay=.
 Both publish to =refs/heads/fix/replay= on =origin=. A remote-tracking
 ref can serve as the comparison =base=, such as =refs/remotes/origin/main=.
+A branch pin on =main= matches a node with that base as well as one with =main=.
 Use =land = false= and =open_pr = false= to inspect a remote-tracking
 branch without generating a push or pull-request command for that node.
 A tag check sits ahead of a pin bump.

@@ -541,6 +541,16 @@ fn branch_name(branch: &str) -> &str {
     branch.strip_prefix("refs/heads/").unwrap_or(branch)
 }
 
+/// The branch of the forge that `base` stands for. Unlike a head, a base can also
+/// be written as a remote-tracking ref.
+fn base_name(base: &str) -> &str {
+    if let Some(tracking) = base.strip_prefix("refs/remotes/") {
+        return tracking.split_once('/').map_or(tracking, |(_, name)| name);
+    }
+    base.strip_prefix("origin/")
+        .unwrap_or_else(|| branch_name(base))
+}
+
 fn same_branch(a: &str, b: &str) -> bool {
     !a.is_empty() && branch_name(a) == branch_name(b)
 }
@@ -1268,15 +1278,18 @@ fn match_branch(
         url: pin.url.clone(),
         recipes: Vec::new(),
     };
-    let floating = ups
-        .iter()
-        .any(|&i| lives[i].kind != "gate" && lives[i].base_ref == branch);
-    if floating {
+    // A node that brings the local head of `branch` to its remote one is no topic
+    // on it. It lands the pinned branch itself, like the topics below.
+    let on_branch = |n: &Live| {
+        n.kind != "gate"
+            && base_name(&n.base_ref) == branch
+            && (!same_branch(&n.branch, branch) || same_branch(&n.branch, &n.base_ref))
+    };
+    if ups.iter().any(|&i| on_branch(&lives[i])) {
         let mut linked = false;
         for i in &ups {
             let n = &lives[*i];
-            if n.kind == "gate" || n.base_ref != branch || n.branch == branch || n.branch.is_empty()
-            {
+            if !on_branch(n) || same_branch(&n.branch, branch) || n.branch.is_empty() {
                 continue;
             }
             // Two heads of one repository that both follow its trunk would
@@ -1295,7 +1308,7 @@ fn match_branch(
     let topics: Vec<usize> = ups
         .iter()
         .copied()
-        .filter(|&i| lives[i].kind != "gate" && lives[i].branch == branch)
+        .filter(|&i| lives[i].kind != "gate" && same_branch(&lives[i].branch, branch))
         .collect();
     if topics.len() > 1 {
         *exit2 = true;
@@ -1598,10 +1611,10 @@ fn match_pin(
                 .unwrap_or(false)
         });
         if on_base || on_named {
-            let dev = ups
-                .iter()
-                .copied()
-                .find(|&i| lives[i].base_ref == "develop" || lives[i].branch == "develop");
+            let dev = ups.iter().copied().find(|&i| {
+                base_name(&lives[i].base_ref) == "develop"
+                    || same_branch(&lives[i].branch, "develop")
+            });
             if let Some(dev) = dev {
                 notes.push(format!("pin sha: {full}"));
                 notes.push(format!("upstream develop: {}", lives[dev].head_sha));
