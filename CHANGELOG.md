@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `kitline report verify` and `publish` take a relative `--request DIR`
+  when the request has a sibling bundle.
+
 ## 0.8.0 - 2026-12-25
 
 There is no 0.7.1. Its fixes are in this release.

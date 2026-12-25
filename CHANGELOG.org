@@ -1,6 +1,12 @@
 #+title: Changelog
 #+options: toc:nil num:nil ^:{}
 
+* Unreleased
+
+** Fixed
+
+- =kitline report verify= and =publish= take a relative =--request DIR= when the request has a sibling bundle. They looked for the bundle below =DIR= twice and exited 2.
+
 * 0.8.0 (2026-12-25)
 
 There is no 0.7.1. Its fixes are in this release.
