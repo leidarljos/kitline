@@ -2816,18 +2816,6 @@ fn block_lines(n: &Live, rewrites: &[Rewrite], ws: &Workspace) -> Vec<String> {
             _ => {}
         }
     }
-    if n.open_pr && n.pr.is_none() {
-        let head = sh_quote(branch_name(&n.branch));
-        let base = sh_quote(base_name(&n.base_ref));
-        lines.push(format!(
-            "prs=$(gh pr list --head {head} --base {base} --state all --json number) || exit 1"
-        ));
-        lines.push("if ! printf '%s\\n' \"$prs\" | grep -q '\"number\"'; then".into());
-        lines.push(format!(
-            "gh pr create --head {head} --base {base} --title {head}"
-        ));
-        lines.push("fi".into());
-    }
     if n.land && n.kind != "gate" && !n.branch.is_empty() && !n.head_sha.is_empty() {
         let branch_ref = format!("refs/heads/{}", branch_name(&n.branch));
         lines.insert(
@@ -2854,6 +2842,19 @@ fn block_lines(n: &Live, rewrites: &[Rewrite], ws: &Workspace) -> Vec<String> {
                 sh_quote(&format!("{}:{branch_ref}", n.head_sha))
             ));
         }
+    }
+    // `gh pr create --head` does not push, and GitHub refuses a head it does not have.
+    if n.open_pr && n.pr.is_none() {
+        let head = sh_quote(branch_name(&n.branch));
+        let base = sh_quote(base_name(&n.base_ref));
+        lines.push(format!(
+            "prs=$(gh pr list --head {head} --base {base} --state all --json number) || exit 1"
+        ));
+        lines.push("if ! printf '%s\\n' \"$prs\" | grep -q '\"number\"'; then".into());
+        lines.push(format!(
+            "gh pr create --head {head} --base {base} --title {head}"
+        ));
+        lines.push("fi".into());
     }
     lines
 }

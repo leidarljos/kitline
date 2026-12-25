@@ -12,6 +12,7 @@
   base as `refs/heads/NAME` or `refs/remotes/origin/NAME`.
 - The script gives `gh` a branch name also when `base` is written as a
   ref.
+- The script pushes a head before it opens the pull request for it.
 - Records and `wrap-file` pins are read against every node of a
   repository, and a bump commits the `Cargo.lock` it changed.
 - A node that waits for a closed, refused, or held node is in no wave.

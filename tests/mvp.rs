@@ -2412,6 +2412,7 @@ branch = "bump"
 fn script_omits_forbidden_commands() {
     let root = tmp();
     let repo = init(&root, "ttech");
+    bare_at(&repo, &root.join("ttech.git"));
     branch_new(&repo, "land");
     git(&repo, &["commit", "--allow-empty", "-qm", "land"]);
     let open = plan(
@@ -2484,7 +2485,7 @@ open_pr = false
         .env("MARK", &found)
         .status()
         .unwrap();
-    assert!(!listed.success());
+    assert!(listed.success());
     assert!(!found.exists(), "create ran after a listed pull request");
     let empty = Command::new("sh")
         .arg(&saved)
@@ -2493,7 +2494,7 @@ open_pr = false
         .env("MARK", &found)
         .status()
         .unwrap();
-    assert!(!empty.success());
+    assert!(empty.success());
     assert!(
         found.exists(),
         "create did not run when the list was empty\n{}",
@@ -3624,6 +3625,7 @@ branch = "bump"
 fn pr_lookup_treats_any_state_and_stops_on_error() {
     let root = tmp();
     let repo = init(&root, "ttech");
+    bare_at(&repo, &root.join("ttech.git"));
     branch_new(&repo, "land");
     git(&repo, &["commit", "--allow-empty", "-qm", "land"]);
     let out = plan(
@@ -3700,14 +3702,14 @@ exit 0
         (status.success(), mark.exists())
     };
     let (ok, created) = run(r#"[{"number":4,"state":"CLOSED"}]"#, false);
-    assert!(!ok);
+    assert!(ok);
     assert!(
         !created,
         "create ran for a closed pull request\n{}",
         out.script
     );
     let (ok, created) = run(r#"[{"number":5,"state":"MERGED"}]"#, false);
-    assert!(!ok);
+    assert!(ok);
     assert!(
         !created,
         "create ran for a merged pull request\n{}",
@@ -3717,12 +3719,72 @@ exit 0
     assert!(!ok);
     assert!(!created, "create ran after a failed lookup\n{}", out.script);
     let (ok, created) = run("[]", false);
-    assert!(!ok);
+    assert!(ok);
     assert!(
         created,
         "create did not run when no pull request exists\n{}",
         out.script
     );
+}
+
+#[test]
+fn head_is_pushed_before_gh_runs() {
+    let gh = r#"#!/bin/sh
+echo "$2" >> "$CALLS"
+case $2 in
+list) echo '[]' ;;
+create) git --git-dir="$BARE" rev-parse -q --verify "refs/heads/$4" ;;
+esac
+"#;
+    for sync in ["", "sync = \"no-ff\"\n"] {
+        let root = tmp();
+        let repo = init(&root, "app");
+        let bare = root.join("app.git");
+        bare_at(&repo, &bare);
+        branch_new(&repo, "land");
+        write_file(&repo, "land.txt", "1\n");
+        commit_all(&repo, "land");
+        checkout(&repo, "develop");
+        write_file(&repo, "base.txt", "1\n");
+        commit_all(&repo, "base");
+        let ws = format!(
+            "{}\nopen_pr = true\n{sync}",
+            node("app", "app", "develop", "land").trim_end()
+        );
+        let out = plan(&root, &ws, &[]);
+        assert_eq!(out.code, 0, "{}", out.report);
+        assert_eq!(
+            out.script.contains("git merge --no-ff"),
+            !sync.is_empty(),
+            "{}",
+            out.script
+        );
+        let bin = root.join("bin");
+        write_file(&bin, "gh", gh);
+        mode_exec(&bin.join("gh"));
+        let calls = root.join("calls");
+        let run = || {
+            Command::new("sh")
+                .arg(&out.script_path)
+                .env(
+                    "PATH",
+                    format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+                )
+                .env("CALLS", &calls)
+                .env("BARE", &bare)
+                .status()
+                .unwrap()
+                .success()
+        };
+        let hook = bare.join("hooks/pre-receive");
+        write_file(&bare, "hooks/pre-receive", "#!/bin/sh\nexit 1\n");
+        mode_exec(&hook);
+        assert!(!run(), "{}", out.script);
+        assert!(!calls.exists(), "gh ran after a refused push");
+        fs::remove_file(&hook).unwrap();
+        assert!(run(), "{}", out.script);
+        assert_eq!(fs::read_to_string(&calls).unwrap(), "list\ncreate\n");
+    }
 }
 
 #[test]
