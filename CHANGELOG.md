@@ -14,7 +14,12 @@
 - `Depends-on:` matches whole node ids.
 - A manifest with several branch pins has all of them rewritten, and
   each Cargo pin is reported on its own line.
-- Pins are also read from `schema.pin` and `third_party/NAME/PIN`.
+- A bump of a git pin updates the tracked `Cargo.lock` too.
+- Cargo pins are also read from workspace and target tables, and so
+  are git pins with a `tag` or with no ref, which follow the default
+  branch.
+- Pins are also read from `*.pin` files such as `schema.pin` and from
+  `third_party/NAME/PIN`.
 
 ## 0.7.0 - 2026-12-24
 

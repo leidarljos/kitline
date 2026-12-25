@@ -10,6 +10,8 @@ pub struct Pin {
     pub line: usize,
     pub family: String,
     pub dep: String,
+    /// The crate name that cargo knows, where the manifest gives it another key.
+    pub package: String,
     pub spec: String,
     pub sha: String,
     pub version: String,
@@ -20,7 +22,8 @@ pub struct Pin {
     pub root: bool,
     pub raw_hash: String,
     pub path_dep: bool,
-    /// Bytes of the `branch = "NAME"` entry of a Cargo branch pin.
+    /// Bytes of the `branch = "NAME"` entry of a Cargo branch pin. A Cargo pin of
+    /// the default branch has none.
     pub span: Option<Range<usize>>,
 }
 
@@ -37,7 +40,7 @@ pub fn scan_rev(dir: &Path, rev: &str, metadata_rev: &[String]) -> Vec<Pin> {
                 || file == "Cargo.toml"
                 || file.ends_with("/Cargo.toml")
                 || file.ends_with(".wrap")
-                || schema_pin(file)
+                || file.ends_with(".pin")
                 || third_party_pin(file)
         })
         .collect();
@@ -58,8 +61,8 @@ pub fn scan_rev(dir: &Path, rev: &str, metadata_rev: &[String]) -> Vec<Pin> {
             scan_cargo(&text, &file, root, metadata_rev, &mut out);
         } else if file.ends_with(".wrap") {
             scan_wrap(&text, &file, &mut out);
-        } else if schema_pin(&file) {
-            scan_schema_pin(&text, &file, &mut out);
+        } else if file.ends_with(".pin") {
+            scan_pin_file(&text, &file, &mut out);
         } else {
             scan_third_party(&text, &file, &mut out);
         }
@@ -105,6 +108,7 @@ fn scan_zon(text: &str, file: &str, out: &mut Vec<Pin>) {
                     raw_hash: String::new(),
                     path_dep: false,
                     span: None,
+                    package: String::new(),
                 });
             }
         }
@@ -148,6 +152,25 @@ pub fn cargo_pins(text: &str, file: &str) -> Vec<Pin> {
     out
 }
 
+/// Whether this manifest is the workspace root of the package at `member`, a path
+/// from its directory. The root is its own member, with an empty path.
+pub fn workspace_root_of(text: &str, member: &str) -> bool {
+    let Ok(doc) = DeTable::parse(text) else {
+        return false;
+    };
+    let Some(workspace) = subtable(doc.get_ref(), "workspace") else {
+        return false;
+    };
+    let lists = |key: &str| {
+        let paths = workspace.get(key).and_then(|v| v.get_ref().as_array());
+        paths.into_iter().flatten().any(|path| {
+            let path = path.get_ref().as_str().unwrap_or_default();
+            Path::new(member).starts_with(path.trim_start_matches("./"))
+        })
+    };
+    member.is_empty() || !lists("exclude") || lists("members")
+}
+
 fn scan_cargo(text: &str, file: &str, root: bool, metadata_rev: &[String], out: &mut Vec<Pin>) {
     let Ok(doc) = DeTable::parse(text) else {
         return;
@@ -156,18 +179,41 @@ fn scan_cargo(text: &str, file: &str, root: bool, metadata_rev: &[String], out: 
     if !metadata_rev.is_empty() {
         scan_metadata(value, text, file, root, metadata_rev, out);
     }
-    let table = |key: &str| value.get(key).and_then(|v| v.get_ref().as_table());
-    for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
-        for (name, dep) in table(section).into_iter().flatten() {
-            push_dep(text, file, root, section, name, dep, out);
+    let mut sections = Vec::new();
+    for key in DEPENDENCIES {
+        sections.push((key.to_string(), subtable(value, key)));
+    }
+    if let Some(workspace) = subtable(value, "workspace") {
+        let key = "dependencies";
+        sections.push((format!("workspace.{key}"), subtable(workspace, key)));
+    }
+    for (cfg, body) in subtable(value, "target").into_iter().flatten() {
+        for key in DEPENDENCIES {
+            let deps = body.get_ref().as_table().and_then(|t| subtable(t, key));
+            sections.push((format!("target.{}.{key}", cfg.get_ref()), deps));
         }
     }
-    for (reg, body) in table("patch").into_iter().flatten() {
-        let section = format!("patch.{}", reg.get_ref());
-        for (name, dep) in body.get_ref().as_table().into_iter().flatten() {
+    for (reg, body) in subtable(value, "patch").into_iter().flatten() {
+        sections.push((
+            format!("patch.{}", reg.get_ref()),
+            body.get_ref().as_table(),
+        ));
+    }
+    for (section, deps) in sections {
+        for (name, dep) in deps.into_iter().flatten() {
             push_dep(text, file, root, &section, name, dep, out);
         }
     }
+}
+
+/// The spec of a git dependency without `rev`, `branch`, or `tag`. Only a clone of
+/// the repository says which branch that is.
+pub const DEFAULT_BRANCH: &str = "branch HEAD";
+
+const DEPENDENCIES: [&str; 3] = ["dependencies", "dev-dependencies", "build-dependencies"];
+
+fn subtable<'a, 'b>(table: &'a DeTable<'b>, key: &str) -> Option<&'a DeTable<'b>> {
+    table.get(key)?.get_ref().as_table()
 }
 
 /// The text of `key` and where the value stands, unless it is absent or empty.
@@ -192,16 +238,20 @@ fn push_dep(
         file: file.to_string(),
         family: "cargo".into(),
         dep: name.get_ref().to_string(),
+        package: name.get_ref().to_string(),
         section: section.to_string(),
         root,
         ..Pin::default()
     };
+    if let Some((package, _)) = dep.get_ref().as_table().and_then(|t| field(t, "package")) {
+        pin.package = package.to_string();
+    }
     let version = match dep.get_ref() {
         DeValue::String(v) => Some((v.as_ref(), dep.span())),
         DeValue::Table(table) => {
             let version = field(table, "version");
             pin.version = version.as_ref().map_or("", |v| v.0).to_string();
-            if let Some((git, _)) = field(table, "git") {
+            if let Some((git, at)) = field(table, "git") {
                 if let Some((rev, at)) = field(table, "rev") {
                     pin.line = line_at(text, at.start);
                     pin.spec = format!("commit {rev}");
@@ -219,6 +269,18 @@ fn push_dep(
                     out.push(pin);
                     return;
                 }
+                if let Some((tag, at)) = field(table, "tag") {
+                    pin.line = line_at(text, at.start);
+                    pin.spec = format!("tag {tag}");
+                    pin.url = git.to_string();
+                    out.push(pin);
+                    return;
+                }
+                pin.line = line_at(text, at.start);
+                pin.spec = DEFAULT_BRANCH.into();
+                pin.url = git.to_string();
+                out.push(pin);
+                return;
             } else if let Some(path) = table.get("path") {
                 pin.line = line_at(text, path.span().start);
                 pin.spec = "path".into();
@@ -344,6 +406,7 @@ fn scan_wrap(text: &str, file: &str, out: &mut Vec<Pin>) {
                 raw_hash: String::new(),
                 path_dep: false,
                 span: None,
+                package: String::new(),
             });
         }
         if section == "wrap-file" && !source_url.is_empty() {
@@ -363,6 +426,7 @@ fn scan_wrap(text: &str, file: &str, out: &mut Vec<Pin>) {
                 raw_hash: source_hash.to_string(),
                 path_dep: false,
                 span: None,
+                package: String::new(),
             });
         }
     };
@@ -425,10 +489,6 @@ fn scan_wrap(text: &str, file: &str, out: &mut Vec<Pin>) {
     );
 }
 
-fn schema_pin(file: &str) -> bool {
-    file.rsplit('/').next() == Some("schema.pin")
-}
-
 /// `third_party/NAME/PIN`, at the root or below a directory.
 fn third_party_pin(file: &str) -> bool {
     let mut parts = file.rsplit('/');
@@ -454,38 +514,62 @@ fn vendored(file: &str, line: usize, dep: &str, url: &str, revision: &str) -> Pi
     }
 }
 
-/// One `[NAME]` section with `url` and `revision` for each source.
-fn scan_schema_pin(text: &str, file: &str, out: &mut Vec<Pin>) {
-    let mut dep = String::new();
+/// The keys of one source: `url` or `upstream`, and `revision` or `commit`. They
+/// stand in a `[NAME]` section or, for a file with one source, at the top. A line
+/// `OWNER/REPO COMMIT` is a source of its own.
+fn scan_pin_file(text: &str, file: &str, out: &mut Vec<Pin>) {
+    let mut name = String::new();
     let mut url = String::new();
     let mut revision: Option<(String, usize)> = None;
-    let mut flush = |dep: &str, url: &str, revision: Option<(String, usize)>| {
-        if let Some((rev, line)) = revision.filter(|_| !dep.is_empty()) {
-            out.push(vendored(file, line, dep, url, &rev));
-        }
+    let mut flush = |name: &str, url: &str, revision: Option<(String, usize)>| {
+        let Some((rev, line)) = revision else {
+            return;
+        };
+        let repo = source_name(url, file);
+        let dep = if name.is_empty() { &repo } else { name };
+        out.push(vendored(file, line, dep, url, &rev));
     };
     for (idx, line) in text.lines().enumerate() {
         let t = line.trim();
         if t.starts_with(['#', ';']) {
             continue;
         }
-        if let Some(name) = t.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
-            flush(&dep, &url, revision.take());
-            dep = name.trim().to_string();
+        if let Some(header) = t.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
+            flush(&name, &url, revision.take());
+            name = header.trim().to_string();
             url.clear();
+            continue;
+        }
+        let mut words = t.split_whitespace();
+        let repo = words.next().filter(|w| w.contains('/'));
+        if let (Some(repo), Some(sha)) = (repo, words.find(|w| looks_like_sha(w))) {
+            flush("", repo, Some((sha.to_string(), idx + 1)));
             continue;
         }
         let Some((key, value)) = t.split_once(['=', ':']) else {
             continue;
         };
-        let value = value.trim();
+        let Some(value) = value.split_whitespace().next() else {
+            continue;
+        };
         match key.trim() {
             "url" => url = value.to_string(),
-            "revision" if !value.is_empty() => revision = Some((value.to_string(), idx + 1)),
+            "upstream" if url.is_empty() => url = value.to_string(),
+            "revision" | "commit" => revision = Some((value.to_string(), idx + 1)),
             _ => {}
         }
     }
-    flush(&dep, &url, revision);
+    flush(&name, &url, revision);
+}
+
+/// The repository that `url` names, else the name of the pin file.
+fn source_name(url: &str, file: &str) -> String {
+    let repo = slug(url);
+    if repo.is_empty() {
+        wrap_name(file)
+    } else {
+        repo
+    }
 }
 
 /// First `NAME [VERSION] COMMIT`, then one `KEY VALUE` a line, `url` among them.

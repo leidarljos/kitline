@@ -719,7 +719,7 @@ branch = "develop"
     );
     let out = plan(&root, &ws, &[]);
     assert_eq!(out.code, 0, "{}", out.report);
-    has(&out.script, "cargo update -p 'ridley-core'");
+    has(&out.script, "cargo update --workspace\n");
     has(&out.script, &new);
     let add = out
         .script
@@ -4535,4 +4535,329 @@ fn vendored_pin_files_are_listed_and_ordered() {
     assert_eq!(ready.code, 0, "{}", ready.report);
     has(&ready.script, "refs/heads/bump'");
     not_has(&ready.script, "schema.pin");
+}
+
+#[test]
+fn a_bump_brings_the_cargo_lock_along() {
+    let root = tmp();
+    let lib = |name: &str| {
+        let repo = init(&root, name);
+        let links = format!("version = \"0.1.0\"\nlinks = \"{name}\"\n");
+        write_file(
+            &repo,
+            "Cargo.toml",
+            &cargo_pkg(name, "").replace("version = \"0.1.0\"\n", &links),
+        );
+        write_file(&repo, "build.rs", "fn main() {}\n");
+        write_file(&repo, "src/lib.rs", "");
+        commit_all(&repo, "lib");
+        branch_new(&repo, "topic");
+        write_file(&repo, "one.txt", "1\n");
+        commit_all(&repo, "one");
+        let mid = rev(&repo, "HEAD");
+        write_file(&repo, "two.txt", "2\n");
+        commit_all(&repo, "two");
+        (
+            format!("git = \"file://{}\"", repo.display()),
+            mid,
+            rev(&repo, "HEAD"),
+        )
+    };
+    let (grid, _, grid_tip) = lib("grid");
+    let (walk, walk_mid, walk_tip) = lib("walk");
+
+    let cargo_home = root.join("cargo-home");
+    let cargo = |dir: &Path, args: &[&str]| {
+        let out = Command::new("cargo")
+            .args(args)
+            .current_dir(dir)
+            .env("CARGO_HOME", &cargo_home)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?} {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    // `links` lets one lock hold only one grid, so both members have to move
+    // before cargo finds a lock. The tool has a lock of its own.
+    let app = init(&root, "app");
+    let on_topic = format!("[dependencies]\ngrid = {{ {grid}, branch = \"topic\" }}\n");
+    write_file(
+        &app,
+        "Cargo.toml",
+        &cargo_pkg(
+            "app",
+            &format!(
+                "[workspace]\nmembers = [\"part\"]\nexclude = [\"tool\"]\n\n[workspace.dependencies]\nwalk = {{ {walk}, rev = \"{}\" }}\n\n{on_topic}walk.workspace = true\n",
+                &walk_mid[..7]
+            ),
+        ),
+    );
+    write_file(&app, "src/lib.rs", "");
+    write_file(&app, "part/Cargo.toml", &cargo_pkg("part", &on_topic));
+    write_file(&app, "part/src/lib.rs", "");
+    write_file(
+        &app,
+        "tool/Cargo.toml",
+        &cargo_pkg("tool", &on_topic.replace("[dep", "[target.'cfg(unix)'.dep")),
+    );
+    write_file(&app, "tool/src/lib.rs", "");
+    cargo(&app, &["generate-lockfile"]);
+    cargo(&app.join("tool"), &["generate-lockfile"]);
+    // Cargo does not read a lock inside a member.
+    write_file(&app, "part/Cargo.lock", "version = 4\n");
+    commit_all(&app, "app");
+    branch_new(&app, "bump");
+    write_file(&app, "bump.txt", "1\n");
+    commit_all(&app, "bump");
+    let bare = root.join("app.git");
+    bare_at(&app, &bare);
+
+    fs::write(
+        root.join("run.toml"),
+        "[[done]]\nid = \"grid\"\nlanded = true\n[[done]]\nid = \"walk\"\nlanded = true\n",
+    )
+    .unwrap();
+    let ws = [
+        node("grid", "grid", "develop", "topic"),
+        node("walk", "walk", "develop", "topic"),
+        node("app", "app", "develop", "bump").replace(
+            "id = \"app\"",
+            "id = \"app\"\ncompanions = [\"Cargo.lock\"]",
+        ),
+    ]
+    .concat();
+    let out = plan(
+        &root,
+        &ws,
+        &["--run", root.join("run.toml").to_str().unwrap()],
+    );
+    assert_eq!(out.code, 0, "{}", out.report);
+    let ran = Command::new("sh")
+        .arg(&out.script_path)
+        .env("CARGO_HOME", &cargo_home)
+        .output()
+        .unwrap();
+    assert!(
+        ran.status.success(),
+        "{}\n{}",
+        out.script,
+        String::from_utf8_lossy(&ran.stderr)
+    );
+
+    let pushed = root.join("pushed");
+    let from = bare.to_str().unwrap();
+    let to = pushed.to_str().unwrap();
+    git(&root, &["clone", "-q", "-b", "bump", from, to]);
+    for dir in [pushed.clone(), pushed.join("tool")] {
+        let lock = fs::read_to_string(dir.join("Cargo.lock")).unwrap();
+        has(&lock, &format!("?rev={grid_tip}#{grid_tip}"));
+        not_has(&lock, "branch=topic");
+        cargo(&dir, &["check", "--locked", "--quiet"]);
+    }
+    let lock = fs::read_to_string(pushed.join("Cargo.lock")).unwrap();
+    has(&lock, &format!("?rev={walk_tip}#{walk_tip}"));
+    let left = fs::read_to_string(pushed.join("part/Cargo.lock")).unwrap();
+    assert_eq!(left, "version = 4\n");
+    assert_eq!(git(&app, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn a_landed_tag_updates_the_lock_of_a_cargo_pin() {
+    let root = tmp();
+    init(&root, "grid");
+    let gate =
+        "[[node]]\nid = \"gate\"\nkind = \"gate\"\nrepo = \"grid\"\ngate = \"tag\"\ntag = \"v1\"\n";
+    let app = init(&root, "app");
+    let pin = "grid = { git = \"https://github.com/example/grid\", tag = \"v1\" }\n";
+    write_file(
+        &app,
+        "Cargo.toml",
+        &cargo_pkg("app", &format!("[dependencies]\n{pin}")),
+    );
+    write_file(
+        &app,
+        "subprojects/grid.wrap",
+        "[wrap-git]\nurl = https://github.com/example/grid\nrevision = v1\n",
+    );
+    commit_all(&app, "pins");
+    branch_new(&app, "bump");
+    ahead(&app);
+    fs::write(
+        root.join("run.toml"),
+        "[[done]]\nid = \"gate\"\nlanded = true\n",
+    )
+    .unwrap();
+    let run = root.join("run.toml");
+    let ws = format!("{gate}{}", node("app", "app", "develop", "bump"));
+    let bare = plan(&root, &ws, &["--run", run.to_str().unwrap()]);
+    assert_eq!(bare.code, 0, "{}", bare.report);
+    has(&bare.report, "edge: gate -> app tag\n");
+    not_has(&bare.script, "cargo ");
+    not_has(&bare.script, "zig ");
+
+    write_file(&app, "Cargo.lock", "version = 4\n");
+    commit_all(&app, "lock");
+    let locked = plan(&root, &ws, &["--run", run.to_str().unwrap()]);
+    assert_eq!(locked.code, 0, "{}", locked.report);
+    has(
+        &locked.script,
+        "cargo update --workspace\ngit add -- 'Cargo.lock'\n",
+    );
+    not_has(&locked.script, "zig ");
+}
+
+#[test]
+fn pins_of_every_cargo_section_and_pin_file_are_read() {
+    let root = tmp();
+    let grid = init(&root, "grid");
+    branch_new(&grid, "topic");
+    ahead(&grid);
+    let sha = rev(&grid, "HEAD");
+    let far = "cd".repeat(20);
+    let app = init(&root, "app");
+    let git_at = |name: &str, key: &str| {
+        format!("{name} = {{ git = \"https://github.com/example/{name}\", {key} }}\n")
+    };
+    write_file(
+        &app,
+        "Cargo.toml",
+        &format!(
+            "[workspace]\n[workspace.dependencies]\n{}[target.'cfg(unix)'.dependencies]\n{}[target.x86_64-pc-windows-msvc.dev-dependencies]\n{}[target.'cfg(windows)'.build-dependencies]\n{}",
+            git_at("grid", &format!("rev = \"{sha}\"")),
+            git_at("walk", "branch = \"topic\""),
+            git_at("cell", "tag = \"v2\""),
+            "serde = \"=1.0.0\"\n",
+        ),
+    );
+    write_file(
+        &app,
+        "engine/orcac.h.pin",
+        &format!("# copied\nupstream: example/grid include/grid.h\nabi: 1\ncommit: {sha}\n"),
+    );
+    write_file(
+        &app,
+        "docs/stills.pin",
+        &format!("example/stills {far} v5\n"),
+    );
+    write_file(&app, "docs/engine.pin", &format!("commit = {far}\n"));
+    write_file(
+        &app,
+        "docs/tight.pin",
+        &format!("[cell]\nurl=https://github.com/example/grid\nrevision={sha}\n"),
+    );
+    write_file(&app, "docs/other.pin", "just words: here\n");
+    commit_all(&app, "pins");
+    branch_new(&app, "bump");
+    ahead(&app);
+    let ws = [
+        node("grid", "grid", "develop", "topic"),
+        node("app", "app", "develop", "bump"),
+    ]
+    .concat();
+    let out = plan(&root, &ws, &[]);
+    assert_eq!(out.code, 0, "{}", out.report);
+    let mut pins = pins_of(&out.report, "app");
+    pins.sort();
+    assert_eq!(
+        pins,
+        [
+            format!("Cargo.toml:3 spec: commit {sha} dep: grid"),
+            "Cargo.toml:5 spec: branch topic dep: walk".to_string(),
+            "Cargo.toml:7 spec: tag v2 dep: cell".to_string(),
+            "Cargo.toml:9 spec: version =1.0.0 dep: serde".to_string(),
+            format!("docs/engine.pin:1 spec: commit {far} dep: engine"),
+            format!("docs/stills.pin:1 spec: commit {far} dep: stills"),
+            format!("docs/tight.pin:3 spec: commit {sha} dep: cell"),
+            format!("engine/orcac.h.pin:4 spec: commit {sha} dep: grid"),
+        ]
+    );
+    has(&out.report, "edge: grid -> app cargo\n");
+    has(&out.report, "edge: grid -> app vendored\n");
+    not_has(&out.report, "pin unmatched: cell");
+    not_has(&out.report, "pin unmatched: grid");
+}
+
+#[test]
+fn a_git_pin_without_a_ref_follows_the_default_branch() {
+    let root = tmp();
+    let grid = init(&root, "grid");
+    let bare = root.join("grid.git");
+    bare_at(&grid, &bare);
+    git(&grid, &["push", "-q", "origin", "develop"]);
+    branch_new(&grid, "topic");
+    ahead(&grid);
+    let app = init(&root, "app");
+    let text = cargo_pkg(
+        "app",
+        "[dependencies]\nfar = { git = \"https://github.com/example/far\", version = \"=1.0.0\" }\n\n[dependencies.cells]\npackage = \"grid\"\ngit = \"https://github.com/example/grid\"\n",
+    );
+    write_file(&app, "Cargo.toml", &text);
+    write_file(&app, "Cargo.lock", "version = 4\n");
+    commit_all(&app, "pins");
+    branch_new(&app, "bump");
+    ahead(&app);
+    let line = |want: &str| text.lines().position(|l| l.contains(want)).unwrap() + 1;
+    let pins = |report: &str, branch: &str| {
+        assert_eq!(
+            pins_of(report, "app"),
+            [
+                format!(
+                    "Cargo.toml:{} spec: branch {branch} dep: cells",
+                    line("example/grid")
+                ),
+                format!("Cargo.toml:{} spec: branch HEAD dep: far", line("far =")),
+            ]
+        );
+    };
+    let app_node = node("app", "app", "develop", "bump");
+    let topic = format!("{}{app_node}", node("grid", "grid", "develop", "topic"));
+
+    let unknown = plan(&root, &topic, &[]);
+    assert_eq!(unknown.code, 0, "{}", unknown.report);
+    pins(&unknown.report, "HEAD");
+    has(&unknown.report, "pin unmatched: far\n");
+    has(&unknown.report, "default branch unknown: cells\n");
+    not_has(&unknown.report, "edge: grid -> app");
+
+    git(
+        &grid,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/develop",
+        ],
+    );
+    let known = plan(&root, &topic, &[]);
+    assert_eq!(known.code, 0, "{}", known.report);
+    pins(&known.report, "develop");
+    has(&known.report, "edge: grid -> app branch\n");
+    has(&known.report, "wave 1: grid\nwave 2: app\n");
+    not_has(&known.report, "default branch unknown");
+
+    // The node lands the default branch itself.
+    let run = root.join("run.toml");
+    fs::write(&run, "[[done]]\nid = \"grid\"\nlanded = true\n").unwrap();
+    git(&grid, &["branch", "release", "develop"]);
+    checkout(&grid, "develop");
+    ahead(&grid);
+    let trunk = format!("{}{app_node}", node("grid", "grid", "release", "develop"));
+    let landed = plan(&root, &trunk, &["--run", run.to_str().unwrap()]);
+    assert_eq!(landed.code, 0, "{}", landed.report);
+    has(&landed.report, "edge: grid -> app cargo\n");
+    has(&landed.script, "cargo update -p 'grid'\n");
+    has(&landed.script, "git add -- 'Cargo.toml' 'Cargo.lock'\n");
+    not_has(&landed.script, "rev = ");
+
+    // A bare clone has the default branch as its HEAD.
+    fs::remove_dir_all(&grid).unwrap();
+    git(&bare, &["symbolic-ref", "HEAD", "refs/heads/develop"]);
+    let cloned = topic
+        .replace("path = \"grid\"", "path = \"grid.git\"")
+        .replace("branch = \"topic\"", "branch = \"develop\"");
+    let cloned = plan(&root, &cloned, &[]);
+    assert_eq!(cloned.code, 0, "{}", cloned.report);
+    pins(&cloned.report, "develop");
 }
