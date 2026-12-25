@@ -348,9 +348,12 @@ fn line_editor(object: &str, id: &str) -> Result<Option<String>, String> {
     } else {
         "echo >> \"$1\"; "
     };
+    // Outside the repository, whose `trailer.*` settings can add other lines.
     Ok(Some(format!(
-        "f() {{ {end}{} -c trailer.separators=: interpret-trailers --in-place \
-         --where end --if-exists doNothing --if-missing add --trailer 'Kitline-Change: {id}' \"$1\"; }}; f",
+        "f() {{ {end}(unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR; cd / && \
+         {} -c trailer.separators=: interpret-trailers --where end \
+         --if-exists doNothing --if-missing add --trailer 'Kitline-Change: {id}') \
+         < \"$1\" > \"$1.new\" && mv \"$1.new\" \"$1\"; }}; f",
         crate::emit::sh_quote(git)
     )))
 }

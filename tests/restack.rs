@@ -1700,6 +1700,8 @@ fn an_id_in_the_header_only_becomes_a_line_in_both_modes() {
     for (key, value) in [
         ("trailer.where", "start"),
         ("trailer.ifmissing", "doNothing"),
+        ("trailer.sign.key", "Signed-off-by"),
+        ("trailer.sign.command", "echo Eve"),
         ("commit.verbose", "true"),
         ("commit.cleanup", "strip"),
     ] {
