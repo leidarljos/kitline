@@ -74,6 +74,11 @@ enum Action {
         /// Output staging directory.
         #[arg(long)]
         out: PathBuf,
+        /// Commit that the runner's clone has. The bundle holds only what comes
+        /// after it. Default: where SHA left origin's default branch, or
+        /// origin/BRANCH when that is not known.
+        #[arg(long)]
+        base: Option<String>,
         /// Branch name recorded in request.json.
         #[arg(long, default_value = "develop")]
         branch: String,
@@ -251,6 +256,7 @@ fn dispatch(cmd: Action) -> Result<i32, CmdErr> {
             repo_dir,
             sha,
             out,
+            base,
             branch,
             repo,
             recipe,
@@ -263,6 +269,7 @@ fn dispatch(cmd: Action) -> Result<i32, CmdErr> {
             repo_dir,
             sha,
             out,
+            base,
             branch,
             repo,
             recipe,
@@ -1798,6 +1805,7 @@ struct RequestOpts {
     repo_dir: PathBuf,
     sha: String,
     out: PathBuf,
+    base: Option<String>,
     branch: String,
     repo: Option<String>,
     recipe: Option<PathBuf>,
@@ -1812,7 +1820,19 @@ struct StagedSibling {
     name: String,
     sha: String,
     tree: String,
-    bundle_file: String,
+    /// The commit that the runner's clone must have.
+    base: String,
+    /// The commits after `base`. `None` when `base` is the commit itself.
+    bundle_file: Option<String>,
+}
+
+/// The standards of a repository. A bundle that the caller names is copied and
+/// has none of this.
+struct StagedStandards {
+    repo: String,
+    sha: String,
+    base: String,
+    bundled: bool,
 }
 
 struct OutCleanup {
@@ -1840,6 +1860,7 @@ fn cmd_request(opts: RequestOpts) -> Result<i32, CmdErr> {
     let opts = absolutize_request(opts)?;
     let siblings = parse_sibling_args(&opts.siblings)?;
     let full_sha = resolve_sha(&opts.repo_dir, &opts.sha)?;
+    let base = request_base(&opts, &full_sha)?;
     let (work_repo, target_sha, _kit_tmp) = match &opts.kit {
         Some(kit_dir) => prepare_preland_kit(&opts.repo_dir, &full_sha, kit_dir)?,
         None => (opts.repo_dir.clone(), full_sha, None),
@@ -1876,17 +1897,22 @@ fn cmd_request(opts: RequestOpts) -> Result<i32, CmdErr> {
     };
 
     let bundle_path = opts.out.join("repo.bundle");
-    create_bundle(&work_repo, &target_sha, &bundle_path)?;
-    let split_parts = split_bundle_if_needed(&bundle_path, opts.max_part_mb)?;
+    let bundled = create_bundle(&work_repo, &target_sha, &base, &bundle_path)?;
+    let split_parts = if bundled {
+        split_bundle_if_needed(&bundle_path, opts.max_part_mb)?
+    } else {
+        0
+    };
 
     let mut staged_siblings = Vec::new();
     for sib in &pinned {
         staged_siblings.push(stage_sibling(&sib.name, &sib.path, &sib.sha, &opts.out)?);
     }
 
-    if let Some(std_path) = &opts.standards {
-        stage_standards(std_path, &opts.out)?;
-    }
+    let standards = match &opts.standards {
+        Some(std_path) => stage_standards(std_path, &opts.out)?,
+        None => None,
+    };
 
     fs::write(opts.out.join("recipe.toml"), &resolved.toml_text)
         .map_err(|e| CmdErr::new(EXIT_USAGE, format!("write recipe.toml: {e}")))?;
@@ -1901,6 +1927,7 @@ fn cmd_request(opts: RequestOpts) -> Result<i32, CmdErr> {
         &repo_slug,
         &opts.branch,
         &target_sha,
+        &base,
         &tree,
         &patch_id,
         &nonce,
@@ -1917,6 +1944,7 @@ fn cmd_request(opts: RequestOpts) -> Result<i32, CmdErr> {
         &repo_slug,
         &opts.branch,
         &target_sha,
+        &base,
         &tree,
         &patch_id,
         &nonce,
@@ -1926,6 +1954,7 @@ fn cmd_request(opts: RequestOpts) -> Result<i32, CmdErr> {
         &runner_sha256,
         &resolved.recipe.timeout,
         &staged_siblings,
+        standards.as_ref(),
     );
     fs::write(opts.out.join("request.json"), &request_json)
         .map_err(|e| CmdErr::new(EXIT_USAGE, format!("write request.json: {e}")))?;
@@ -1934,10 +1963,12 @@ fn cmd_request(opts: RequestOpts) -> Result<i32, CmdErr> {
         &repo_slug,
         &opts.branch,
         &target_sha,
+        &base,
         &tree,
         &nonce,
         &resolved.recipe.timeout,
-        opts.standards.is_some(),
+        &staged_siblings,
+        opts.standards.is_some().then_some(standards.as_ref()),
     );
     fs::write(opts.out.join("REQUEST.md"), &request_md)
         .map_err(|e| CmdErr::new(EXIT_USAGE, format!("write REQUEST.md: {e}")))?;
@@ -2031,7 +2062,82 @@ fn git_must(dir: &Path, args: &[&str], what: &str) -> Result<(), CmdErr> {
     ))
 }
 
-fn create_bundle(repo_dir: &Path, sha: &str, out_file: &Path) -> Result<(), CmdErr> {
+/// The commit that the runner's clone must have. It is computed in the caller's
+/// repository: a kit is applied in a clone whose `origin` is that repository.
+fn request_base(opts: &RequestOpts, sha: &str) -> Result<String, CmdErr> {
+    if let Some(spec) = &opts.base {
+        let given = resolve_sha(&opts.repo_dir, spec)?;
+        return merge_base(&opts.repo_dir, &given, sha).ok_or_else(|| {
+            CmdErr::new(
+                EXIT_USAGE,
+                format!("--base {spec} shares no history with {sha}"),
+            )
+        });
+    }
+    let (name, tip) = trunk_tip(&opts.repo_dir, &[&opts.branch]).ok_or_else(|| {
+        CmdErr::new(
+            EXIT_USAGE,
+            format!(
+                "no base for the bundle: {} has no origin/HEAD and no origin/{}. \
+                 Pass --base REV with a commit that the runner's clone has",
+                opts.repo_dir.display(),
+                opts.branch
+            ),
+        )
+    })?;
+    merge_base(&opts.repo_dir, &tip, sha).ok_or_else(|| {
+        CmdErr::new(
+            EXIT_USAGE,
+            format!(
+                "no base for the bundle: {name} shares no history with {sha}. \
+                 Pass --base REV with a commit that the runner's clone has"
+            ),
+        )
+    })
+}
+
+/// The base of a sibling or of the standards. With no trunk it is the commit
+/// itself, so the runner's clone must have that.
+fn side_base(what: &str, repo: &Path, sha: &str) -> String {
+    if let Some(base) =
+        trunk_tip(repo, &["main", "master"]).and_then(|(_, tip)| merge_base(repo, &tip, sha))
+    {
+        return base;
+    }
+    eprintln!("note: {what} has no trunk to bundle from; the runner's clone must have {sha}");
+    sha.to_string()
+}
+
+/// The default branch of `origin` as this clone last saw it, or the first of
+/// `branches` that `origin` has.
+/// A bare clone has the default branch as its own HEAD.
+fn trunk_tip(repo: &Path, branches: &[&str]) -> Option<(String, String)> {
+    let mut names = vec!["origin/HEAD".to_string()];
+    names.extend(branches.iter().map(|name| format!("origin/{name}")));
+    for name in names {
+        if let Some(tip) = gitutil::rev(repo, &format!("refs/remotes/{name}^{{commit}}")) {
+            return Some((name, tip));
+        }
+    }
+    let bare = gitutil::ok(repo, &["rev-parse", "--is-bare-repository"])?;
+    if bare != "true" {
+        return None;
+    }
+    gitutil::rev(repo, "HEAD^{commit}").map(|tip| ("HEAD".to_string(), tip))
+}
+
+fn merge_base(repo: &Path, a: &str, b: &str) -> Option<String> {
+    let out = git_as_packed(repo, &["merge-base", "--end-of-options", a, b]);
+    let sha = out.stdout.trim();
+    (out.status == 0 && !sha.is_empty()).then(|| sha.to_string())
+}
+
+/// Bundle the commits after `base` up to `sha`, as `HEAD`. Writes nothing and
+/// returns false when `base` is `sha`.
+fn create_bundle(repo_dir: &Path, sha: &str, base: &str, out_file: &Path) -> Result<bool, CmdErr> {
+    if base == sha {
+        return Ok(false);
+    }
     let tmp = tempfile::tempdir().map_err(|e| CmdErr::new(EXIT_USAGE, format!("tempdir: {e}")))?;
     let clone_dir = tmp.path().join("src");
     let src = utf8_path(repo_dir)?;
@@ -2050,7 +2156,7 @@ fn create_bundle(repo_dir: &Path, sha: &str, out_file: &Path) -> Result<(), CmdE
     let out_str = utf8_path(out_file)?;
     git_must(
         &clone_dir,
-        &["bundle", "create", &out_str, "HEAD"],
+        &["bundle", "create", &out_str, "HEAD", &format!("^{base}")],
         "git bundle create",
     )?;
     git_must(
@@ -2059,30 +2165,49 @@ fn create_bundle(repo_dir: &Path, sha: &str, out_file: &Path) -> Result<(), CmdE
         "git bundle verify",
     )?;
     reject_bundle_config(out_file)?;
-    let check_dir = tmp.path().join("check");
-    let check = utf8_path(&check_dir)?;
-    git_must(
-        tmp.path(),
-        &["clone", "-q", &out_str, &check],
-        "git clone bundle",
-    )?;
-    let got = resolve_sha(&check_dir, "HEAD")?;
+    let got = bundle_head(out_file).map_err(|e| CmdErr::new(EXIT_USAGE, e))?;
     if got != sha {
         return Err(CmdErr::new(
             EXIT_USAGE,
             format!("bundle HEAD {got} != requested {sha}"),
         ));
     }
-    Ok(())
+    Ok(true)
+}
+
+/// The commit that a bundle carries as `HEAD`. Works without the commits that
+/// the bundle builds on.
+fn bundle_head(bundle: &Path) -> Result<String, String> {
+    let dir = bundle.parent().unwrap_or(Path::new("."));
+    let out = gitutil::git(
+        dir,
+        &["bundle", "list-heads", &bundle.to_string_lossy(), "HEAD"],
+    );
+    out.stdout
+        .split_whitespace()
+        .next()
+        .filter(|_| out.status == 0)
+        .map(str::to_string)
+        .ok_or_else(|| {
+            let detail = out.stderr.trim();
+            format!("bundle {} has no HEAD {detail}", bundle.display())
+                .trim_end()
+                .to_string()
+        })
 }
 
 fn reject_bundle_config(path: &Path) -> Result<(), CmdErr> {
     let data = fs::read(path).map_err(|e| CmdErr::new(EXIT_USAGE, format!("read bundle: {e}")))?;
     let end = data
-        .windows(4)
-        .position(|w| w == b"PACK")
-        .unwrap_or(data.len().min(4096));
+        .windows(2)
+        .position(|w| w == b"\n\n")
+        .unwrap_or(data.len());
     let header = String::from_utf8_lossy(&data[..end.min(data.len())]);
+    // A `-COMMIT SUBJECT` line names a commit that the bundle builds on.
+    let header: String = header
+        .split_inclusive('\n')
+        .filter(|line| !line.starts_with('-'))
+        .collect();
     if header.contains("[remote ") || header.contains("[core]") || header.contains("url =") {
         return Err(CmdErr::new(
             EXIT_USAGE,
@@ -2206,25 +2331,34 @@ fn stage_sibling(
     let sha = sha.to_string();
     let tree = gitutil::tree_of(path, &sha)
         .ok_or_else(|| CmdErr::new(EXIT_USAGE, format!("sibling {name} tree missing")))?;
+    let base = side_base(&format!("sibling {name}"), path, &sha);
     let bundle_file = format!("sibling-{clean}.bundle");
-    create_bundle(path, &sha, &out_dir.join(&bundle_file))?;
+    let bundled = create_bundle(path, &sha, &base, &out_dir.join(&bundle_file))?;
     Ok(StagedSibling {
         name: clean,
         sha,
         tree,
-        bundle_file,
+        base,
+        bundle_file: bundled.then_some(bundle_file),
     })
 }
 
-fn stage_standards(src: &Path, out_dir: &Path) -> Result<(), CmdErr> {
+fn stage_standards(src: &Path, out_dir: &Path) -> Result<Option<StagedStandards>, CmdErr> {
     let dst = out_dir.join("standards.bundle");
     if src.is_file() {
         fs::copy(src, &dst)
             .map_err(|e| CmdErr::new(EXIT_USAGE, format!("copy standards bundle: {e}")))?;
-        return Ok(());
+        return Ok(None);
     }
     let sha = resolve_sha(src, "HEAD")?;
-    create_bundle(src, &sha, &dst)
+    let base = side_base("the standards repository", src, &sha);
+    let bundled = create_bundle(src, &sha, &base, &dst)?;
+    Ok(Some(StagedStandards {
+        repo: derive_repo_slug(src),
+        sha,
+        base,
+        bundled,
+    }))
 }
 
 fn compute_patch_id(repo_dir: &Path, sha: &str) -> String {
@@ -2526,6 +2660,18 @@ fn scan_standards_source(src: &Path) -> Result<(), CmdErr> {
 }
 
 fn scan_standards_bundle(src: &Path) -> Result<(), CmdErr> {
+    let needs = gitutil::bundle_prereqs(src);
+    if !needs.is_empty() {
+        return Err(CmdErr::new(
+            EXIT_USAGE,
+            format!(
+                "standards bundle {} builds on {}, which is not in it. \
+                 Pass the standards repository instead",
+                src.display(),
+                needs.join(" ")
+            ),
+        ));
+    }
     let tmp = tempfile::tempdir().map_err(|_| CmdErr::new(EXIT_POLICY, "object listing failed"))?;
     let dst = tmp.path().join("std");
     let src_s = utf8_path(src).map_err(|_| CmdErr::new(EXIT_POLICY, "object listing failed"))?;
@@ -2607,6 +2753,7 @@ fn generate_ci_run_sh(
     repo: &str,
     branch: &str,
     sha: &str,
+    base: &str,
     tree: &str,
     patch_id: &str,
     nonce: &str,
@@ -2618,6 +2765,7 @@ fn generate_ci_run_sh(
     s.push_str(&format!("REPO={}\n", sh_quote(repo)));
     s.push_str(&format!("BRANCH={}\n", sh_quote(branch)));
     s.push_str(&format!("TARGET_SHA={}\n", sh_quote(sha)));
+    s.push_str(&format!("BASE_SHA={}\n", sh_quote(base)));
     s.push_str(&format!("EXPECTED_TREE={}\n", sh_quote(tree)));
     s.push_str(&format!("PATCH_ID={}\n", sh_quote(patch_id)));
     s.push_str(&format!("NONCE={}\n", sh_quote(nonce)));
@@ -2627,7 +2775,10 @@ fn generate_ci_run_sh(
         "SKIPPED_JSON={}\n",
         sh_quote(&skipped_jobs_json(recipe))
     ));
-    if is_split {
+    s.push_str(include_str_runner_fetch());
+    if base == sha {
+        s.push_str("BUNDLE=\n");
+    } else if is_split {
         s.push_str("find \"$STAGE_DIR\" -name 'repo.bundle.part*' -type f");
         s.push_str(" | LC_ALL=C sort | while IFS= read -r part; do cat \"$part\"; done");
         s.push_str(" > \"$WORK_DIR/repo.bundle\"\n");
@@ -2673,6 +2824,45 @@ STAGE_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 OUT_DIR=${1:-$PWD/out}
 WORK_DIR=$(mktemp -d)
 trap 'rm -rf "$WORK_DIR"' EXIT
+"#
+}
+
+fn include_str_runner_fetch() -> &'static str {
+    r#"REPO_CLONE=${2:-}
+if [ -z "$REPO_CLONE" ]; then
+  echo "usage: sh ci-run.sh OUT_DIR CLONE [NAME=SIBLING_CLONE]..." >&2
+  echo "CLONE is a clone of $REPO that has commit $BASE_SHA" >&2
+  exit 2
+fi
+shift 2
+# fetch_commit LABEL CLONE BASE BUNDLE COMMIT DEST: check COMMIT out in DEST.
+# BASE comes from CLONE, the commits after it from BUNDLE, if there is one.
+fetch_commit() {
+  from=$2
+  if [ -d "$from" ]; then
+    from=$(CDPATH= cd -- "$from" && pwd)
+  fi
+  git init -q "$6"
+  if ! git -C "$6" fetch -q --no-tags -- "$from" "$3:refs/kitline/base"; then
+    echo "$1: cannot take commit $3 from $2" >&2
+    echo "$1: the clone must have commit $3. Fetch it there and run again." >&2
+    exit 2
+  fi
+  if [ -n "$4" ]; then
+    git -C "$6" fetch -q --no-tags "$4" HEAD:refs/kitline/head
+  fi
+  git -C "$6" checkout -q --detach "$5"
+}
+# sibling_clone NAME ARGS...: the clone that ARGS give for NAME.
+sibling_clone() {
+  want=$1
+  shift
+  for pair in "$@"; do
+    case "$pair" in
+      "$want"=*) printf '%s\n' "${pair#*=}"; return ;;
+    esac
+  done
+}
 mkdir -p "$OUT_DIR/logs"
 OUT_DIR=$(CDPATH= cd -- "$OUT_DIR" && pwd)
 "#
@@ -2681,8 +2871,7 @@ OUT_DIR=$(CDPATH= cd -- "$OUT_DIR" && pwd)
 fn include_str_runner_clone() -> &'static str {
     r#"REQ_SHA256=$(sha256sum "$STAGE_DIR/request.json" | awk '{print $1}')
 STARTED=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-git clone -q "$BUNDLE" "$WORK_DIR/repo"
-git -C "$WORK_DIR/repo" checkout -q --detach "$TARGET_SHA"
+fetch_commit "$REPO" "$REPO_CLONE" "$BASE_SHA" "$BUNDLE" "$TARGET_SHA" "$WORK_DIR/repo"
 ACTUAL_TREE=$(git -C "$WORK_DIR/repo" rev-parse 'HEAD^{tree}')
 if [ "$ACTUAL_TREE" != "$EXPECTED_TREE" ]; then
   echo "tree mismatch: $ACTUAL_TREE != $EXPECTED_TREE" >&2
@@ -2692,9 +2881,21 @@ fi
 }
 
 fn emit_sibling_clone(out: &mut String, sib: &StagedSibling) {
-    let bundle = format!("$STAGE_DIR/{}", sib.bundle_file);
+    let bundle = match &sib.bundle_file {
+        Some(file) => format!("$STAGE_DIR/{file}"),
+        None => String::new(),
+    };
     let dest = format!("$WORK_DIR/sibling-{}", sib.name);
-    out.push_str(&format!("git clone -q \"{bundle}\" \"{dest}\"\n"));
+    let (name, base, sha) = (&sib.name, &sib.base, &sib.sha);
+    out.push_str(&format!("SIB_CLONE=$(sibling_clone {name} \"$@\")\n"));
+    out.push_str(&format!(
+        "if [ -z \"$SIB_CLONE\" ]; then\n  \
+         echo \"sibling {name}: pass {name}=CLONE with a clone that has commit {base}\" >&2\n  \
+         exit 2\nfi\n"
+    ));
+    out.push_str(&format!(
+        "fetch_commit \"sibling {name}\" \"$SIB_CLONE\" {base} \"{bundle}\" {sha} \"{dest}\"\n"
+    ));
     out.push_str(&format!("SIB_SHA=$(git -C \"{dest}\" rev-parse HEAD)\n"));
     out.push_str(&format!(
         "SIB_TREE=$(git -C \"{dest}\" rev-parse 'HEAD^{{tree}}')\n"
@@ -3105,6 +3306,7 @@ fn render_request_json(
     repo: &str,
     branch: &str,
     sha: &str,
+    base: &str,
     tree: &str,
     patch_id: &str,
     nonce: &str,
@@ -3114,6 +3316,7 @@ fn render_request_json(
     runner_sha256: &str,
     timeout: &str,
     siblings: &[StagedSibling],
+    standards: Option<&StagedStandards>,
 ) -> String {
     let mut sib_arr = Vec::new();
     for s in siblings {
@@ -3121,7 +3324,10 @@ fn render_request_json(
         obj.insert("name".to_string(), JsonValue::Str(s.name.clone()));
         obj.insert("sha".to_string(), JsonValue::Str(s.sha.clone()));
         obj.insert("tree".to_string(), JsonValue::Str(s.tree.clone()));
-        obj.insert("bundle".to_string(), JsonValue::Str(s.bundle_file.clone()));
+        obj.insert("base".to_string(), JsonValue::Str(s.base.clone()));
+        if let Some(file) = &s.bundle_file {
+            obj.insert("bundle".to_string(), JsonValue::Str(file.clone()));
+        }
         sib_arr.push(JsonValue::Object(obj));
     }
     let mut root = BTreeMap::new();
@@ -3129,6 +3335,7 @@ fn render_request_json(
     root.insert("repo".to_string(), JsonValue::Str(repo.to_string()));
     root.insert("branch".to_string(), JsonValue::Str(branch.to_string()));
     root.insert("sha".to_string(), JsonValue::Str(sha.to_string()));
+    root.insert("base".to_string(), JsonValue::Str(base.to_string()));
     root.insert("tree".to_string(), JsonValue::Str(tree.to_string()));
     root.insert("patch_id".to_string(), JsonValue::Str(patch_id.to_string()));
     root.insert("nonce".to_string(), JsonValue::Str(nonce.to_string()));
@@ -3147,40 +3354,91 @@ fn render_request_json(
     );
     root.insert("timeout".to_string(), JsonValue::Str(timeout.to_string()));
     root.insert("siblings".to_string(), JsonValue::Array(sib_arr));
+    if let Some(std) = standards {
+        let mut obj = BTreeMap::new();
+        obj.insert("repo".to_string(), JsonValue::Str(std.repo.clone()));
+        obj.insert("sha".to_string(), JsonValue::Str(std.sha.clone()));
+        obj.insert("base".to_string(), JsonValue::Str(std.base.clone()));
+        root.insert("standards".to_string(), JsonValue::Object(obj));
+    }
     format!("{}\n", json_stringify(&JsonValue::Object(root)))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_request_md(
     repo: &str,
     branch: &str,
     sha: &str,
+    base: &str,
     tree: &str,
     nonce: &str,
     timeout: &str,
-    has_standards: bool,
+    siblings: &[StagedSibling],
+    // `Some(None)` is a standards bundle that the caller gave.
+    standards: Option<Option<&StagedStandards>>,
 ) -> String {
+    let pairs: String = siblings
+        .iter()
+        .map(|s| format!(" {}=<clone>", s.name))
+        .collect();
     let mut out = format!(
         "# Agent CI Request\n\n\
          - Repo: `{repo}`\n\
          - Branch: `{branch}`\n\
          - SHA: `{sha}`\n\
+         - Base: `{base}`\n\
          - Tree: `{tree}`\n\
          - Nonce: `{nonce}`\n\
          - Timeout: `{timeout}`\n\n\
-         ## Rules\n\n\
-         1. Verify `SHA256SUMS` before running `sh ci-run.sh <out-dir>`.\n\
+         ## Clones\n\n\
+         The request does not hold whole repositories. It needs these clones:\n\n\
+         - {}\n",
+        clone_line(&format!("`{repo}`"), sha, base, "repo.bundle")
+    );
+    for s in siblings {
+        let file = s.bundle_file.as_deref().unwrap_or_default();
+        out.push_str(&format!(
+            "- {}\n",
+            clone_line(&format!("sibling `{}`", s.name), &s.sha, &s.base, file)
+        ));
+    }
+    if let Some(Some(std)) = standards {
+        let what = format!("for the review, the standards `{}`", std.repo);
+        out.push_str(&format!(
+            "- {}\n",
+            clone_line(&what, &std.sha, &std.base, "standards.bundle")
+        ));
+    }
+    out.push_str(&format!(
+        "\n## Rules\n\n\
+         1. Verify `SHA256SUMS` before running `sh ci-run.sh <out-dir> <clone>{pairs}`.\n\
          2. Do not edit repository sources or change the recipe.\n\
          3. No credentials are provided; use public package registries only.\n\
          4. Write `REPORT.md` summarizing any failure cause; set `infra_failure: true` \
             only for infrastructure failures.\n"
-    );
-    if has_standards {
-        out.push_str(
-            "5. Review the commit diff against `standards.bundle` and include a Standards \
-             section in `REPORT.md` and `report.json`.\n",
-        );
-    }
+    ));
+    let source = match standards {
+        None => return out,
+        Some(None) => "`standards.bundle`".to_string(),
+        Some(Some(std)) if std.bundled => format!(
+            "commit `{}` of `{}` (`standards.bundle` holds the commits after `{}`)",
+            std.sha, std.repo, std.base
+        ),
+        Some(Some(std)) => format!("commit `{}` of `{}`", std.sha, std.repo),
+    };
+    out.push_str(&format!(
+        "5. Review the commit diff against {source} and include a Standards \
+         section in `REPORT.md` and `report.json`.\n"
+    ));
     out
+}
+
+fn clone_line(what: &str, sha: &str, base: &str, bundle: &str) -> String {
+    if base == sha {
+        format!("{what}, with commit `{base}`.")
+    } else {
+        format!("{what}, with commit `{base}`. `{bundle}` holds the commits after it.")
+    }
 }
 
 fn write_sha256sums(dir: &Path) -> Result<(), CmdErr> {
@@ -3779,36 +4037,21 @@ fn verify_siblings(report: &JsonValue, request: &JsonValue, req_dir: &Path) -> R
                 format!("sibling {name} tree mismatch: {got_tree} != {expected_tree}"),
             ));
         }
-        let bundle_name = json_req_str(req, "bundle")?;
+        let expected_sha = json_req_str(req, "sha")?;
+        let Some(bundle_name) = json_opt_str(req, "bundle") else {
+            continue;
+        };
         check_safe_rel_path(&bundle_name)?;
-        let bundled = bundle_head_tree(&req_dir.join(&bundle_name))?;
-        if bundled != got_tree {
+        let bundled = bundle_head(&req_dir.join(&bundle_name))
+            .map_err(|e| CmdErr::new(EXIT_INVALID, format!("sibling {name}: {e}")))?;
+        if bundled != expected_sha {
             return Err(CmdErr::new(
                 EXIT_INVALID,
-                format!("sibling {name} bundle tree {bundled} != report {got_tree}"),
+                format!("sibling {name} bundle holds {bundled}, not {expected_sha}"),
             ));
         }
     }
     Ok(())
-}
-
-fn bundle_head_tree(bundle: &Path) -> Result<String, CmdErr> {
-    let tmp =
-        tempfile::tempdir().map_err(|e| CmdErr::new(EXIT_INVALID, format!("tempdir: {e}")))?;
-    let dest = tmp.path().join("bundle");
-    let bundle_s = utf8_path(bundle)?;
-    let dest_s = utf8_path(&dest)?;
-    git_must(
-        tmp.path(),
-        &["clone", "-q", &bundle_s, &dest_s],
-        "git clone sibling bundle",
-    )?;
-    gitutil::tree_of(&dest, "HEAD").ok_or_else(|| {
-        CmdErr::new(
-            EXIT_INVALID,
-            format!("sibling bundle {} has no HEAD tree", bundle.display()),
-        )
-    })
 }
 
 fn verify_steps(

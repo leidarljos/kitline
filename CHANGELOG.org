@@ -1,6 +1,48 @@
 #+title: Changelog
 #+options: toc:nil num:nil ^:{}
 
+* 0.8.0 (2026-12-25)
+
+There is no 0.7.1. Its fixes are in this release.
+
+** Changed
+
+- *Breaking:* =kitline report request= bundles only the commits after a base, not the whole history, and =ci-run.sh= takes the rest from a clone. What to change:
+  - Give =ci-run.sh= a clone of the repository that has the base: =sh ci-run.sh OUT_DIR CLONE=, not =sh ci-run.sh OUT_DIR=. A call without the clone exits 2.
+  - Add =NAME=CLONE= for each sibling of the request: =sh ci-run.sh OUT_DIR CLONE NAME=CLONE=.
+  - Put a clone on each runner that has none. Such a runner can no longer run a request.
+  - Pass =--base REV= to =request= when the repository has neither the default branch of =origin= nor =origin/BRANCH=.
+  - Clone the repository, not =repo.bundle=, in a script of your own that reads the request, and fetch the bundle into that clone. The same goes for sibling and standards bundles.
+- The base is where the commit left the default branch of =origin=, or =origin/BRANCH=, and =--base REV= sets it. No bundle is written when the base is the commit itself. Sibling and standards bundles follow the same rule. A clone without the base stops =ci-run.sh= with exit 2 and the name of the missing commit.
+- =request.json= and =REQUEST.md= name the base of the repository, of each sibling, and of the standards. =verify= compares the commit of a sibling bundle, because its tree cannot be read without the base.
+
+** Fixed
+
+- =kitline report request= works behind a git guard that refuses a bundle of a whole repository.
+- =kitline triage prune --full-bundle= says that nothing was deleted when git refuses the bundle, and names the normal backup and =--no-bundle=.
+- =kitline triage prune --bundle FILE= takes a relative path from the current directory. It failed when that was not the repository, and left a partial file there.
+- =kitline restack= works behind a git guard that refuses another =core.hooksPath=. With =KITLINE_GIT_CONFIG=operator= it leaves the hooks path alone, so the hooks in effect run during the replay and the =--update-ref= move. Up to 0.7.0 restack ran no hook in any mode, and it still runs none without the operator mode. When a hook changes a commit's =Kitline-Change= line or author, the run stops and no ref moves. Without the operator mode, the error names the variable when the guard refuses.
+- =kitline restack= writes the =Kitline-Change= line into a new commit whose change id was only in the =change-id= header, as jj writes it. git drops that header, so the id was lost without a word.
+- List and match the pins of every node. The planner read them once per clone, from the first node there, so further nodes of the same clone had no pins, edges, or bumps.
+- Schedule a stacked node after its parent when it does not contain the parent's tip. The pair gets a =restack= edge, next to the =restack:= line it already had.
+- Match a stacked node to its parent when only one of them spells the branch =refs/heads/NAME=.
+- Match a branch pin to the node that lands on that branch when the node writes its =base= as =refs/heads/NAME=, =refs/remotes/REMOTE/NAME=, or =origin/NAME=, or its =branch= as =refs/heads/NAME=. The pair had no edge and could share a wave.
+- Give =gh pr list= and =gh pr create= the branch name of a =base= that is written as a ref. They got the whole ref.
+- Push the head of a node with =open_pr = true= before =gh pr create= runs. =gh= does not push a head that =--head= names, so the script stopped when the branch was not on the remote yet. A refused push now stops the script before =gh= runs. A second run skips the push when the remote branch already has the bump and merge commits of the first one, and goes on to =gh=.
+- Read =[records]= from every open node of the repository, so two heads that supersede the same record are a fork and exit 2.
+- Order a =wrap-file= consumer after every head of its upstream that is to land, not only the first node there.
+- Commit the =Cargo.lock= that =cargo update= changed when the head tracks one. The change stayed in the clone and could reach the next node's commit.
+- Leave out edges between two nodes of one repository when a manifest in it follows the repository's own trunk.
+- Keep a node out of the waves when it waits for a node that this plan does not land: closed, refused, held, superseded, or an unpublished crate. It was in wave 1 while the script left it out. The node gets a =waits for:= line.
+- Match =Depends-on:= against whole node ids, so =d-12= no longer names =d-1=.
+- Rewrite every branch pin of a manifest. Each bump wrote the file from the head again and dropped the bumps before it, and a branch name was replaced in every dependency that used it. After =sync = "no-ff"= the bump also keeps what the base changed in the manifest.
+- Bring a tracked =Cargo.lock= along when a bump changes a git pin, so =cargo check --locked= passes on the pushed head. A =branch= bump left the lock out, and a short =rev= was replaced inside the full commit in the lock. The last bump of a node runs =cargo update --workspace= for the lock of the manifest's workspace.
+- Read the Cargo pins in =[workspace.dependencies]= and =[target.CFG.*]= tables, git pins with a =tag=, and git dependencies without a =rev=, =branch=, or =tag=, which follow the default branch.
+- Name the crate, not its key in the manifest, in =cargo update -p= when a dependency is renamed with =package=.
+- Do not run =zig fetch= for a meson wrap when its tag has landed.
+- Read the pins in =*.pin= files such as =schema.pin= and =orcac.h.pin=, and in =third_party/NAME/PIN= files. They order the node after the pinned one with a =vendored= edge.
+- Give each Cargo pin the line of its own =rev=, =branch=, =path=, or version. The first line that held the same commit or name was reported.
+
 * 0.7.0 (2026-12-24)
 
 ** Added

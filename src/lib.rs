@@ -30,7 +30,7 @@ kitline grades a pile of branches, lands them safely, stamps a change, and packs
   kitline track [REV] [--repo PATH] [--strict] [--capnp]
   kitline restack BASE..TIP --onto NEW [--repo DIR] [--update-ref REF] [--allow-unstamped]
   kitline report recipe <repo-dir> --sha SHA [--workflows-only] [--out FILE]
-  kitline report request <repo-dir> --sha SHA --out DIR [--branch B]
+  kitline report request <repo-dir> --sha SHA --out DIR [--base REV] [--branch B]
       [--recipe FILE] [--sibling NAME=PATH]... [--standards PATH]
       [--kit KITDIR] [--max-part-mb 50]
   kitline report verify <out-dir> [--request DIR] [--repo PATH] [--json] [--strict]
@@ -52,7 +52,8 @@ checks, and verified commit/push. Verdicts: LANDED, NOT-USEFUL, UNRESOLVED,
 TEST-FAILED, COMMIT-FAILED, PUSH-FAILED.
 prune writes a manifest of the heads it deletes. A head already on the trunk
 adds no bundle. Any other head is stored as a thin bundle against that trunk.
-`--full-bundle` writes the old self-contained bundle. backups lists those
+`--full-bundle` writes the old self-contained bundle; when git refuses it,
+nothing is deleted. backups lists those
 files and deletes ones past the age, count, and size caps.
 verify re-checks DROP, that order, cited commits, each branch tip,
 ahead and behind, and the snapshot. `#+include` and `#+exclude`
@@ -65,7 +66,9 @@ restack replays BASE..TIP onto NEW, keeps each change id, and prints one line pe
 A replay is unchanged, replayed, empty, or conflict. Empty means the commit was kept but its tree matches its new parent.
 report resolves a recipe, stages a credential-free request, verifies a kitline.report/1
 directory, and publishes an agent-ci status through gh, optionally committing scrubbed
-logs to a private logs repository. It does not read GH_TOKEN.
+logs to a private logs repository. It does not read GH_TOKEN. A request bundles
+only the commits after its base. Its runner takes the rest from a clone:
+sh ci-run.sh OUT_DIR CLONE [NAME=SIBLING_CLONE]...
 ";
 
 pub fn run() -> i32 {

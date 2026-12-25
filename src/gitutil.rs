@@ -638,6 +638,22 @@ pub fn verify_bundle(repo: &Path, bundle: &Path) -> Result<(), String> {
     ))
 }
 
+/// The branch that the HEAD of `origin` names, as the clone last saw it. A bare
+/// clone has it as its own HEAD.
+pub fn default_branch(dir: &Path) -> Option<String> {
+    let remote = "refs/remotes/origin/";
+    if let Some(name) = ok(dir, &["symbolic-ref", "-q", &format!("{remote}HEAD")]) {
+        return name.trim().strip_prefix(remote).map(str::to_string);
+    }
+    if ok(dir, &["rev-parse", "--is-bare-repository"])?.trim() != "true" {
+        return None;
+    }
+    let name = ok(dir, &["symbolic-ref", "-q", "HEAD"])?;
+    let name = name.trim();
+    rev(dir, name)?;
+    name.strip_prefix("refs/heads/").map(str::to_string)
+}
+
 pub fn latest_tag(dir: &Path) -> Option<String> {
     let text = ok(dir, &["tag", "--sort=-v:refname"])?;
     text.lines().next().map(str::to_string)

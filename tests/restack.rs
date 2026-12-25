@@ -853,6 +853,7 @@ fn help_names_restack_and_each_flag() {
         "ancestor",
         "new tip",
         "Kitline-Change",
+        "KITLINE_GIT_CONFIG=operator",
     ] {
         assert!(help.contains(needle), "missing {needle}\n{help}");
     }
@@ -1476,4 +1477,319 @@ fn update_ref_runs_no_repository_hook() {
 #[test]
 fn update_ref_runs_no_configured_hooks_path() {
     assert_update_ref_skips_reference_hook(true);
+}
+
+/// Refuses another hooks path the way a shared git guard does.
+fn hooks_path_guard(scratch: &Scratch) -> PathBuf {
+    let path = scratch.path().join("git-guard");
+    let script = format!(
+        "#!/bin/sh\n\
+         for arg in \"$@\"; do\n\
+         \tcase \"$arg\" in\n\
+         \tcore.hooksPath=* | -ccore.hooksPath=*)\n\
+         \t\techo 'guard: another hooks path is refused' >&2\n\
+         \t\texit 1\n\
+         \t\t;;\n\
+         \tesac\n\
+         done\n\
+         exec '{}' \"$@\"\n",
+        git_bin().display()
+    );
+    write_exec(&path, &script);
+    path
+}
+
+struct Guarded {
+    scratch: Scratch,
+    repo: PathBuf,
+    base: String,
+    onto: String,
+    old: Vec<String>,
+    changes: Vec<String>,
+}
+
+const GUARDED_AUTHORS: [&str; 2] = ["Ada <ada@example.invalid>", "Ben <ben@example.invalid>"];
+
+fn guarded_series() -> Guarded {
+    let scratch = Scratch::new();
+    let repo = init_repo(&scratch);
+    commit_file(&repo, scratch.path(), "base.txt", "base\n", "chore: base\n");
+    let base = head(&repo);
+    checkout_new(&repo, "feature");
+    let mut old = Vec::new();
+    let mut changes = Vec::new();
+    for (n, who) in GUARDED_AUTHORS.iter().enumerate() {
+        let message = stamped(&format!("feat: part {n}"));
+        fs::write(repo.join(format!("part{n}.txt")), "part\n").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", &message, "--author", who]);
+        old.push(head(&repo));
+        changes.push(change_of(&message));
+    }
+    checkout(&repo, "main");
+    commit_file(
+        &repo,
+        scratch.path(),
+        "trunk.txt",
+        "trunk\n",
+        "chore: move trunk\n",
+    );
+    let onto = head(&repo);
+    Guarded {
+        scratch,
+        repo,
+        base,
+        onto,
+        old,
+        changes,
+    }
+}
+
+impl Guarded {
+    fn hook(&self, name: &str, body: &str) {
+        write_exec(&self.repo.join(".git").join("hooks").join(name), body);
+    }
+
+    fn restack(&self, mode: Option<&str>) -> Output {
+        let dirs = operator_home(&self.scratch, AUTHOR_NAME, AUTHOR_EMAIL);
+        let guard = hooks_path_guard(&self.scratch);
+        let range = format!("{}..feature", self.base);
+        let mut vars = vec![("KITLINE_GIT", guard.to_str().unwrap())];
+        vars.extend(mode.map(|mode| ("KITLINE_GIT_CONFIG", mode)));
+        restack_env(
+            &self.repo,
+            &dirs,
+            &[
+                &range,
+                "--onto",
+                &self.onto,
+                "--update-ref",
+                "refs/heads/feature",
+            ],
+            &vars,
+        )
+    }
+
+    fn feature(&self) -> String {
+        git(&self.repo, &["rev-parse", "refs/heads/feature"])
+    }
+
+    fn assert_stopped(&self, out: &Output, code: i32, needle: &str) {
+        assert_eq!(out.status.code(), Some(code), "{}", combined(out));
+        assert!(text(&out.stderr).contains(needle), "{}", combined(out));
+        assert_eq!(self.feature(), self.old[1], "{}", combined(out));
+        assert_only_main_worktree(&self.repo);
+    }
+}
+
+#[test]
+fn operator_mode_replays_behind_a_hooks_path_guard() {
+    let series = guarded_series();
+    let log = series.scratch.path().join("hook.log");
+    series.hook(
+        "prepare-commit-msg",
+        &format!("#!/bin/sh\n{}", log_append(&log, "prepare")),
+    );
+    let out = series.restack(Some("operator"));
+    assert_eq!(out.status.code(), Some(0), "{}", combined(&out));
+    let stdout = text(&out.stdout);
+    let rows = rows_of(&stdout);
+    assert_eq!(rows.len(), 2, "{stdout}");
+    for (n, row) in rows.iter().enumerate() {
+        assert_eq!(row[0], series.changes[n]);
+        assert_eq!(row[1], series.old[n]);
+        assert_ne!(row[2], series.old[n]);
+        assert_eq!(row[3], "unchanged");
+        assert_eq!(
+            commit_message(&series.repo, &row[2]),
+            commit_message(&series.repo, &series.old[n])
+        );
+        assert_eq!(
+            author_header(&series.repo, &row[2]),
+            author_header(&series.repo, &series.old[n])
+        );
+    }
+    assert_eq!(series.feature(), rows[1][2]);
+    assert_eq!(
+        git(&series.repo, &["rev-parse", "refs/heads/feature~2"]),
+        series.onto
+    );
+    assert_eq!(fs::read_to_string(&log).unwrap(), "prepare\nprepare\n");
+    assert_only_main_worktree(&series.repo);
+}
+
+#[test]
+fn refused_hooks_path_names_the_operator_mode() {
+    let series = guarded_series();
+    let out = series.restack(None);
+    series.assert_stopped(&out, 2, "guard: another hooks path is refused");
+    series.assert_stopped(&out, 2, "Set KITLINE_GIT_CONFIG=operator");
+}
+
+#[test]
+fn operator_mode_stops_when_a_hook_drops_the_change_id() {
+    let series = guarded_series();
+    series.hook(
+        "prepare-commit-msg",
+        "#!/bin/sh\nprintf '%s\\n' 'rewritten' > \"$1\"\n",
+    );
+    let out = series.restack(Some("operator"));
+    let needle = format!("a hook removed Kitline-Change {}", series.changes[0]);
+    series.assert_stopped(&out, 1, &needle);
+}
+
+#[test]
+fn operator_mode_stops_when_a_hook_changes_the_author() {
+    let series = guarded_series();
+    series.hook(
+        "post-commit",
+        "#!/bin/sh\n\
+         new=$(git cat-file commit HEAD |\n\
+         \tsed 's/^author .*/author Eve <eve@example.invalid> 1 +0000/' |\n\
+         \tgit hash-object -t commit -w --stdin)\n\
+         git update-ref HEAD \"$new\"\n",
+    );
+    let out = series.restack(Some("operator"));
+    series.assert_stopped(
+        &out,
+        1,
+        "a hook changed the author Ada <ada@example.invalid>",
+    );
+}
+
+/// Puts one commit on `feature` whose id is only in the header, as jj writes it.
+fn header_only(series: &mut Guarded, message: &str) -> String {
+    let id = series.changes[1].clone();
+    let old = git(&series.repo, &["cat-file", "commit", &series.old[0]]);
+    let headers = old.split_once("\n\n").unwrap().0;
+    let object = series.scratch.path().join("object");
+    fs::write(&object, format!("{headers}\nchange-id {id}\n\n{message}")).unwrap();
+    let path = object.to_str().unwrap();
+    let jj = git(
+        &series.repo,
+        &["hash-object", "-t", "commit", "-w", "--no-filters", path],
+    );
+    git(&series.repo, &["update-ref", "refs/heads/feature", &jj]);
+    series.old[1] = jj;
+    id
+}
+
+/// With the caller's own `HOME`: a git guard can drop every `--trailer` when it
+/// does not find the shared hooks there.
+fn restack_feature(series: &Guarded, mode: &str) -> Output {
+    let range = format!("{}..feature", series.base);
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_kitline"));
+    cmd.arg("restack")
+        .arg("--repo")
+        .arg(&series.repo)
+        .args([&range, "--onto", &series.onto])
+        .env("KITLINE_GIT_CONFIG", mode);
+    with_identity(&mut cmd);
+    cmd.output().unwrap()
+}
+
+#[test]
+fn an_id_in_the_header_only_becomes_a_line_in_both_modes() {
+    let mut series = guarded_series();
+    let log = series.scratch.path().join("hook.log");
+    series.hook(
+        "prepare-commit-msg",
+        &format!("#!/bin/sh\n{}", log_append(&log, "prepare")),
+    );
+    // Keys that could move the line, leave it out, or add text to the message.
+    for (key, value) in [
+        ("trailer.where", "start"),
+        ("trailer.ifmissing", "doNothing"),
+        ("trailer.sign.key", "Signed-off-by"),
+        ("trailer.sign.command", "echo Eve"),
+        ("commit.verbose", "true"),
+        ("commit.cleanup", "strip"),
+    ] {
+        git(&series.repo, &["config", key, value]);
+    }
+    for (message, before, after) in [
+        ("feat: jj\n", "feat: jj\n\n", ""),
+        ("feat: jj", "feat: jj\n\n", ""),
+        (
+            "feat: jj\n\n# kept\n\n\nend\n",
+            "feat: jj\n\n# kept\n\n\nend\n\n",
+            "",
+        ),
+        (
+            "feat: jj\n\nSigned-off-by: Ada <ada@example.invalid>\n",
+            "feat: jj\n\nSigned-off-by: Ada <ada@example.invalid>\n",
+            "",
+        ),
+        (
+            "feat: jj\n\nbody\n---\nnotes\n",
+            "feat: jj\n\nbody\n\n",
+            "---\nnotes\n",
+        ),
+    ] {
+        let id = header_only(&mut series, message);
+        let jj = series.old[1].clone();
+        let want = format!("{before}Kitline-Change: {id}\n{after}");
+        for mode in ["hermetic", "operator"] {
+            let _ = fs::remove_file(&log);
+            let out = restack_feature(&series, mode);
+            assert_eq!(out.status.code(), Some(0), "{message:?} {}", combined(&out));
+            let stdout = text(&out.stdout);
+            let rows = rows_of(&stdout);
+            assert_eq!(rows.len(), 1, "{stdout}");
+            assert_eq!(rows[0][..2], [id.as_str(), jj.as_str()]);
+            let new = &rows[0][2];
+            assert_eq!(
+                String::from_utf8(commit_message(&series.repo, new)).unwrap(),
+                want
+            );
+            assert_eq!(
+                author_header(&series.repo, new),
+                author_header(&series.repo, &jj)
+            );
+            assert_eq!(
+                fs::read_to_string(&log).unwrap_or_default(),
+                if mode == "operator" { "prepare\n" } else { "" }
+            );
+        }
+    }
+}
+
+#[test]
+fn a_header_and_a_line_with_the_same_id_keep_the_message() {
+    let mut series = guarded_series();
+    let line = format!("Kitline-Change: {}", series.changes[1]);
+    let message = format!("feat: jj\n\n{line}\nSigned-off-by: Ada <ada@example.invalid>\n");
+    header_only(&mut series, &message);
+    for mode in ["hermetic", "operator"] {
+        let out = restack_feature(&series, mode);
+        assert_eq!(out.status.code(), Some(0), "{}", combined(&out));
+        let tip = tip_of(&text(&out.stdout)).unwrap();
+        assert_eq!(commit_message(&series.repo, &tip), message.as_bytes());
+    }
+}
+
+#[test]
+fn operator_mode_stops_when_a_hook_touches_the_id_from_the_header() {
+    let mut series = guarded_series();
+    let id = header_only(&mut series, "feat: jj\n");
+    let other = series.changes[0].clone();
+    series.hook(
+        "prepare-commit-msg",
+        &format!("#!/bin/sh\nprintf '\\nKitline-Change: %s\\n' {other} >> \"$1\"\n"),
+    );
+    let out = restack_feature(&series, "operator");
+    let needle = format!("a hook changed Kitline-Change {id} to {other}");
+    series.assert_stopped(&out, 1, &needle);
+
+    fs::remove_file(series.repo.join(".git/hooks/prepare-commit-msg")).unwrap();
+    series.hook(
+        "post-commit",
+        "#!/bin/sh\n\
+         new=$(git cat-file commit HEAD | sed '/^Kitline-Change/d' |\n\
+         \tgit hash-object -t commit -w --stdin)\n\
+         git update-ref HEAD \"$new\"\n",
+    );
+    let out = restack_feature(&series, "operator");
+    let needle = format!("a hook removed Kitline-Change {id}");
+    series.assert_stopped(&out, 1, &needle);
 }

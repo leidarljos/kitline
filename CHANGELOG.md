@@ -1,5 +1,67 @@
 # Changelog
 
+## 0.8.0 - 2026-12-25
+
+There is no 0.7.1. Its fixes are in this release.
+
+### Changed
+
+- **Breaking:** `kitline report request` bundles only the commits after
+  a base, and `ci-run.sh` takes the rest from a clone. What to change:
+  - Run `sh ci-run.sh OUT_DIR CLONE`, where `CLONE` is a clone of the
+    repository that has the base. A call without it exits 2.
+  - Add `NAME=CLONE` for each sibling of the request.
+  - Put a clone on each runner that has none. Such a runner can no
+    longer run a request.
+  - Pass `--base REV` to `request` when the repository has neither the
+    default branch of `origin` nor `origin/BRANCH`.
+  - A script of your own that clones `repo.bundle` has to fetch it into
+    a clone that has the base.
+- The base is where the commit left the default branch of `origin`, or
+  `--base REV`. A clone that does not have the base stops `ci-run.sh`
+  with the name of the missing commit.
+
+### Fixed
+
+- `kitline report request` works behind a git guard that refuses a
+  bundle of a whole repository.
+- `kitline triage prune --full-bundle` says that nothing was deleted
+  when git refuses the bundle, and names the normal backup and
+  `--no-bundle`.
+- `kitline triage prune --bundle FILE` takes a relative path from the
+  current directory, not from the repository.
+- `kitline restack` works behind a git guard that refuses another
+  `core.hooksPath`. With `KITLINE_GIT_CONFIG=operator` it leaves the
+  hooks path alone, so the hooks in effect run. It stops when a hook
+  changes a commit's `Kitline-Change` line or author. In the default
+  mode restack still runs no hook, and the error names the variable
+  when the guard refuses.
+- `kitline restack` writes the `Kitline-Change` line into a new commit
+  whose change id was only in the `change-id` header, as jj writes it.
+  git drops that header, so the id was lost without a word.
+- `kitline --workspace` lists the pins of every node, also when several
+  nodes share one clone.
+- A stacked node that does not contain its parent's tip is scheduled in a
+  later wave than its parent.
+- A branch pin matches its upstream node also when that node writes its
+  base as `refs/heads/NAME` or `refs/remotes/origin/NAME`.
+- The script gives `gh` a branch name also when `base` is written as a
+  ref.
+- The script pushes a head before it opens the pull request for it, and
+  can run again when `gh` failed after the push.
+- Records and `wrap-file` pins are read against every node of a
+  repository, and a bump commits the `Cargo.lock` it changed.
+- A node that waits for a closed, refused, or held node is in no wave.
+- `Depends-on:` matches whole node ids.
+- A manifest with several branch pins has all of them rewritten, and
+  each Cargo pin is reported on its own line.
+- A bump of a git pin updates the tracked `Cargo.lock` too.
+- Cargo pins are also read from workspace and target tables, and so
+  are git pins with a `tag` or with no ref, which follow the default
+  branch.
+- Pins are also read from `*.pin` files such as `schema.pin` and from
+  `third_party/NAME/PIN`.
+
 ## 0.7.0 - 2026-12-24
 
 ### Added

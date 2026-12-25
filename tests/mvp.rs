@@ -719,7 +719,7 @@ branch = "develop"
     );
     let out = plan(&root, &ws, &[]);
     assert_eq!(out.code, 0, "{}", out.report);
-    has(&out.script, "cargo update -p 'ridley-core'");
+    has(&out.script, "cargo update --workspace\n");
     has(&out.script, &new);
     let add = out
         .script
@@ -1879,7 +1879,7 @@ branch = "bump"
         &["--run", root.join("run.toml").to_str().unwrap()],
     );
     assert_eq!(rerun.code, 0, "{}", rerun.report);
-    not_has(&rerun.script, "git merge");
+    not_has(&rerun.script, "git merge ");
     not_has(&rerun.script, "refs/heads/up'");
     let bump = rerun.script.find("cargo update").unwrap();
     if let Some(push) = rerun.script.find("git push") {
@@ -2412,6 +2412,7 @@ branch = "bump"
 fn script_omits_forbidden_commands() {
     let root = tmp();
     let repo = init(&root, "ttech");
+    bare_at(&repo, &root.join("ttech.git"));
     branch_new(&repo, "land");
     git(&repo, &["commit", "--allow-empty", "-qm", "land"]);
     let open = plan(
@@ -2484,7 +2485,7 @@ open_pr = false
         .env("MARK", &found)
         .status()
         .unwrap();
-    assert!(!listed.success());
+    assert!(listed.success());
     assert!(!found.exists(), "create ran after a listed pull request");
     let empty = Command::new("sh")
         .arg(&saved)
@@ -2493,7 +2494,7 @@ open_pr = false
         .env("MARK", &found)
         .status()
         .unwrap();
-    assert!(!empty.success());
+    assert!(empty.success());
     assert!(
         found.exists(),
         "create did not run when the list was empty\n{}",
@@ -3624,6 +3625,7 @@ branch = "bump"
 fn pr_lookup_treats_any_state_and_stops_on_error() {
     let root = tmp();
     let repo = init(&root, "ttech");
+    bare_at(&repo, &root.join("ttech.git"));
     branch_new(&repo, "land");
     git(&repo, &["commit", "--allow-empty", "-qm", "land"]);
     let out = plan(
@@ -3700,14 +3702,14 @@ exit 0
         (status.success(), mark.exists())
     };
     let (ok, created) = run(r#"[{"number":4,"state":"CLOSED"}]"#, false);
-    assert!(!ok);
+    assert!(ok);
     assert!(
         !created,
         "create ran for a closed pull request\n{}",
         out.script
     );
     let (ok, created) = run(r#"[{"number":5,"state":"MERGED"}]"#, false);
-    assert!(!ok);
+    assert!(ok);
     assert!(
         !created,
         "create ran for a merged pull request\n{}",
@@ -3717,12 +3719,165 @@ exit 0
     assert!(!ok);
     assert!(!created, "create ran after a failed lookup\n{}", out.script);
     let (ok, created) = run("[]", false);
-    assert!(!ok);
+    assert!(ok);
     assert!(
         created,
         "create did not run when no pull request exists\n{}",
         out.script
     );
+}
+
+#[test]
+fn head_is_pushed_before_gh_runs() {
+    let gh = r#"#!/bin/sh
+echo "$2" >> "$CALLS"
+case $2 in
+list) echo '[]' ;;
+create) git --git-dir="$BARE" rev-parse -q --verify "refs/heads/$4" ;;
+esac
+"#;
+    for sync in ["", "sync = \"no-ff\"\n"] {
+        let root = tmp();
+        let repo = init(&root, "app");
+        let bare = root.join("app.git");
+        bare_at(&repo, &bare);
+        branch_new(&repo, "land");
+        write_file(&repo, "land.txt", "1\n");
+        commit_all(&repo, "land");
+        checkout(&repo, "develop");
+        write_file(&repo, "base.txt", "1\n");
+        commit_all(&repo, "base");
+        let ws = format!(
+            "{}\nopen_pr = true\n{sync}",
+            node("app", "app", "develop", "land").trim_end()
+        );
+        let out = plan(&root, &ws, &[]);
+        assert_eq!(out.code, 0, "{}", out.report);
+        assert_eq!(
+            out.script.contains("git merge --no-ff"),
+            !sync.is_empty(),
+            "{}",
+            out.script
+        );
+        let bin = root.join("bin");
+        write_file(&bin, "gh", gh);
+        mode_exec(&bin.join("gh"));
+        let calls = root.join("calls");
+        let run = || {
+            Command::new("sh")
+                .arg(&out.script_path)
+                .env(
+                    "PATH",
+                    format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+                )
+                .env("CALLS", &calls)
+                .env("BARE", &bare)
+                .status()
+                .unwrap()
+                .success()
+        };
+        // Not a pre-receive hook: a git guard may set another core.hooksPath.
+        git(&bare, &["config", "receive.hideRefs", "refs/heads/land"]);
+        assert!(!run(), "{}", out.script);
+        assert!(!calls.exists(), "gh ran after a refused push");
+        git(&bare, &["config", "--unset", "receive.hideRefs"]);
+        assert!(run(), "{}", out.script);
+        assert_eq!(fs::read_to_string(&calls).unwrap(), "list\ncreate\n");
+    }
+}
+
+#[test]
+fn second_run_goes_on_from_the_pushed_commit() {
+    let root = tmp();
+    let link = init(&root, "link");
+    write_file(&link, "lib.rs", "pub fn x() {}\n");
+    commit_all(&link, "lib");
+    let (old, new) = same_tree(&link);
+    branch_new(&link, "main");
+    bare_at(&link, &root.join("link.git"));
+    let app = init(&root, "app");
+    let wrap = "subprojects/link.wrap";
+    write_file(
+        &app,
+        wrap,
+        &format!("[wrap-git]\nurl = https://github.com/lode-org/link.git\nrevision = {old}\n"),
+    );
+    commit_all(&app, "wrap");
+    let bare = root.join("app.git");
+    bare_at(&app, &bare);
+    branch_new(&app, "bump");
+    write_file(&app, "bump.txt", "1\n");
+    commit_all(&app, "work");
+    let head = rev(&app, "HEAD");
+    checkout(&app, "develop");
+    write_file(&app, "base.txt", "1\n");
+    commit_all(&app, "base");
+    let calls = root.join("calls");
+    let bin = root.join("bin");
+    write_file(
+        &bin,
+        "gh",
+        "#!/bin/sh\necho \"$2\" >> \"$CALLS\"\n[ -z \"$FAIL\" ] || exit 1\n[ \"$2\" != list ] || echo '[]'\n",
+    );
+    mode_exec(&bin.join("gh"));
+    // The date gives the commits of each run their own hash.
+    let run = |script: &Path, day: u32, fail: &str| {
+        let _ = fs::remove_file(&calls);
+        let ok = Command::new("sh")
+            .arg(script)
+            .env(
+                "PATH",
+                format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+            )
+            .env("CALLS", &calls)
+            .env("FAIL", fail)
+            .env("GIT_COMMITTER_DATE", format!("2026-01-{day:02}T00:00:00Z"))
+            .status()
+            .unwrap()
+            .success();
+        (ok, fs::read_to_string(&calls).unwrap_or_default())
+    };
+    for sync in ["", "sync = \"no-ff\"\n"] {
+        let ws = format!(
+            "{}{}\nopen_pr = true\n{sync}",
+            node("link", "link", "develop", "main"),
+            node("app", "app", "develop", "bump").trim_end()
+        );
+        let first = plan(&root, &ws, &[]);
+        assert_eq!(first.code, 0, "{}", first.report);
+        assert_eq!(run(&first.script_path, 1, "1"), (false, "list\n".into()));
+        let pushed = git(&bare, &["rev-parse", "bump"]);
+        assert_ne!(pushed, head);
+        has(
+            &git(&bare, &["show", &format!("bump:{wrap}")]),
+            &format!("revision = {new}"),
+        );
+
+        let done = (true, "list\ncreate\n".to_string());
+        assert_eq!(run(&first.script_path, 2, ""), done, "{}", first.script);
+        assert_eq!(git(&bare, &["rev-parse", "bump"]), pushed);
+        let again = plan(&root, &ws, &[]);
+        assert_eq!(again.code, 0, "{}", again.report);
+        assert_eq!(run(&again.script_path, 3, ""), done, "{}", again.script);
+        assert_eq!(git(&bare, &["rev-parse", "bump"]), pushed);
+
+        // A branch that is behind still gets the push.
+        git(&bare, &["update-ref", "refs/heads/bump", &head]);
+        assert_eq!(run(&again.script_path, 4, ""), done, "{}", again.script);
+        assert_ne!(git(&bare, &["rev-parse", "bump"]), head);
+
+        // A commit of someone else on the branch is neither lost nor skipped over.
+        checkout(&app, "develop");
+        let tree = git(&app, &["rev-parse", "develop^{tree}"]);
+        let other = git(&app, &["commit-tree", &tree, "-p", &head, "-m", "other"]);
+        git(
+            &app,
+            &["push", "-qf", "origin", &format!("{other}:refs/heads/bump")],
+        );
+        assert_eq!(run(&again.script_path, 5, ""), (false, String::new()));
+        assert_eq!(git(&bare, &["rev-parse", "bump"]), other);
+        git(&bare, &["update-ref", "-d", "refs/heads/bump"]);
+    }
 }
 
 #[test]
@@ -3835,4 +3990,1151 @@ open_pr = false
     assert_eq!(observe.code, 0, "{}", observe.report);
     has(&observe.report, &format!("head sha: {tip}"));
     not_has(&observe.script, "git push");
+}
+
+fn node(id: &str, repo: &str, base: &str, branch: &str) -> String {
+    format!(
+        "[[node]]\nid = \"{id}\"\nrepo = \"{repo}\"\npath = \"{repo}\"\nbase = \"{base}\"\nbranch = \"{branch}\"\n\n"
+    )
+}
+
+/// `develop` pins `old`, and one topic branch per name pins the rev beside it.
+fn pin_heads(dir: &Path, old: &str, heads: &[(&str, &str)]) {
+    let manifest = |sha: &str| {
+        cargo_pkg(
+            "app",
+            &format!(
+                "[dependencies]\nlinkcell = {{ git = \"https://github.com/lode-org/linkcell\", rev = \"{sha}\" }}\nserde = \"=1.0.0\"\nouter = {{ git = \"https://github.com/example/outer\", rev = \"{}\" }}\n",
+                "ab".repeat(20)
+            ),
+        )
+    };
+    write_file(dir, "Cargo.toml", &manifest(old));
+    write_file(dir, "Cargo.lock", "version = 4\n");
+    commit_all(dir, "pins");
+    for (name, sha) in heads {
+        checkout(dir, "develop");
+        branch_new(dir, name);
+        write_file(dir, "Cargo.toml", &manifest(sha));
+        write_file(dir, &format!("{name}.txt"), name);
+        commit_all(dir, name);
+    }
+}
+
+#[test]
+fn every_node_of_one_clone_lists_its_pins() {
+    let root = tmp();
+    let link = init(&root, "linkcell");
+    let old = rev(&link, "HEAD");
+    branch_new(&link, "walk");
+    ahead(&link);
+    let walk = rev(&link, "HEAD");
+    checkout(&link, "develop");
+    branch_new(&link, "widths");
+    git(&link, &["commit", "--allow-empty", "-qm", "widths"]);
+    let widths = rev(&link, "HEAD");
+    let app = init(&root, "app");
+    pin_heads(&app, &old, &[("one", &walk), ("two", &widths)]);
+
+    let ws = [
+        node("walk", "linkcell", "develop", "walk"),
+        node("widths", "linkcell", "develop", "widths"),
+        node("one", "app", "develop", "one"),
+        node("two", "app", "develop", "two"),
+    ]
+    .concat();
+    let out = plan(&root, &ws, &[]);
+    assert_eq!(out.code, 0, "{}", out.report);
+    for (id, sha) in [("one", &walk), ("two", &widths)] {
+        let want = format!("spec: commit {sha} dep: linkcell");
+        assert!(
+            out.report
+                .lines()
+                .any(|l| l.starts_with(&format!("pin: {id} ")) && l.ends_with(&want)),
+            "{}",
+            out.report
+        );
+    }
+    has(&out.report, "edge: walk -> one cargo");
+    has(&out.report, "edge: widths -> two cargo");
+    not_has(&out.report, "edge: walk -> two");
+    has(&out.report, "wave 1: walk, widths\nwave 2: one, two\n");
+    assert_eq!(
+        out.report
+            .lines()
+            .filter(|l| *l == "pin unmatched: outer")
+            .count(),
+        1,
+        "{}",
+        out.report
+    );
+}
+
+#[test]
+fn bumps_in_one_clone_keep_each_lock_on_its_own_branch() {
+    let root = tmp();
+    let link = init(&root, "linkcell");
+    branch_new(&link, "walk");
+    ahead(&link);
+    let old = rev(&link, "HEAD");
+    git(&link, &["commit", "--allow-empty", "-qm", "tip"]);
+    let tip = rev(&link, "HEAD");
+    let app = init(&root, "app");
+    pin_heads(&app, &old, &[("one", &old), ("two", &old)]);
+    let bare = root.join("app.git");
+    bare_at(&app, &bare);
+    fs::write(
+        root.join("run.toml"),
+        "[[done]]\nid = \"walk\"\nlanded = true\n",
+    )
+    .unwrap();
+    let ws = [
+        node("walk", "linkcell", "develop", "walk"),
+        node("one", "app", "develop", "one"),
+        node("two", "app", "develop", "two"),
+    ]
+    .concat();
+    let out = plan(
+        &root,
+        &ws,
+        &["--run", root.join("run.toml").to_str().unwrap()],
+    );
+    assert_eq!(out.code, 0, "{}", out.report);
+
+    let bin = root.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    fs::write(
+        bin.join("cargo"),
+        "#!/bin/sh\ngit log -1 --format=%s >> Cargo.lock\n",
+    )
+    .unwrap();
+    mode_exec(&bin.join("cargo"));
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let ran = Command::new("sh")
+        .arg(&out.script_path)
+        .env("PATH", path)
+        .status()
+        .unwrap();
+    assert!(ran.success(), "{}", out.script);
+    for name in ["one", "two"] {
+        has(&git(&bare, &["show", &format!("{name}:Cargo.toml")]), &tip);
+        assert_eq!(
+            git(&bare, &["show", &format!("{name}:Cargo.lock")]),
+            format!("version = 4\n{name}")
+        );
+    }
+    assert_eq!(
+        git(&app, &["status", "--porcelain", "--untracked-files=no"]),
+        ""
+    );
+}
+
+#[test]
+fn heads_that_follow_their_own_trunk_do_not_wait_for_each_other() {
+    let root = tmp();
+    let app = init(&root, "app");
+    write_file(
+        &app,
+        "examples/use/Cargo.toml",
+        &cargo_pkg(
+            "use",
+            "[dependencies]\napp = { git = \"https://github.com/example/app\", branch = \"develop\" }\n",
+        ),
+    );
+    commit_all(&app, "example");
+    for name in ["one", "two"] {
+        checkout(&app, "develop");
+        branch_new(&app, name);
+        write_file(&app, name, name);
+        commit_all(&app, name);
+    }
+    let ws = [
+        node("one", "app", "develop", "one"),
+        node("two", "app", "develop", "two"),
+    ]
+    .concat();
+    let out = plan(&root, &ws, &[]);
+    assert_eq!(out.code, 0, "{}", out.report);
+    has(&out.report, "wave 1: one, two\n");
+}
+
+#[test]
+fn wrap_file_waits_for_every_node_of_its_upstream() {
+    let root = tmp();
+    let up = init(&root, "potentials");
+    for name in ["left", "right"] {
+        checkout(&up, "develop");
+        branch_new(&up, name);
+        write_file(&up, name, name);
+        commit_all(&up, name);
+    }
+    let cons = init(&root, "cpmdc");
+    write_file(
+        &cons,
+        "subprojects/potentials.wrap",
+        "[wrap-file]\nsource_url = https://github.com/lode-org/potentials\nsource_hash = abcdef\n",
+    );
+    commit_all(&cons, "wrap");
+    branch_new(&cons, "bump");
+    ahead(&cons);
+    let ws = [
+        "hash_command = \"true\"\n\n".to_string(),
+        node("left", "potentials", "develop", "left"),
+        node("right", "potentials", "develop", "right"),
+        node("cpmdc", "cpmdc", "develop", "bump"),
+    ]
+    .concat();
+    let out = plan(&root, &ws, &[]);
+    assert_eq!(out.code, 0, "{}", out.report);
+    has(&out.report, "edge: left -> cpmdc meson");
+    has(&out.report, "edge: right -> cpmdc meson");
+
+    // Nodes that will not land beside `left` do not hold the consumer back.
+    let left = node("left", "potentials", "develop", "left");
+    let right = node("right", "potentials", "develop", "right");
+    let cpmdc = node("cpmdc", "cpmdc", "develop", "bump");
+    fs::write(
+        root.join("run.toml"),
+        "[[done]]\nid = \"left\"\nlanded = true\n",
+    )
+    .unwrap();
+    for extra in ["land = false", "pr_state = \"closed\""] {
+        let held = format!("{}\n{extra}\n\n", right.trim_end());
+        let gate = "[[node]]\nid = \"release\"\nrepo = \"potentials\"\npath = \"potentials\"\ngate = \"tag\"\ntag = \"v9\"\n\n";
+        let out = plan(
+            &root,
+            &format!("hash_command = \"true\"\n\n{gate}{held}{left}{cpmdc}"),
+            &["--run", root.join("run.toml").to_str().unwrap()],
+        );
+        assert_eq!(out.code, 0, "{}", out.report);
+        has(&out.report, "edge: left -> cpmdc meson");
+        not_has(&out.report, "edge: right -> cpmdc");
+        not_has(&out.report, "edge: release -> cpmdc");
+        has(&out.script, "refs/heads/bump'");
+    }
+}
+
+#[test]
+fn records_fork_across_two_heads_of_one_clone() {
+    let root = tmp();
+    let repo = init(&root, "readcon");
+    for name in ["writer", "reframe"] {
+        checkout(&repo, "develop");
+        branch_new(&repo, name);
+        write_file(
+            &repo,
+            &format!("records/{name}.json"),
+            "{ \"supersedes\": \"referee\" }\n",
+        );
+        commit_all(&repo, name);
+    }
+    let records =
+        "[records]\nrepo = \"readcon\"\ndirectory = \"records\"\nfield = \"supersedes\"\n";
+    let writer = node("writer", "readcon", "develop", "writer");
+    let reframe = node("reframe", "readcon", "develop", "reframe");
+    let fork = plan(&root, &format!("{writer}{reframe}{records}"), &[]);
+    assert_eq!(fork.code, 2, "{}", fork.report);
+    has(
+        &fork.report,
+        "supersedes fork: records/reframe.json records/writer.json",
+    );
+
+    let closed = reframe.trim_end().to_string() + "\npr_state = \"closed\"\n\n";
+    let one = plan(&root, &format!("{writer}{closed}{records}"), &[]);
+    assert_eq!(one.code, 0, "{}", one.report);
+    has(&one.report, "record edge: referee -> writer");
+}
+
+#[test]
+fn child_behind_its_parent_lands_in_a_later_wave() {
+    let root = tmp();
+    let app = init(&root, "app");
+    branch_new(&app, "parent");
+    write_file(&app, "parent.txt", "1\n");
+    commit_all(&app, "parent");
+    branch_new(&app, "child");
+    write_file(&app, "child.txt", "1\n");
+    commit_all(&app, "child");
+    let head = rev(&app, "HEAD");
+    branch_new(&app, "grandchild");
+    write_file(&app, "grandchild.txt", "1\n");
+    commit_all(&app, "grandchild");
+    checkout(&app, "parent");
+    write_file(&app, "parent.txt", "2\n");
+    commit_all(&app, "parent moves");
+    let tip = rev(&app, "HEAD");
+
+    // Both spellings of the parent's branch name the same local head.
+    for base in ["parent", "refs/heads/parent"] {
+        let ws = [
+            node("child", "app", base, "child"),
+            node("grandchild", "app", "child", "grandchild"),
+            node("parent", "app", "develop", "parent"),
+        ]
+        .concat();
+        let out = plan(&root, &ws, &[]);
+        assert_eq!(out.code, 0, "{}", out.report);
+        has(&out.report, "behind: 1\nmerge-tree: clean\n");
+        has(&out.report, &format!("restack: child {head} {tip}\n"));
+        has(&out.report, "edge: parent -> child restack\n");
+        has(
+            &out.report,
+            "wave 1: parent\nwave 2: child\nwave 3: grandchild\n",
+        );
+        has(&out.report, "batch 1 unordered: parent\n");
+        not_has(&out.script, "refs/heads/child'");
+    }
+}
+
+#[test]
+fn child_already_inside_its_parent_makes_no_cycle() {
+    let root = tmp();
+    let app = init(&root, "app");
+    branch_new(&app, "child");
+    ahead(&app);
+    branch_new(&app, "parent");
+    git(&app, &["commit", "--allow-empty", "-qm", "parent"]);
+    let ws = [
+        node("child", "app", "parent", "child"),
+        node("parent", "app", "develop", "parent"),
+    ]
+    .concat();
+    let out = plan(&root, &ws, &[]);
+    assert_eq!(out.code, 0, "{}", out.report);
+    not_has(&out.report, "edge: parent -> child restack");
+    has(&out.report, "edge: child -> parent ancestry");
+}
+
+/// `parent` and `child` stacked in one clone, and `last` on top of the child.
+fn stack_of_three(root: &Path) -> String {
+    let app = init(root, "app");
+    for name in ["parent", "child", "last"] {
+        branch_new(&app, name);
+        write_file(&app, &format!("{name}.txt"), name);
+        commit_all(&app, name);
+    }
+    checkout(&app, "develop");
+    branch_new(&app, "free");
+    ahead(&app);
+    [
+        node("child", "app", "parent", "child"),
+        node("last", "app", "child", "last"),
+        node("free", "app", "develop", "free"),
+        node("parent", "app", "develop", "parent"),
+    ]
+    .concat()
+}
+
+#[test]
+fn child_of_a_parent_that_cannot_land_is_in_no_wave() {
+    let root = tmp();
+    let ws = stack_of_three(&root);
+    let open = plan(&root, &ws, &[]);
+    has(
+        &open.report,
+        "wave 1: free, parent\nwave 2: child\nwave 3: last\n",
+    );
+    not_has(&open.report, "waits for: ");
+    for (extra, why) in [
+        ("pr_state = \"closed\"", "pull request is closed"),
+        ("land = false", "land = false"),
+        ("fix = true", "fix node"),
+    ] {
+        let out = plan(&root, &format!("{}\n{extra}\n", ws.trim_end()), &[]);
+        assert_eq!(out.code, 0, "{}", out.report);
+        has(&out.report, "waves: 1 max parallelism: 1\n");
+        has(&out.report, "critical path: free\nwave 1: free\n\n");
+        has(&out.report, &format!("waits for: parent ({why})\n"));
+        has(&out.report, "waits for: child (waits too)\n");
+        has(&out.report, "batch 1 unordered: free\n");
+    }
+
+    fs::write(
+        root.join("run.toml"),
+        "[[done]]\nid = \"parent\"\nlanded = true\n",
+    )
+    .unwrap();
+    let landed = plan(
+        &root,
+        &format!("{}\nland = false\n", ws.trim_end()),
+        &["--run", root.join("run.toml").to_str().unwrap()],
+    );
+    has(&landed.report, "wave 1: child, free\nwave 2: last\n");
+    not_has(&landed.report, "waits for: ");
+}
+
+#[test]
+fn public_report_does_not_name_the_private_node_waited_for() {
+    let root = tmp();
+    let ws = stack_of_three(&root);
+    let ws = format!(
+        "{}\nland = false\nprivate = true\n",
+        ws.replace("\"parent\"\nrepo", "\"secret\"\nrepo")
+            .trim_end()
+    );
+    let out = plan(&root, &ws, &["--public"]);
+    assert_eq!(out.code, 2, "{}", out.report);
+    has(&out.report, "waits for: a private node\n");
+    let public = fs::read_to_string(root.join("out.public.org")).unwrap();
+    has(&public, "waits for: a private node\n");
+    not_has(&public, "secret");
+}
+
+#[test]
+fn depends_on_names_whole_ids() {
+    let root = tmp();
+    let app = init(&root, "app");
+    let ids = ["d-1", "d-12", "walk", "feat/walk", "v1"];
+    for id in ids {
+        checkout(&app, "develop");
+        branch_new(&app, &format!("b-{}", id.replace('/', "-")));
+        write_file(&app, &format!("{}.txt", id.replace('/', "-")), id);
+        commit_all(&app, "work");
+    }
+    let nodes: String = ids
+        .iter()
+        .map(|id| node(id, "app", "develop", &format!("b-{}", id.replace('/', "-"))))
+        .collect();
+    for (line, want) in [
+        ("Depends-on: d-12", vec!["d-12"]),
+        ("Depends-on: d-1", vec!["d-1"]),
+        ("depends-on d-1, d-12.", vec!["d-1", "d-12"]),
+        ("Depends-on: feat/walk", vec!["feat/walk"]),
+        ("Depends-on: lode-org/walk", vec!["walk"]),
+        ("Depends-on: d-123 v1.2 walker", vec![]),
+    ] {
+        checkout(&app, "develop");
+        git(&app, &["checkout", "-q", "-B", "user"]);
+        write_file(&app, "user.txt", line);
+        commit_all(&app, &format!("user\n\n{line}"));
+        let ws = format!("{nodes}{}", node("user", "app", "develop", "user"));
+        let out = plan(&root, &ws, &[]);
+        assert_eq!(out.code, 0, "{}", out.report);
+        let got: Vec<&str> = out
+            .report
+            .lines()
+            .filter_map(|l| l.strip_prefix("edge: ")?.strip_suffix(" -> user needs"))
+            .collect();
+        assert_eq!(got, want, "{line}");
+    }
+}
+
+/// The `file:line` of every pin of `id`, with its spec and name.
+fn pins_of(report: &str, id: &str) -> Vec<String> {
+    report
+        .lines()
+        .filter_map(|l| l.strip_prefix(&format!("pin: {id} ")))
+        .map(str::to_string)
+        .collect()
+}
+
+#[test]
+fn branch_pins_of_one_manifest_are_all_rewritten() {
+    let root = tmp();
+    let mut nodes = String::new();
+    let mut shas = Vec::new();
+    for name in ["grid", "walk"] {
+        let up = init(&root, name);
+        branch_new(&up, "topic");
+        write_file(&up, "x.txt", name);
+        commit_all(&up, name);
+        shas.push(rev(&up, "HEAD"));
+        checkout(&up, "develop");
+        git(&up, &["merge", "-q", "--ff-only", "topic"]);
+        nodes += &node(name, name, "develop", "topic");
+    }
+    let tool = init(&root, "tool");
+    branch_new(&tool, "topic");
+    git(&tool, &["commit", "--allow-empty", "-qm", "early"]);
+    let mid = rev(&tool, "HEAD");
+    git(&tool, &["commit", "--allow-empty", "-qm", "late"]);
+    let late = rev(&tool, "HEAD");
+    nodes += &node("tool", "tool", "develop", "topic");
+
+    let app = init(&root, "app");
+    let manifest = |grid: &str, walk: &str, dev: &str, tool: &str| {
+        cargo_pkg(
+            "app",
+            &format!(
+                "# grid and walk follow a topic\n[dependencies]\ngrid = {{ git = \"https://github.com/example/grid\", {grid} }}\ntool = {{ git = \"https://github.com/example/tool\", rev = \"{tool}\" }}\n\n[dependencies.walk]\ngit = \"https://github.com/example/walk\"\n{walk}\n\n[dev-dependencies]\ngrid = {{ git = \"https://github.com/example/grid\", {dev} }}\n"
+            ),
+        )
+    };
+    let text = manifest(
+        "branch = \"topic\"",
+        "branch=\"topic\"",
+        "branch = 'topic'",
+        &mid,
+    );
+    write_file(&app, "Cargo.toml", &text);
+    commit_all(&app, "pins");
+    branch_new(&app, "bump");
+    write_file(&app, "bump.txt", "1\n");
+    commit_all(&app, "bump");
+    checkout(&app, "develop");
+    write_file(
+        &app,
+        "Cargo.toml",
+        &format!("{text}\n[features]\nextra = []\n"),
+    );
+    commit_all(&app, "a feature");
+    checkout(&app, "bump");
+    let bare = root.join("app.git");
+    bare_at(&app, &bare);
+    fs::write(
+        root.join("run.toml"),
+        "[[done]]\nid = \"tool\"\nlanded = true\n",
+    )
+    .unwrap();
+    let ws = format!(
+        "{nodes}{}\nsync = \"no-ff\"\n",
+        node("app", "app", "develop", "bump").trim_end()
+    );
+    let out = plan(
+        &root,
+        &ws,
+        &["--run", root.join("run.toml").to_str().unwrap()],
+    );
+    assert_eq!(out.code, 0, "{}", out.report);
+    let line = |want: &str, nth: usize| {
+        text.lines()
+            .enumerate()
+            .filter(|(_, l)| l.contains(want))
+            .nth(nth)
+            .unwrap()
+            .0
+            + 1
+    };
+    assert_eq!(
+        pins_of(&out.report, "app"),
+        [
+            format!(
+                "Cargo.toml:{} spec: branch topic dep: grid",
+                line("grid = {", 0)
+            ),
+            format!(
+                "Cargo.toml:{} spec: commit {mid} dep: tool",
+                line("tool = {", 0)
+            ),
+            format!(
+                "Cargo.toml:{} spec: branch topic dep: walk",
+                line("branch=", 0)
+            ),
+            format!(
+                "Cargo.toml:{} spec: branch topic dep: grid",
+                line("grid = {", 1)
+            ),
+        ]
+    );
+
+    let bin = root.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    fs::write(bin.join("cargo"), "#!/bin/sh\n").unwrap();
+    mode_exec(&bin.join("cargo"));
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let ran = Command::new("sh")
+        .arg(&out.script_path)
+        .env("PATH", path)
+        .output()
+        .unwrap();
+    assert!(
+        ran.status.success(),
+        "{}\n{}",
+        out.script,
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    let rev_of = |sha: &str| format!("rev = \"{sha}\"");
+    assert_eq!(
+        git(&bare, &["show", "bump:Cargo.toml"]).trim_end(),
+        format!(
+            "{}\n[features]\nextra = []",
+            manifest(
+                &rev_of(&shas[0]),
+                &rev_of(&shas[1]),
+                &rev_of(&shas[0]),
+                &late
+            )
+        )
+    );
+}
+
+#[test]
+fn cargo_pins_are_on_their_own_lines() {
+    let root = tmp();
+    let app = init(&root, "app");
+    let sha = "ab".repeat(20);
+    write_file(
+        &app,
+        "Cargo.toml",
+        &format!(
+            "# one, two and serde\n[package]\nname = \"app\"\nversion = \"0.1.0\"\ndescription = \"serde\"\n\n[package.metadata]\none-rev = \"{sha}\"\ntwo-rev = \"{sha}\"\n\n[dependencies]\none = {{ git = \"https://github.com/example/pair\", rev = \"{sha}\" }}\nserde_json = \"=1.0.1\"\nserde = \"=1.0.0\"\nlocal = {{ path = \"local\" }}\n\n[dependencies.two]\ngit = \"https://github.com/example/pair\"\nrev = \"{sha}\"\n"
+        ),
+    );
+    commit_all(&app, "pins");
+    branch_new(&app, "bump");
+    ahead(&app);
+    let ws = format!(
+        "metadata_rev = [\"one-rev\", \"two-rev\"]\n\n{}",
+        node("app", "app", "develop", "bump")
+    );
+    let out = plan(&root, &ws, &[]);
+    let mut lines: Vec<String> = pins_of(&out.report, "app")
+        .iter()
+        .map(|p| {
+            let at = p
+                .split(' ')
+                .next()
+                .unwrap()
+                .trim_start_matches("Cargo.toml:");
+            format!("{at} {}", p.rsplit(' ').next().unwrap())
+        })
+        .collect();
+    lines.sort();
+    assert_eq!(
+        lines,
+        [
+            "12 one",
+            "13 serde_json",
+            "14 serde",
+            "15 local",
+            "19 two",
+            "8 one",
+            "9 two"
+        ],
+        "{}",
+        out.report
+    );
+}
+
+#[test]
+fn vendored_pin_files_are_listed_and_ordered() {
+    let root = tmp();
+    let conf = init(&root, "rgconf");
+    branch_new(&conf, "axes");
+    ahead(&conf);
+    let axes = rev(&conf, "HEAD");
+    git(&conf, &["commit", "--allow-empty", "-qm", "more"]);
+    let tip = rev(&conf, "HEAD");
+    let cell = init(&root, "linkcell");
+    branch_new(&cell, "walk");
+    ahead(&cell);
+    let walk = rev(&cell, "HEAD");
+    let far = "cd".repeat(20);
+
+    let app = init(&root, "app");
+    write_file(
+        &app,
+        "rpc/schema.pin",
+        &format!(
+            "# a comment = here\n[rgconf]\nurl = https://github.com/example/rgconf.git\nrevision = {axes}\nschema = a.capnp\n\n[other]\nurl = https://github.com/example/other\nrevision = v2\n"
+        ),
+    );
+    write_file(
+        &app,
+        "third_party/linkcell/PIN",
+        &format!(
+            "linkcell {walk}\npath include/linkcell.h\nurl https://github.com/example/linkcell\n"
+        ),
+    );
+    write_file(
+        &app,
+        "sub/third_party/lepton/PIN",
+        &format!("# engine\nopenmm 8.6.0 {far}\nurl https://github.com/openmm/openmm\n"),
+    );
+    write_file(&app, "third_party/kernel/PIN", &format!("kernel {far}\n"));
+    write_file(&app, "third_party/PIN", &format!("stray {far}\n"));
+    write_file(&app, "docs/PIN", &format!("stray {far}\n"));
+    commit_all(&app, "pins");
+    branch_new(&app, "bump");
+    ahead(&app);
+    let ws = [
+        node("axes", "rgconf", "develop", "axes"),
+        node("walk", "linkcell", "develop", "walk"),
+        node("app", "app", "develop", "bump"),
+    ]
+    .concat();
+    let out = plan(&root, &ws, &[]);
+    assert_eq!(out.code, 0, "{}", out.report);
+    let mut pins = pins_of(&out.report, "app");
+    pins.sort();
+    assert_eq!(
+        pins,
+        [
+            format!("rpc/schema.pin:4 spec: commit {axes} dep: rgconf"),
+            "rpc/schema.pin:9 spec: tag v2 dep: other".to_string(),
+            format!("sub/third_party/lepton/PIN:2 spec: commit {far} dep: openmm"),
+            format!("third_party/kernel/PIN:1 spec: commit {far} dep: kernel"),
+            format!("third_party/linkcell/PIN:1 spec: commit {walk} dep: linkcell"),
+        ]
+    );
+    has(&out.report, "edge: axes -> app vendored\n");
+    has(&out.report, "edge: walk -> app vendored\n");
+    has(
+        &out.report,
+        &format!("vendored: rpc/schema.pin is at {axes}, axes is at {tip}\n"),
+    );
+    has(&out.report, "wave 1: axes, walk\nwave 2: app\n");
+    has(&out.report, "pin unmatched: openmm\n");
+
+    // The copied files move with the pin, so the script leaves both alone.
+    fs::write(
+        root.join("run.toml"),
+        "[[done]]\nid = \"axes\"\nlanded = true\n[[done]]\nid = \"walk\"\nlanded = true\n",
+    )
+    .unwrap();
+    let ready = plan(
+        &root,
+        &ws,
+        &["--run", root.join("run.toml").to_str().unwrap()],
+    );
+    assert_eq!(ready.code, 0, "{}", ready.report);
+    has(&ready.script, "refs/heads/bump'");
+    not_has(&ready.script, "schema.pin");
+}
+
+#[test]
+fn a_bump_brings_the_cargo_lock_along() {
+    let root = tmp();
+    let lib = |name: &str| {
+        let repo = init(&root, name);
+        let links = format!("version = \"0.1.0\"\nlinks = \"{name}\"\n");
+        write_file(
+            &repo,
+            "Cargo.toml",
+            &cargo_pkg(name, "").replace("version = \"0.1.0\"\n", &links),
+        );
+        write_file(&repo, "build.rs", "fn main() {}\n");
+        write_file(&repo, "src/lib.rs", "");
+        commit_all(&repo, "lib");
+        branch_new(&repo, "topic");
+        write_file(&repo, "one.txt", "1\n");
+        commit_all(&repo, "one");
+        let mid = rev(&repo, "HEAD");
+        write_file(&repo, "two.txt", "2\n");
+        commit_all(&repo, "two");
+        (
+            format!("git = \"file://{}\"", repo.display()),
+            mid,
+            rev(&repo, "HEAD"),
+        )
+    };
+    let (grid, _, grid_tip) = lib("grid");
+    let (walk, walk_mid, walk_tip) = lib("walk");
+
+    let cargo_home = root.join("cargo-home");
+    let cargo = |dir: &Path, args: &[&str]| {
+        let out = Command::new("cargo")
+            .args(args)
+            .current_dir(dir)
+            .env("CARGO_HOME", &cargo_home)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?} {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    // `links` lets one lock hold only one grid, so both members have to move
+    // before cargo finds a lock. The tool has a lock of its own.
+    let app = init(&root, "app");
+    let on_topic = format!("[dependencies]\ngrid = {{ {grid}, branch = \"topic\" }}\n");
+    write_file(
+        &app,
+        "Cargo.toml",
+        &cargo_pkg(
+            "app",
+            &format!(
+                "[workspace]\nmembers = [\"part\"]\nexclude = [\"tool\"]\n\n[workspace.dependencies]\nwalk = {{ {walk}, rev = \"{}\" }}\n\n{on_topic}walk.workspace = true\n",
+                &walk_mid[..7]
+            ),
+        ),
+    );
+    write_file(&app, "src/lib.rs", "");
+    write_file(&app, "part/Cargo.toml", &cargo_pkg("part", &on_topic));
+    write_file(&app, "part/src/lib.rs", "");
+    write_file(
+        &app,
+        "tool/Cargo.toml",
+        &cargo_pkg("tool", &on_topic.replace("[dep", "[target.'cfg(unix)'.dep")),
+    );
+    write_file(&app, "tool/src/lib.rs", "");
+    cargo(&app, &["generate-lockfile"]);
+    cargo(&app.join("tool"), &["generate-lockfile"]);
+    // Cargo does not read a lock inside a member.
+    write_file(&app, "part/Cargo.lock", "version = 4\n");
+    commit_all(&app, "app");
+    branch_new(&app, "bump");
+    write_file(&app, "bump.txt", "1\n");
+    commit_all(&app, "bump");
+    let bare = root.join("app.git");
+    bare_at(&app, &bare);
+
+    fs::write(
+        root.join("run.toml"),
+        "[[done]]\nid = \"grid\"\nlanded = true\n[[done]]\nid = \"walk\"\nlanded = true\n",
+    )
+    .unwrap();
+    let ws = [
+        node("grid", "grid", "develop", "topic"),
+        node("walk", "walk", "develop", "topic"),
+        node("app", "app", "develop", "bump").replace(
+            "id = \"app\"",
+            "id = \"app\"\ncompanions = [\"Cargo.lock\"]",
+        ),
+    ]
+    .concat();
+    let out = plan(
+        &root,
+        &ws,
+        &["--run", root.join("run.toml").to_str().unwrap()],
+    );
+    assert_eq!(out.code, 0, "{}", out.report);
+    let ran = Command::new("sh")
+        .arg(&out.script_path)
+        .env("CARGO_HOME", &cargo_home)
+        .output()
+        .unwrap();
+    assert!(
+        ran.status.success(),
+        "{}\n{}",
+        out.script,
+        String::from_utf8_lossy(&ran.stderr)
+    );
+
+    let pushed = root.join("pushed");
+    let from = bare.to_str().unwrap();
+    let to = pushed.to_str().unwrap();
+    git(&root, &["clone", "-q", "-b", "bump", from, to]);
+    for dir in [pushed.clone(), pushed.join("tool")] {
+        let lock = fs::read_to_string(dir.join("Cargo.lock")).unwrap();
+        has(&lock, &format!("?rev={grid_tip}#{grid_tip}"));
+        not_has(&lock, "branch=topic");
+        cargo(&dir, &["check", "--locked", "--quiet"]);
+    }
+    let lock = fs::read_to_string(pushed.join("Cargo.lock")).unwrap();
+    has(&lock, &format!("?rev={walk_tip}#{walk_tip}"));
+    let left = fs::read_to_string(pushed.join("part/Cargo.lock")).unwrap();
+    assert_eq!(left, "version = 4\n");
+    assert_eq!(git(&app, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn a_landed_tag_updates_the_lock_of_a_cargo_pin() {
+    let root = tmp();
+    init(&root, "grid");
+    let gate =
+        "[[node]]\nid = \"gate\"\nkind = \"gate\"\nrepo = \"grid\"\ngate = \"tag\"\ntag = \"v1\"\n";
+    let app = init(&root, "app");
+    let pin = "grid = { git = \"https://github.com/example/grid\", tag = \"v1\" }\n";
+    write_file(
+        &app,
+        "Cargo.toml",
+        &cargo_pkg("app", &format!("[dependencies]\n{pin}")),
+    );
+    write_file(
+        &app,
+        "subprojects/grid.wrap",
+        "[wrap-git]\nurl = https://github.com/example/grid\nrevision = v1\n",
+    );
+    commit_all(&app, "pins");
+    branch_new(&app, "bump");
+    ahead(&app);
+    fs::write(
+        root.join("run.toml"),
+        "[[done]]\nid = \"gate\"\nlanded = true\n",
+    )
+    .unwrap();
+    let run = root.join("run.toml");
+    let ws = format!("{gate}{}", node("app", "app", "develop", "bump"));
+    let bare = plan(&root, &ws, &["--run", run.to_str().unwrap()]);
+    assert_eq!(bare.code, 0, "{}", bare.report);
+    has(&bare.report, "edge: gate -> app tag\n");
+    not_has(&bare.script, "cargo ");
+    not_has(&bare.script, "zig ");
+
+    write_file(&app, "Cargo.lock", "version = 4\n");
+    commit_all(&app, "lock");
+    let locked = plan(&root, &ws, &["--run", run.to_str().unwrap()]);
+    assert_eq!(locked.code, 0, "{}", locked.report);
+    has(
+        &locked.script,
+        "cargo update --workspace\ngit add -- 'Cargo.lock'\n",
+    );
+    not_has(&locked.script, "zig ");
+}
+
+#[test]
+fn pins_of_every_cargo_section_and_pin_file_are_read() {
+    let root = tmp();
+    let grid = init(&root, "grid");
+    branch_new(&grid, "topic");
+    ahead(&grid);
+    let sha = rev(&grid, "HEAD");
+    let far = "cd".repeat(20);
+    let app = init(&root, "app");
+    let git_at = |name: &str, key: &str| {
+        format!("{name} = {{ git = \"https://github.com/example/{name}\", {key} }}\n")
+    };
+    write_file(
+        &app,
+        "Cargo.toml",
+        &format!(
+            "[workspace]\n[workspace.dependencies]\n{}[target.'cfg(unix)'.dependencies]\n{}[target.x86_64-pc-windows-msvc.dev-dependencies]\n{}[target.'cfg(windows)'.build-dependencies]\n{}",
+            git_at("grid", &format!("rev = \"{sha}\"")),
+            git_at("walk", "branch = \"topic\""),
+            git_at("cell", "tag = \"v2\""),
+            "serde = \"=1.0.0\"\n",
+        ),
+    );
+    write_file(
+        &app,
+        "engine/orcac.h.pin",
+        &format!("# copied\nupstream: example/grid include/grid.h\nabi: 1\ncommit: {sha}\n"),
+    );
+    write_file(
+        &app,
+        "docs/stills.pin",
+        &format!("example/stills {far} v5\n"),
+    );
+    write_file(&app, "docs/engine.pin", &format!("commit = {far}\n"));
+    write_file(
+        &app,
+        "docs/tight.pin",
+        &format!("[cell]\nurl=https://github.com/example/grid\nrevision={sha}\n"),
+    );
+    write_file(&app, "docs/other.pin", "just words: here\n");
+    commit_all(&app, "pins");
+    branch_new(&app, "bump");
+    ahead(&app);
+    let ws = [
+        node("grid", "grid", "develop", "topic"),
+        node("app", "app", "develop", "bump"),
+    ]
+    .concat();
+    let out = plan(&root, &ws, &[]);
+    assert_eq!(out.code, 0, "{}", out.report);
+    let mut pins = pins_of(&out.report, "app");
+    pins.sort();
+    assert_eq!(
+        pins,
+        [
+            format!("Cargo.toml:3 spec: commit {sha} dep: grid"),
+            "Cargo.toml:5 spec: branch topic dep: walk".to_string(),
+            "Cargo.toml:7 spec: tag v2 dep: cell".to_string(),
+            "Cargo.toml:9 spec: version =1.0.0 dep: serde".to_string(),
+            format!("docs/engine.pin:1 spec: commit {far} dep: engine"),
+            format!("docs/stills.pin:1 spec: commit {far} dep: stills"),
+            format!("docs/tight.pin:3 spec: commit {sha} dep: cell"),
+            format!("engine/orcac.h.pin:4 spec: commit {sha} dep: grid"),
+        ]
+    );
+    has(&out.report, "edge: grid -> app cargo\n");
+    has(&out.report, "edge: grid -> app vendored\n");
+    not_has(&out.report, "pin unmatched: cell");
+    not_has(&out.report, "pin unmatched: grid");
+}
+
+#[test]
+fn a_git_pin_without_a_ref_follows_the_default_branch() {
+    let root = tmp();
+    let grid = init(&root, "grid");
+    let bare = root.join("grid.git");
+    bare_at(&grid, &bare);
+    git(&grid, &["push", "-q", "origin", "develop"]);
+    branch_new(&grid, "topic");
+    ahead(&grid);
+    let app = init(&root, "app");
+    let text = cargo_pkg(
+        "app",
+        "[dependencies]\nfar = { git = \"https://github.com/example/far\", version = \"=1.0.0\" }\n\n[dependencies.cells]\npackage = \"grid\"\ngit = \"https://github.com/example/grid\"\n",
+    );
+    write_file(&app, "Cargo.toml", &text);
+    write_file(&app, "Cargo.lock", "version = 4\n");
+    commit_all(&app, "pins");
+    branch_new(&app, "bump");
+    ahead(&app);
+    let line = |want: &str| text.lines().position(|l| l.contains(want)).unwrap() + 1;
+    let pins = |report: &str, branch: &str| {
+        assert_eq!(
+            pins_of(report, "app"),
+            [
+                format!(
+                    "Cargo.toml:{} spec: branch {branch} dep: cells",
+                    line("example/grid")
+                ),
+                format!("Cargo.toml:{} spec: branch HEAD dep: far", line("far =")),
+            ]
+        );
+    };
+    let app_node = node("app", "app", "develop", "bump");
+    let topic = format!("{}{app_node}", node("grid", "grid", "develop", "topic"));
+
+    let unknown = plan(&root, &topic, &[]);
+    assert_eq!(unknown.code, 0, "{}", unknown.report);
+    pins(&unknown.report, "HEAD");
+    has(&unknown.report, "pin unmatched: far\n");
+    has(&unknown.report, "default branch unknown: cells\n");
+    not_has(&unknown.report, "edge: grid -> app");
+
+    git(
+        &grid,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/develop",
+        ],
+    );
+    let known = plan(&root, &topic, &[]);
+    assert_eq!(known.code, 0, "{}", known.report);
+    pins(&known.report, "develop");
+    has(&known.report, "edge: grid -> app branch\n");
+    has(&known.report, "wave 1: grid\nwave 2: app\n");
+    not_has(&known.report, "default branch unknown");
+
+    // The node lands the default branch itself.
+    let run = root.join("run.toml");
+    fs::write(&run, "[[done]]\nid = \"grid\"\nlanded = true\n").unwrap();
+    git(&grid, &["branch", "release", "develop"]);
+    checkout(&grid, "develop");
+    ahead(&grid);
+    let trunk = format!("{}{app_node}", node("grid", "grid", "release", "develop"));
+    let landed = plan(&root, &trunk, &["--run", run.to_str().unwrap()]);
+    assert_eq!(landed.code, 0, "{}", landed.report);
+    has(&landed.report, "edge: grid -> app cargo\n");
+    has(&landed.script, "cargo update -p 'grid'\n");
+    has(&landed.script, "git add -- 'Cargo.toml' 'Cargo.lock'\n");
+    not_has(&landed.script, "rev = ");
+
+    // A bare clone has the default branch as its HEAD.
+    fs::remove_dir_all(&grid).unwrap();
+    git(&bare, &["symbolic-ref", "HEAD", "refs/heads/develop"]);
+    let cloned = topic
+        .replace("path = \"grid\"", "path = \"grid.git\"")
+        .replace("branch = \"topic\"", "branch = \"develop\"");
+    let cloned = plan(&root, &cloned, &[]);
+    assert_eq!(cloned.code, 0, "{}", cloned.report);
+    pins(&cloned.report, "develop");
+}
+
+#[test]
+fn a_branch_pin_matches_every_spelling_of_the_branch() {
+    let root = tmp();
+    let grid = init(&root, "grid");
+    let trunk = rev(&grid, "develop");
+    git(
+        &grid,
+        &["update-ref", "refs/remotes/origin/develop", &trunk],
+    );
+    git(&grid, &["update-ref", "refs/remotes/fork/develop", &trunk]);
+    branch_new(&grid, "topic");
+    ahead(&grid);
+    for (name, branch) in [("app", "develop"), ("near", "topic")] {
+        let app = init(&root, name);
+        let pin = format!(
+            "[dependencies]\ngrid = {{ git = \"https://github.com/example/grid\", branch = \"{branch}\" }}\n"
+        );
+        write_file(&app, "Cargo.toml", &cargo_pkg(name, &pin));
+        commit_all(&app, "pin");
+        branch_new(&app, "bump");
+        ahead(&app);
+    }
+    let report = |name: &str, base: &str, branch: &str| {
+        let ws = [
+            node("grid", "grid", base, branch),
+            node("app", name, "develop", "bump"),
+        ]
+        .concat();
+        let out = plan(&root, &ws, &[]);
+        assert_eq!(out.code, 0, "{}", out.report);
+        out.report
+    };
+    for base in [
+        "develop",
+        "refs/heads/develop",
+        "refs/remotes/origin/develop",
+        "refs/remotes/fork/develop",
+        "origin/develop",
+    ] {
+        let got = report("app", base, "topic");
+        has(&got, "edge: grid -> app branch\n");
+        has(&got, "wave 1: grid\nwave 2: app\n");
+    }
+    for branch in ["topic", "refs/heads/topic"] {
+        let got = report("near", "develop", branch);
+        has(&got, "edge: grid -> app cargo\n");
+    }
+
+    // The trunk against itself lands nothing, but a local trunk that is ahead of
+    // the remote one does.
+    for (base, branch) in [
+        ("develop", "refs/heads/develop"),
+        ("refs/heads/develop", "develop"),
+    ] {
+        not_has(&report("app", base, branch), "edge: grid -> app");
+    }
+    let tracking = "refs/remotes/origin/develop";
+    for base in [tracking, "develop"] {
+        let ws = [
+            node("grid", "grid", base, tracking).replace("\n\n", "\nland = false\n\n"),
+            node("app", "app", "develop", "bump"),
+        ]
+        .concat();
+        let out = plan(&root, &ws, &[]);
+        assert_eq!(out.code, 0, "{}", out.report);
+        not_has(&out.report, "edge: grid -> app");
+        has(&out.script, "git push origin");
+    }
+    checkout(&grid, "develop");
+    ahead(&grid);
+    let got = report("app", "refs/remotes/origin/develop", "develop");
+    has(&got, "edge: grid -> app cargo\n");
+}
+
+#[test]
+fn gh_gets_the_branch_name_of_the_base() {
+    let root = tmp();
+    let app = init(&root, "app");
+    branch_new(&app, "parent");
+    ahead(&app);
+    let tip = rev(&app, "HEAD");
+    git(&app, &["update-ref", "refs/remotes/origin/parent", &tip]);
+    branch_new(&app, "child");
+    write_file(&app, "child.txt", "1\n");
+    commit_all(&app, "child");
+    // The remote parent is a commit of its own, whatever the local one is at.
+    checkout(&app, "parent");
+    write_file(&app, "parent.txt", "1\n");
+    commit_all(&app, "more");
+    let parent = node("parent", "app", "develop", "parent");
+    for base in [
+        "parent",
+        "refs/heads/parent",
+        "refs/remotes/origin/parent",
+        "origin/parent",
+    ] {
+        let child = node("child", "app", base, "child");
+        let alone = plan(
+            &root,
+            &format!("{}\nopen_pr = true\n", child.trim_end()),
+            &[],
+        );
+        assert_eq!(alone.code, 0, "{}", alone.report);
+        has(
+            &alone.script,
+            "gh pr list --head 'child' --base 'parent' --state all",
+        );
+        has(
+            &alone.script,
+            "gh pr create --head 'child' --base 'parent' --title 'child'\n",
+        );
+        let both = plan(&root, &format!("{parent}{child}"), &[]);
+        assert_eq!(both.code, 0, "{}", both.report);
+        assert_eq!(
+            both.report.contains("edge: parent -> child restack\n"),
+            !base.contains("origin/"),
+            "{}",
+            both.report
+        );
+    }
 }
