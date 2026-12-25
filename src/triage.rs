@@ -8145,16 +8145,19 @@ mod rule_tests {
             let text = String::from_utf8_lossy(&out.stdout);
             parse_stat_free(&text).unwrap_or_else(|| panic!("bad stat output: {text}"))
         };
+        let mut steady = 0;
         for _ in 0..16 {
             let before = stat_free();
             let got = free_bytes(&dir).unwrap();
             let after = stat_free();
-            if before == after {
-                assert_eq!(got, before);
-                return;
-            }
             if (before.min(after)..=before.max(after)).contains(&got) {
                 return;
+            }
+            // Another test can write and delete a file between two equal readings,
+            // so one mismatch proves nothing. A wrong field differs every time.
+            if before == after {
+                steady += 1;
+                assert!(steady < 8, "got {got}, stat reported {before}");
             }
         }
         let expected = stat_free();
