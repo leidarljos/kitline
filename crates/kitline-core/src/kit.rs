@@ -34,32 +34,36 @@ pub struct Made {
     pub tip: ObjectId,
 }
 
+/// Check the exact range and all change IDs without producing a kit or a deed.
+pub fn kit_preflight(repo: &Path, range: &str) -> Result<(Revision, ObjectId)> {
+    let (base_spec, tip_spec) = split_range(range)?;
+    let repo = abs(repo)?;
+    let base = resolve(&repo, base_spec)?;
+    let tip = resolve(&repo, tip_spec)?;
+    if base == tip {
+        return Err(Error::Kit("empty series".into()));
+    }
+    let revision = revision(&repo, base.as_str(), tip.as_str())?;
+    require_change_ids(&repo, base.as_str(), tip.as_str())?;
+    Ok((revision, tip))
+}
+
 /// Write `base..tip` into `out_dir` without opening a deedar store.
 ///
 /// Files in `out_dir`: `manifest.toml`, `series.mbox`, `kit.bundle`,
 /// `MSG.txt`, and `SHA256SUMS`. Every commit in the series must carry
 /// `Kitline-Change`.
 pub fn kit_pack(repo: &Path, range: &str, out_dir: &Path) -> Result<Made> {
-    let (base_spec, tip_spec) = split_range(range)?;
+    let (revision, tip) = kit_preflight(repo, range)?;
+    let base = &revision.base;
     let repo = abs(repo)?;
-    let base = resolve(&repo, base_spec)?;
-    let tip = resolve(&repo, tip_spec)?;
-    let revision = revision(&repo, base.as_str(), tip.as_str())?;
-    let listed = git(
-        Some(&repo),
-        &["rev-list", &format!("{}..{}", base.as_str(), tip.as_str())],
-    )?;
-    if listed.iter().all(u8::is_ascii_whitespace) {
-        return Err(Error::Kit("empty series".into()));
-    }
-    require_change_ids(&repo, base.as_str(), tip.as_str())?;
     let deed_id = DeedId::parse(&format!("deed-set-kit-{}-{}", revision.rev, base.as_str()))
         .map_err(|e| Error::Deed(e.to_string()))?;
 
     std::fs::create_dir_all(out_dir).map_err(|e| Error::Kit(e.to_string()))?;
     let out_dir = abs(out_dir)?;
     let bundle = out_dir.join("kit.bundle");
-    write_bundle(&repo, &base, &tip, &bundle)?;
+    write_bundle(&repo, base, &tip, &bundle)?;
     let mbox = format_series(&repo, base.as_str(), tip.as_str())?;
     write_bytes(&out_dir.join("series.mbox"), &mbox)?;
     let manifest = Manifest {
@@ -239,19 +243,66 @@ fn verify_git_kit(repo: &Path, kit_dir: &Path, manifest: &Manifest) -> Result<Re
     Ok(checked)
 }
 
-/// Check `SHA256SUMS`, the bundle, `series.mbox` regeneration, `git am`,
-/// and the revision against `repo`, without opening a deedar store.
-pub fn kit_check(repo: &Path, kit_dir: &Path) -> Result<Made> {
+/// Choose whether to use the receiving store when verifying a kit.
+#[derive(Clone, Copy, Debug)]
+pub enum KitStore<'a> {
+    Skip,
+    Verify(&'a Path),
+    Freeze {
+        store: &'a Path,
+        supersedes: Option<&'a DeedId>,
+    },
+}
+
+/// Verify the series and optionally require both full object IDs from an
+/// independent source. Check the pins before invoking Git or opening a store.
+pub fn kit_verify_with(
+    repo: &Path,
+    kit_dir: &Path,
+    expected: Option<&str>,
+    mode: KitStore<'_>,
+) -> Result<Made> {
     let repo = abs(repo)?;
     let kit_dir = abs(kit_dir)?;
     let (manifest, deed_id) = read_manifest(&kit_dir)?;
-    let checked = verify_git_kit(&repo, &kit_dir, &manifest)?;
+    let base = ObjectId::parse(&manifest.base)?;
     let tip = ObjectId::parse(&manifest.tip)?;
+    if base.as_str() != manifest.base || tip.as_str() != manifest.tip {
+        return Err(Error::Kit("manifest requires canonical object IDs".into()));
+    }
+    if let Some(range) = expected {
+        let (want_base, want_tip) = split_range(range)?;
+        if ObjectId::parse(want_base)? != base || ObjectId::parse(want_tip)? != tip {
+            return Err(Error::Kit(format!(
+                "expected {range}, received {}..{}",
+                base.as_str(),
+                tip.as_str()
+            )));
+        }
+    }
+    if let KitStore::Verify(store) = mode {
+        verify_deed_members(&kit_dir, &abs(store)?, &deed_id)?;
+    }
+    let revision = verify_git_kit(&repo, &kit_dir, &manifest)?;
+    if let KitStore::Freeze { store, supersedes } = mode {
+        store_set_deed(&kit_dir, store, &deed_id, &revision, supersedes)?;
+        let (stored, _) = read_manifest(&kit_dir)?;
+        if stored != manifest {
+            return Err(Error::Kit("kit manifest changed during freeze".into()));
+        }
+        verify_deed_members(&kit_dir, &abs(store)?, &deed_id)?;
+    }
     Ok(Made {
         deed_id,
-        revision: checked,
+        revision,
         tip,
     })
+}
+
+/// Check `SHA256SUMS`, the bundle, `series.mbox` regeneration, `git am`,
+/// and the revision against `repo`, without opening a deedar store.
+pub fn kit_check(repo: &Path, kit_dir: &Path) -> Result<Made> {
+    kit_verify_with(repo, kit_dir, None, KitStore::Skip)
 }
 
 /// Verify `kit_dir` against `repo` and freeze its files into `store`.
@@ -261,16 +312,7 @@ pub fn kit_freeze(
     store: &Path,
     supersedes: Option<&DeedId>,
 ) -> Result<Made> {
-    let made = kit_check(repo, kit_dir)?;
-    store_set_deed(kit_dir, store, &made.deed_id, &made.revision, supersedes)?;
-    let kit_dir = abs(kit_dir)?;
-    let store = abs(store)?;
-    let (_, deed_id) = read_manifest(&kit_dir)?;
-    if deed_id != made.deed_id {
-        return Err(Error::Kit("kit manifest changed during freeze".into()));
-    }
-    verify_deed_members(&kit_dir, &store, &deed_id)?;
-    Ok(made)
+    kit_verify_with(repo, kit_dir, None, KitStore::Freeze { store, supersedes })
 }
 
 fn verify_deed_members(kit_dir: &Path, store: &Path, deed_id: &DeedId) -> Result<()> {
@@ -320,18 +362,7 @@ fn verify_deed_members(kit_dir: &Path, store: &Path, deed_id: &DeedId) -> Result
 /// `git am` of `series.mbox` onto the prerequisite must reproduce the
 /// bundle tip's tree and rev.
 pub fn kit_verify_made(repo: &Path, kit_dir: &Path, store: &Path) -> Result<Made> {
-    let repo = abs(repo)?;
-    let kit_dir = abs(kit_dir)?;
-    let store = abs(store)?;
-    let (manifest, deed_id) = read_manifest(&kit_dir)?;
-    verify_deed_members(&kit_dir, &store, &deed_id)?;
-    let checked = verify_git_kit(&repo, &kit_dir, &manifest)?;
-    let tip = ObjectId::parse(&manifest.tip)?;
-    Ok(Made {
-        deed_id,
-        revision: checked,
-        tip,
-    })
+    kit_verify_with(repo, kit_dir, None, KitStore::Verify(store))
 }
 
 /// Check member addresses, the bundle, the mbox, and the rev.
@@ -558,9 +589,17 @@ fn write_sums(dir: &Path) -> Result<()> {
 }
 
 fn check_sums(dir: &Path) -> Result<()> {
+    for name in FILES {
+        let meta = std::fs::symlink_metadata(dir.join(name))
+            .map_err(|e| Error::Kit(format!("{name}: {e}")))?;
+        if !meta.is_file() {
+            return Err(Error::Kit(format!("{name} must be a regular file")));
+        }
+    }
     let text =
         std::fs::read_to_string(dir.join("SHA256SUMS")).map_err(|e| Error::Kit(e.to_string()))?;
-    let mut n = 0u32;
+    let mut remaining = BTreeSet::from(FILES);
+    remaining.remove("SHA256SUMS");
     for line in text.lines() {
         if line.is_empty() {
             continue;
@@ -571,14 +610,19 @@ fn check_sums(dir: &Path) -> Result<()> {
         if name == "SHA256SUMS" {
             return Err(Error::Kit("SHA256SUMS lists itself".into()));
         }
-        let got = file_sha(&kit_child(dir, name)?)?;
+        let path = kit_child(dir, name)?;
+        if !remaining.remove(name) {
+            return Err(Error::Kit(
+                "SHA256SUMS has a duplicate or unknown member".into(),
+            ));
+        }
+        let got = file_sha(&path)?;
         if got != hex {
             return Err(Error::Kit(format!("{name} checksum mismatch")));
         }
-        n += 1;
     }
-    if n != 4 {
-        return Err(Error::Kit(format!("SHA256SUMS has {n} entries")));
+    if let Some(missing) = remaining.first() {
+        return Err(Error::Kit(format!("SHA256SUMS omits {missing}")));
     }
     Ok(())
 }
@@ -683,6 +727,7 @@ fn require_change_ids(repo: &Path, base: &str, tip: &str) -> Result<()> {
     }
     let shas: Vec<String> = listed.split_whitespace().map(str::to_string).collect();
     let entries = cat_file_batch(repo, &shas)?;
+    let mut missing = Vec::new();
     for (sha, entry) in shas.iter().zip(entries) {
         let Some((kind, raw)) = entry else {
             return Err(Error::Git(format!("commit {sha} missing")));
@@ -699,10 +744,16 @@ fn require_change_ids(repo: &Path, base: &str, tip: &str) -> Result<()> {
             .split_once("\n\n")
             .and_then(|(_, msg)| msg.lines().next())
             .unwrap_or("");
-        let subject = subject.trim_end_matches('\r');
-        return Err(Error::Kit(format!(
-            "commit {sha} ({subject}) has no ChangeId"
-        )));
+        let subject: String = subject
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .take(100)
+            .collect();
+        missing.push(format!("commit {sha} ({subject}) has no ChangeId"));
+    }
+    if !missing.is_empty() {
+        missing.push("Use `kitline stamp` for new messages and `kitline track --strict REV` to check an existing commit.".into());
+        return Err(Error::Kit(missing.join("\n")));
     }
     Ok(())
 }
@@ -1193,6 +1244,49 @@ pub fn kit_provenance(kit_dir: &Path, builder_id: &str) -> Result<String> {
 #[cfg(test)]
 mod private_temp_tests {
     use super::*;
+
+    fn sample_members() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        for name in FILES {
+            write_bytes(&dir.path().join(name), name.as_bytes()).unwrap();
+        }
+        write_sums(dir.path()).unwrap();
+        check_sums(dir.path()).unwrap();
+        dir
+    }
+
+    #[test]
+    fn sums_cover_each_member_once_even_when_the_count_is_right() {
+        let dir = sample_members();
+        let path = dir.path().join("SHA256SUMS");
+        let original = std::fs::read_to_string(&path).unwrap();
+        let first = original.lines().next().unwrap();
+        write_bytes(&path, format!("{first}\n").repeat(4).as_bytes()).unwrap();
+        assert!(check_sums(dir.path()).is_err());
+        write_bytes(&dir.path().join("other"), b"MSG.txt").unwrap();
+        write_bytes(&path, original.replace("  MSG.txt", "  other").as_bytes()).unwrap();
+        assert!(check_sums(dir.path()).is_err());
+        write_bytes(
+            &path,
+            original.replace("  MSG.txt", "  ./MSG.txt").as_bytes(),
+        )
+        .unwrap();
+        assert!(check_sums(dir.path()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn every_member_including_the_sum_file_must_be_a_regular_file() {
+        for name in FILES {
+            let dir = sample_members();
+            let path = dir.path().join(name);
+            let other = dir.path().join("other");
+            std::fs::rename(&path, &other).unwrap();
+            std::os::unix::fs::symlink(&other, &path).unwrap();
+            let err = check_sums(dir.path()).unwrap_err().to_string();
+            assert!(err.contains(name) && err.contains("regular file"), "{err}");
+        }
+    }
 
     fn scratch_names(dir: &std::path::Path) -> Vec<String> {
         std::fs::read_dir(dir)

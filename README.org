@@ -3,7 +3,7 @@
 
 [[file:assets/kitline-logo.png]]
 
-Triage, stamp, track, kit, land, and restack are the commands a bot runs. See QUICKSTART.org.
+Triage, stamp, track, kit, land, restack, and report are the commands a bot runs. See QUICKSTART.org.
 
 * Install
 
@@ -119,13 +119,18 @@ The verdict is =LANDED=, =NOT-USEFUL=, =UNRESOLVED=, =TEST-FAILED=,
 
 * Kit
 
+=kitline kit preflight BASE..TIP= resolves the range and checks change
+IDs without writing a kit or a deed. Keep both full commit IDs with
+the request. Use that fixed range for packing and verification.
 =kitline kit make <base..tip> --out <dir>= packs a kit:
 =kit.bundle=, =series.mbox=, =manifest.toml=, =MSG.txt=, and
 =SHA256SUMS=.
 =--repo= selects the repository. =--no-deed= skips the deedar store.
 =kitline kit verify <kit-dir>= checks the sums, the bundle, the
 mbox, =git am=, and the revision.
-=--freeze= records a received no-deed kit after that check.
+Add =--expect BASE..TIP= using the full IDs from the request. A
+mismatch stops verification before Kitline opens the store. With
+=--freeze= the recipient can record the verified kit in the store.
 =kitline kit diff <kit-a> <kit-b>= diffs two kits by Kitline-Change
 and patch-id. =--json= prints that diff as JSON.
 =kitline kit provenance <kit-dir>= writes an in-toto Statement
@@ -156,6 +161,27 @@ Without it, kitline moves no ref.
 
 #+begin_src sh
 kitline restack main..feature --onto origin/main --repo .
+#+end_src
+
+* Report
+
+=kitline report= manages =kitline.report/1= reports. Use it to resolve CI recipes and stage credential-free request directories. It verifies outputs and publishes =agent-ci= commit statuses and comments through =gh api=, optionally committing scrubbed logs to a private logs repository.
+
+- =kitline report recipe <repo-dir> --sha SHA [--workflows-only] [--out FILE]= resolves =.agent-ci.toml=, a box override, =.github/workflows/*.yml=, or project autodetection. It exits 0 when found and 4 when no recipe applies.
+- =kitline report request <repo-dir> --sha SHA --out DIR [--branch B] [--repo OWNER/NAME] [--recipe FILE] [--sibling NAME=PATH]... [--standards PATH] [--kit KITDIR] [--max-part-mb 50] [--override-dir DIR]= writes a credential-free =repo.bundle= (split into 50 MiB parts when larger), sibling and standards bundles, =recipe.toml=, a POSIX =ci-run.sh= runner with tree-stamped step banners, =request.json=, =REQUEST.md=, and =SHA256SUMS=.
+- =kitline report verify <out-dir> [--request DIR] [--repo PATH] [--json] [--strict]= checks =SHA256SUMS=, schema =kitline.report/1=, nonce and =request_sha256=, repo and commit SHA, commit and sibling tree hashes, log hashes and tails, recomputed =overall=, and the wall-clock window. Pass =--strict= to require one executed step and every recipe step to run, none skipped. =--strict= needs =--request=, which supplies the recipe. Without it, or with a request that has no =recipe.toml=, it exits 2.
+- =kitline report publish <out-dir> --repo OWNER/REPO [--also SHA]... [--request DIR] [--repo-dir PATH] [--strict] [--status] [--comment] [--comment-on fail|always] [--logs-repo OWNER/NAME] [--prose-gate CMD] [--redact-env NAME]... [--pending] [--dry-run] [--json]= verifies the report first, checks hex commit SHA values and an =OWNER/NAME= repository for the API path, scans payloads for token patterns and =--redact-env= values, optionally checks =REPORT.md= and the comment through =--prose-gate=, and calls =gh api=. Gist publishing is removed because unlisted gists expose private-repository build output. Comments and statuses carry no log content; single-line rendered fields are sanitized against newlines and fence runs. Configure a private logs repository with =--logs-repo=, =KITLINE_REPORT_LOGS_REPO=, or =logs_repo= in =recipe.toml= (for example =HaoZeke/agent-ci-logs=; code sets no default). When set, =publish= scans each step log first (refusing with exit 6 and committing nothing on a hit), commits one fenced Markdown file at =<owner>/<repo>/<sha>.md= via =gh api -X PUT /repos/{logs_repo}/contents/{path}= (updating with the existing blob SHA when present), and links status =target_url= and comments there. Without a logs repository, =publish= commits no logs, posts no link, and adds a note to the comment that logs stay locally in the report output directory. An invalid value is refused before any API call, including under =--pending= (checking =--logs-repo=, =KITLINE_REPORT_LOGS_REPO=, and =logs_repo= in =recipe.toml= when =--request= is passed): =--logs-repo (or KITLINE_REPORT_LOGS_REPO) must be OWNER/NAME= exits 1, and =logs_repo in recipe.toml must be OWNER/NAME= exits 2. =--dry-run= prints the planned =PUT= with byte length and SHA-256 instead of the content. =GH_TOKEN= stays in the caller environment; kitline does not read or print it. =--pending --strict= exits 2 because pending runs have no report to check. Output from =--json= or =--dry-run= is scanned raw and across every decoded string literal (duplicate keys, UTF-16 surrogates, and deep nesting included), failing closed on unscannable bodies. A token-shaped string or =--redact-env= value exits 6 with empty stdout and a stderr line naming only the matched prefix or env label, never the value; =gh= stderr errors decode =\u= escapes before redacting.
+
+Matrix values are substituted into job =env=, =with=, and =run= text. An unresolved =runs-on= expression is skipped. A workflow or matrix secret is not exported, and a step whose =with:= input or =env:= value reads it through =${{ env.NAME }}= is =needs-secret=. =ci-run.sh= accepts a relative output directory and writes there. Its timeout watchdog closes its own pipes so its =sleep= cannot keep the runner's pipes open. A step with a timeout runs in its own session (=setsid=, or =perl= when =setsid= is missing). On timeout the runner freezes every process in that session (matching its process group or session id) and in the step's process tree before it signals any of them. It sends =SIGTERM= only to the leaves, waits up to one second (returning early once the original leaves have exited), then sends =SIGKILL= to every frozen process and to the step's process group, polling and killing any remaining processes in that tree, group, or session for up to 3 seconds before copying and hashing the log. This stops a =SIGTERM=-ignoring parent and any in-session writer forked from a handler, including one that calls =setpgid=. Two escapes remain on a host without cgroup or PID-namespace isolation: a process that calls =setsid= after its parent has exited, and, when neither =setsid= nor =perl= is available, a leaf handler that forks a reparented writer (since the step stays in the runner's process group and only the process tree is stopped). =request= lists history with replace refs and grafts off, and a =pin:= file matches the repository name exactly. Timestamps use a four-digit year. =verify= and =publish= refuse a token-shaped string in a report or request field, decoded from JSON escapes, before they print it. A =pin:= window starts at the beginning of the line, so a =rev= written before the name counts.
+
+Exit codes are 0 for pass, 1 for usage or I/O error, 2 for an invalid report, 3 for a valid FAIL report, 4 for no recipe or a valid ERROR report, 5 for a GitHub API error, and 6 for a prose check or redaction refusal. A missing report directory is exit 1, except that =--strict= without =--request= exits 2 first. A directory that exists without =SHA256SUMS= is exit 2.
+
+#+begin_src sh
+kitline report recipe . --sha HEAD
+kitline report request . --sha HEAD --out /tmp/req --repo owner/repo
+sh /tmp/req/ci-run.sh /tmp/out
+kitline report verify /tmp/out --request /tmp/req --repo . --strict
+kitline report publish /tmp/out --repo owner/repo --request /tmp/req --repo-dir . --status --comment --dry-run
 #+end_src
 
 * Triage backups

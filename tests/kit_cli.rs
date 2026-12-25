@@ -53,6 +53,20 @@ fn kitline(args: &[&str]) -> Output {
 }
 
 #[test]
+fn help_lists_the_read_only_check_and_the_expected_range() {
+    let output = kitline(&["--help"]);
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("kitline kit preflight BASE..TIP"), "{text}");
+    assert!(
+        text.lines().any(|line| {
+            line.contains("kitline kit verify") && line.contains("--expect BASE..TIP")
+        }),
+        "{text}"
+    );
+}
+
+#[test]
 fn cli_make_no_deed_then_verify_and_freeze_round_trip() {
     let scratch = Scratch::new();
     let repo = scratch.path().join("repo");
@@ -135,6 +149,56 @@ fn cli_make_no_deed_then_verify_and_freeze_round_trip() {
         String::from_utf8_lossy(&checked.stderr)
     );
     assert!(String::from_utf8_lossy(&checked.stdout).contains("stored no"));
+
+    let pinned = format!("{base}..{tip}");
+    let pin_check = |range: &str, flags: &[&str]| {
+        let mut args = vec![
+            "kit",
+            "verify",
+            kit_dir.to_str().unwrap(),
+            "--repo",
+            base_only.to_str().unwrap(),
+            "--expect",
+            range,
+        ];
+        args.extend_from_slice(flags);
+        kitline(&args)
+    };
+    let pinned_check = pin_check(&pinned, &["--no-deed"]);
+    assert!(
+        pinned_check.status.success(),
+        "{}",
+        String::from_utf8_lossy(&pinned_check.stderr)
+    );
+    let rejected_store = scratch.path().join("rejected");
+    for range in [
+        format!("{tip}..{tip}"),
+        format!("{base}..{base}"),
+        format!("{}..{tip}", &base[..12]),
+        format!("{base}..HEAD"),
+        format!("{base}...{tip}"),
+    ] {
+        for flags in [
+            &["--no-deed"][..],
+            &["--freeze", "--store", rejected_store.to_str().unwrap()],
+        ] {
+            let rejected = pin_check(&range, flags);
+            assert!(!rejected.status.success(), "accepted {range}");
+            assert!(!rejected_store.exists(), "opened a store for {range}");
+        }
+    }
+    let pinned_store = scratch.path().join("pinned");
+    let path = pinned_store.to_str().unwrap();
+    let freeze = pin_check(&pinned, &["--freeze", "--store", path]);
+    assert!(
+        freeze.status.success(),
+        "{}",
+        String::from_utf8_lossy(&freeze.stderr)
+    );
+    assert!(pin_check(&pinned, &["--store", path]).status.success());
+    let mismatch = pin_check(&format!("{tip}..{base}"), &["--store", path]);
+    assert!(!mismatch.status.success());
+    assert!(String::from_utf8_lossy(&mismatch.stderr).contains("expected "));
 
     let store = scratch.path().join("deedar");
     let frozen = kitline(&[
@@ -260,4 +324,40 @@ fn cli_default_store_uses_xdg_deedar_store_and_emits_capnp() {
         String::from_utf8_lossy(&made_url.stderr)
     );
     assert!(url_store.join("deeds").is_dir());
+}
+
+#[test]
+fn preflight_reports_every_missing_identity_and_pins_valid_endpoints() {
+    let scratch = Scratch::new();
+    let repo = scratch.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    git(repo, &["config", "user.name", "Test User"]);
+    git(repo, &["config", "user.email", "test@example.invalid"]);
+    let commit = |msg: &str| {
+        fs::write(repo.join("item"), msg).unwrap();
+        git(repo, &["add", "item"]);
+        git(repo, &["commit", "-q", "-m", msg]);
+        git(repo, &["rev-parse", "HEAD"])
+    };
+    let base = commit("initial");
+    let one = commit("first");
+    let two = commit("second");
+    let run = |range: &str| kitline(&["kit", "preflight", range, "--repo", repo.to_str().unwrap()]);
+    let failed = run(&format!("{base}..{two}"));
+    assert!(!failed.status.success());
+    let err = String::from_utf8_lossy(&failed.stderr);
+    for expected in [&one[..], &two, "kitline stamp", "kitline track --strict"] {
+        assert!(err.contains(expected), "{err}");
+    }
+    let stamp = kitline(&["stamp", "-m", "third"]);
+    assert!(stamp.status.success());
+    let tip = commit(std::str::from_utf8(&stamp.stdout).unwrap());
+    let result = run(&format!("{two}..{tip}"));
+    assert!(result.status.success(), "{result:?}");
+    let output = String::from_utf8_lossy(&result.stdout);
+    assert!(output.contains(&format!("base {two}")));
+    assert!(output.contains(&format!("tip  {tip}")));
+    assert!(output.contains("rev  "));
+    assert!(!run(&format!("{tip}..{tip}")).status.success());
+    assert!(git(repo, &["status", "--porcelain"]).is_empty());
 }

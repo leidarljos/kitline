@@ -65,6 +65,8 @@ fn parse_prefixed(prefix: &str, raw: &str) -> Result<String> {
         return Err(Error::Id(format!("missing {prefix}: {raw}")));
     };
     if token.is_empty()
+        || token == "."
+        || token == ".."
         || token.len() > 128
         || !token
             .bytes()
@@ -89,3 +91,18 @@ display_str!(ReviewHandle);
 display_str!(ReviewedHead);
 display_str!(LandedSha);
 display_str!(SetId);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn review_and_set_tokens_cannot_be_path_components_for_parent_or_self() {
+        for token in [".", ".."] {
+            assert!(ReviewHandle::parse(&format!("review/{token}")).is_err());
+            assert!(SetId::parse(&format!("set/{token}")).is_err());
+        }
+        assert!(ReviewHandle::parse("review/series.2").is_ok());
+        assert!(SetId::parse("set/v1.2").is_ok());
+    }
+}

@@ -1100,12 +1100,11 @@ fn verify(path: &Path) -> Result<(), String> {
             continue;
         }
         let full = head_ref(&row.branch);
-        if !branch_exists(&work_repo, &full)? {
+        let Some(live) = live_tip(&work_repo, &full)? else {
             failed.push(format!("drop does not hold: {}", escape_cell(&row.branch)));
             continue;
-        }
+        };
         // Grade uses the live tip. The sha cell has to name that tip too.
-        let live = live_sha(&work_repo, &full)?;
         let holds = if row.check == "contained" {
             contained_by(&work_repo, &heads, &trunk_ref, &plan.remote, &full, &live)?.is_some()
         } else {
@@ -3844,8 +3843,7 @@ fn repo_holds(
     for row in &plan.rows {
         let branch = escape_cell(&row.branch);
         let full = head_ref(&row.branch);
-        if branch_exists(repo, &full)? {
-            let tip = live_sha(repo, &full)?;
+        if let Some(tip) = live_tip(repo, &full)? {
             if row.sha != tip {
                 failed.push(plan_repo("sha", &branch, &row.sha, &tip));
             } else if !verified.contains(&row.sha) {
@@ -4003,11 +4001,11 @@ fn order_holds(repo: &Path, text: &str, failed: &mut Vec<String>) -> Result<(), 
     let mut tips = Vec::with_capacity(order.len());
     for branch in order {
         let full = head_ref(&branch);
-        if !branch_exists(repo, &full)? {
+        let Some(tip) = live_tip(repo, &full)? else {
             failed.push(format!("order does not hold: {}", escape_cell(&branch)));
             continue;
-        }
-        tips.push((branch, live_sha(repo, &full)?));
+        };
+        tips.push((branch, tip));
     }
     for i in 0..tips.len() {
         for j in (i + 1)..tips.len() {
@@ -4625,6 +4623,7 @@ fn load_patch_ids(repo: &Path, commits: &[String]) -> Result<HashMap<String, Str
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    kitline_core::set_process_group(&mut log_cmd);
     let mut log = log_cmd.spawn().map_err(|e| format!("git log: {e}"))?;
     let diff = log.stdout.take().ok_or("git log stdout was not piped")?;
     let mut ids_cmd = kitline_core::gitenv::command();
@@ -4636,6 +4635,7 @@ fn load_patch_ids(repo: &Path, commits: &[String]) -> Result<HashMap<String, Str
         .stdin(Stdio::from(diff))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    kitline_core::set_process_group(&mut ids_cmd);
     let ids = match ids_cmd.spawn() {
         Ok(child) => child,
         Err(e) => {
@@ -5167,19 +5167,29 @@ fn prepare_scratch_objects(repo: &Path, scratch_root: &Path) -> Result<PathBuf, 
     Ok(dir)
 }
 
-fn branch_exists(repo: &Path, branch: &[u8]) -> Result<bool, String> {
-    let spec = head_ref(branch);
+/// Read the current tip once so an absent ref and a failed lookup stay
+/// distinct. Git can list a byte name even when a launcher requires UTF-8
+/// arguments. Match the full name without a lossy conversion.
+fn live_tip(repo: &Path, full: &[u8]) -> Result<Option<String>, String> {
+    if std::str::from_utf8(full).is_err() {
+        let prefix = if full.starts_with(b"refs/heads/") {
+            "refs/heads/"
+        } else {
+            "refs/"
+        };
+        return Ok(list_heads(repo, prefix, b"", &[], &[])?
+            .into_iter()
+            .find(|head| head.name == full)
+            .map(|head| head.sha));
+    }
     let out = git_ref(
         repo,
         &["rev-parse", "--verify", "--quiet", "--end-of-options"],
-        &spec,
+        full,
     );
-    Ok(out.status == 0)
-}
-
-fn live_sha(repo: &Path, branch: &[u8]) -> Result<String, String> {
-    let spec = head_ref(branch);
-    let out = git_ref(repo, &["rev-parse", "--verify", "--end-of-options"], &spec);
+    if out.status == 1 {
+        return Ok(None);
+    }
     if out.status != 0 {
         return Err(format!("rev-parse: {}", stderr_text(&out.stderr)));
     }
@@ -5188,7 +5198,7 @@ fn live_sha(repo: &Path, branch: &[u8]) -> Result<String, String> {
     if sha.len() != 40 || !sha.bytes().all(|c| c.is_ascii_hexdigit()) {
         return Err("rev-parse sha".into());
     }
-    Ok(sha.to_string())
+    Ok(Some(sha.to_string()))
 }
 
 fn trim_ascii(bytes: &[u8]) -> &[u8] {
@@ -6313,10 +6323,9 @@ fn run_head(
     base: &str,
 ) -> Result<Option<Vec<Leading>>, String> {
     let full = head_ref(branch);
-    if !branch_exists(repo, &full)? {
+    let Some(tip) = live_tip(repo, &full)? else {
         return Ok(None);
-    }
-    let tip = live_sha(repo, &full)?;
+    };
     if merge_base(repo, trunk_sha, &tip)?.as_deref() != Some(base) {
         return Ok(None);
     }

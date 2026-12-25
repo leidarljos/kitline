@@ -5,6 +5,7 @@ mod kit_cmd;
 mod land;
 mod model;
 mod plan;
+mod report_cmd;
 mod restack;
 mod scan;
 mod stamp;
@@ -20,13 +21,23 @@ kitline grades a pile of branches, lands them safely, stamps a change, and packs
   kitline triage prune <plan.org> [--remote NAME] [--chunk N] [--local-only] [--skip-checked-out] [--bundle FILE] [--manifest FILE] [--backup-dir DIR] [--full-bundle | --no-bundle] [--apply]
   kitline triage backups [--dir DIR] [--prune] [--apply] [--max-age DAYS] [--max-mb N] [--keep N] [--all] [--include-scratch]
   kitline land [--repo PATH] [--trunk main] [--remote origin] [--plan plan.org | --branch REF]... [--answers FILE] [--hook FILE] [--hooks-dir DIR] [--check-cmd CMD] [--check-timeout SECS] [--baseline FILE] [--push] [--stop-on-error] [--dump-conflicts DIR] [--out FILE] [--json | --capnp | --capnp-out FILE]
+  kitline kit preflight BASE..TIP [--repo PATH]
   kitline kit make <base..tip> --out <dir> [--repo PATH] [--store PATH | --no-deed] [--capnp]
-  kitline kit verify <kit-dir> [--repo PATH] [--store PATH | --no-deed] [--freeze] [--capnp]
+  kitline kit verify <kit-dir> [--repo PATH] [--expect BASE..TIP] [--store PATH | --no-deed] [--freeze] [--capnp]
   kitline kit diff <kit-a> <kit-b> [--json]
   kitline kit provenance <kit-dir> [--builder URI]
   kitline stamp [-m TEXT | -F FILE] [--change-id ID | --from REV [--repo PATH]] [--capnp]
   kitline track [REV] [--repo PATH] [--strict] [--capnp]
   kitline restack BASE..TIP --onto NEW [--repo DIR] [--update-ref REF] [--allow-unstamped]
+  kitline report recipe <repo-dir> --sha SHA [--workflows-only] [--out FILE]
+  kitline report request <repo-dir> --sha SHA --out DIR [--branch B]
+      [--recipe FILE] [--sibling NAME=PATH]... [--standards PATH]
+      [--kit KITDIR] [--max-part-mb 50]
+  kitline report verify <out-dir> [--request DIR] [--repo PATH] [--json] [--strict]
+  kitline report publish <out-dir> --repo OWNER/REPO [--also SHA]...
+      [--status] [--comment] [--comment-on fail|always] [--logs-repo OWNER/NAME]
+      [--prose-gate CMD] [--redact-env NAME]... [--pending]
+      [--request DIR] [--repo-dir PATH] [--strict] [--dry-run] [--json]
   kitline --workspace FILE --report FILE --script FILE [--tickets] [--capnp-out FILE]
   kitline --version
 
@@ -46,11 +57,15 @@ files and deletes ones past the age, count, and size caps.
 verify re-checks DROP, that order, cited commits, each branch tip,
 ahead and behind, and the snapshot. `#+include` and `#+exclude`
 select the heads in that snapshot. A glob that starts with `refs/` matches the full ref.
+kit preflight reports resolved commits and missing change IDs without writing a kit or deed.
 kit make writes kit.bundle, series.mbox, manifest.toml, MSG.txt, and SHA256SUMS.
-kit verify checks sums, bundle, mbox, git am, and revision (and freezes with --freeze).
+kit verify checks sums, bundle, mbox, git am, and revision. With --expect it checks both full commit IDs before using a store. --freeze records the result.
 stamp prints a message carrying Kitline-Change. track prints that id (or patch-id fallback unless --strict).
 restack replays BASE..TIP onto NEW, keeps each change id, and prints one line per commit.
 A replay is unchanged, replayed, empty, or conflict. Empty means the commit was kept but its tree matches its new parent.
+report resolves a recipe, stages a credential-free request, verifies a kitline.report/1
+directory, and publishes an agent-ci status through gh, optionally committing scrubbed
+logs to a private logs repository. It does not read GH_TOKEN.
 ";
 
 pub fn run() -> i32 {
@@ -70,6 +85,7 @@ pub fn run() -> i32 {
         "stamp" => stamp::run_stamp(),
         "track" => stamp::run_track(),
         "restack" => restack::run(),
+        "report" => report_cmd::run_report(),
         "-h" | "--help" | "help" => {
             print!("{HELP}");
             0
