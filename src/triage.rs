@@ -1672,6 +1672,8 @@ fn plan_backup(
 }
 
 fn bundle_create(repo: &Path, dest: &Path, revs: &[String]) -> Result<(), String> {
+    // git runs in the repository, so a relative path would land there.
+    let dest = &std::path::absolute(dest).map_err(|e| format!("{}: {e}", dest.display()))?;
     ensure_parent(dest)?;
     let file_name = dest
         .file_name()

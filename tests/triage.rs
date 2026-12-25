@@ -3794,6 +3794,23 @@ fn assert_full_prune_refused(repo: &Path, root: &Path, out: &std::process::Outpu
 }
 
 #[test]
+fn relative_bundle_path_is_taken_from_the_current_directory() {
+    let root = tmp();
+    let (repo, plan, _) = landed_side(&root);
+    let out = Command::new(env!("CARGO_BIN_EXE_kitline"))
+        .args(["triage", "prune", plan.to_str().unwrap()])
+        .args(["--bundle", "b.bundle", "--manifest", "b.tsv", "--apply"])
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    let bundle = root.join("b.bundle");
+    git(&repo, &["bundle", "verify", bundle.to_str().unwrap()]);
+    assert_eq!(git(&repo, &["status", "--porcelain"]), "");
+}
+
+#[test]
 fn full_bundle_behind_a_guard_deletes_nothing() {
     let root = tmp();
     let (repo, plan, _) = landed_side(&root);

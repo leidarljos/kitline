@@ -19,6 +19,8 @@
 - `kitline triage prune --full-bundle` says that nothing was deleted
   when git refuses the bundle, and names the normal backup and
   `--no-bundle`.
+- `kitline triage prune --bundle FILE` takes a relative path from the
+  current directory, not from the repository.
 - `kitline restack` works behind a git guard that refuses another
   `core.hooksPath`. With `KITLINE_GIT_CONFIG=operator` it leaves the
   hooks path alone, so the hooks in effect run. It stops when a hook
