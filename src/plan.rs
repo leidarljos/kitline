@@ -1350,7 +1350,20 @@ fn match_pin(
             .filter(|n| slug_hit(n, &slug, &pin.url))
             .collect();
         if !ups.is_empty() {
-            for up in ups {
+            // Wait for each head that is to land. A closed, held or gate node
+            // beside them says nothing about the archive.
+            let open = |n: &&&Live| n.superseded_by.is_empty() && n.pr_state != "closed";
+            let landing: Vec<&&Live> = ups
+                .iter()
+                .filter(open)
+                .filter(|n| n.kind != "gate" && n.land)
+                .collect();
+            let waits: Vec<&&Live> = if landing.is_empty() {
+                ups.iter().filter(open).take(1).collect()
+            } else {
+                landing
+            };
+            for up in waits {
                 if up.repo != lives[consumer_idx].repo {
                     add_edge(edges, &up.id, &cid, "meson");
                 }

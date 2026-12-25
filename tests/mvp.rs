@@ -4033,6 +4033,30 @@ fn wrap_file_waits_for_every_node_of_its_upstream() {
     assert_eq!(out.code, 0, "{}", out.report);
     has(&out.report, "edge: left -> cpmdc meson");
     has(&out.report, "edge: right -> cpmdc meson");
+
+    // Nodes that will not land beside `left` do not hold the consumer back.
+    let left = node("left", "potentials", "develop", "left");
+    let right = node("right", "potentials", "develop", "right");
+    let cpmdc = node("cpmdc", "cpmdc", "develop", "bump");
+    fs::write(
+        root.join("run.toml"),
+        "[[done]]\nid = \"left\"\nlanded = true\n",
+    )
+    .unwrap();
+    for extra in ["land = false", "pr_state = \"closed\""] {
+        let held = format!("{}\n{extra}\n\n", right.trim_end());
+        let gate = "[[node]]\nid = \"release\"\nrepo = \"potentials\"\npath = \"potentials\"\ngate = \"tag\"\ntag = \"v9\"\n\n";
+        let out = plan(
+            &root,
+            &format!("hash_command = \"true\"\n\n{gate}{held}{left}{cpmdc}"),
+            &["--run", root.join("run.toml").to_str().unwrap()],
+        );
+        assert_eq!(out.code, 0, "{}", out.report);
+        has(&out.report, "edge: left -> cpmdc meson");
+        not_has(&out.report, "edge: right -> cpmdc");
+        not_has(&out.report, "edge: release -> cpmdc");
+        has(&out.script, "refs/heads/bump'");
+    }
 }
 
 #[test]
