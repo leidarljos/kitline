@@ -856,7 +856,8 @@ fn tracked() -> Tracked {
         dir
     };
     let stale = clone_to("stale");
-    let (base, _) = commit_file(&origin, "trunk.txt", "trunk\n", "chore: trunk");
+    // The header of a bundle repeats this subject, which is no git config.
+    let (base, _) = commit_file(&origin, "trunk.txt", "trunk\n", "[core] url = trunk");
     let clone = clone_to("clone");
     let repo = clone_to("repo");
     git(&repo, &["config", "user.name", "Test User"]);
@@ -1127,6 +1128,22 @@ fn standards_are_named_by_commit() {
         text.contains(&format!("against commit `{}`", t.sha)),
         "{text}"
     );
+
+    assert!(
+        text.contains(&format!(
+            "with commit `{}`. `standards.bundle` holds",
+            t.base
+        )),
+        "{text}"
+    );
+
+    git(&t.repo, &["remote", "set-head", "origin", "--delete"]);
+    let main_ref = "refs/remotes/origin/main";
+    git(&t.repo, &["update-ref", main_ref, &t.base]);
+    let (no_head, staged) = stage("no-head", &t.repo);
+    assert_code(&staged, 0, "standards without origin/HEAD");
+    let bundle = no_head.join("standards.bundle");
+    assert_eq!(bundle_needs(&bundle), [t.base.as_str()]);
 
     let (same, staged) = stage("same", &t.clone);
     assert_code(&staged, 0, "standards on their trunk");

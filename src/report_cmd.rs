@@ -2074,7 +2074,7 @@ fn request_base(opts: &RequestOpts, sha: &str) -> Result<String, CmdErr> {
             )
         });
     }
-    let (name, tip) = trunk_tip(&opts.repo_dir, Some(&opts.branch)).ok_or_else(|| {
+    let (name, tip) = trunk_tip(&opts.repo_dir, &[&opts.branch]).ok_or_else(|| {
         CmdErr::new(
             EXIT_USAGE,
             format!(
@@ -2099,18 +2099,21 @@ fn request_base(opts: &RequestOpts, sha: &str) -> Result<String, CmdErr> {
 /// The base of a sibling or of the standards. With no trunk it is the commit
 /// itself, so the runner's clone must have that.
 fn side_base(what: &str, repo: &Path, sha: &str) -> String {
-    if let Some(base) = trunk_tip(repo, None).and_then(|(_, tip)| merge_base(repo, &tip, sha)) {
+    if let Some(base) =
+        trunk_tip(repo, &["main", "master"]).and_then(|(_, tip)| merge_base(repo, &tip, sha))
+    {
         return base;
     }
     eprintln!("note: {what} has no trunk to bundle from; the runner's clone must have {sha}");
     sha.to_string()
 }
 
-/// The default branch of `origin` as this clone last saw it, or `origin/BRANCH`.
+/// The default branch of `origin` as this clone last saw it, or the first of
+/// `branches` that `origin` has.
 /// A bare clone has the default branch as its own HEAD.
-fn trunk_tip(repo: &Path, branch: Option<&str>) -> Option<(String, String)> {
+fn trunk_tip(repo: &Path, branches: &[&str]) -> Option<(String, String)> {
     let mut names = vec!["origin/HEAD".to_string()];
-    names.extend(branch.map(|name| format!("origin/{name}")));
+    names.extend(branches.iter().map(|name| format!("origin/{name}")));
     for name in names {
         if let Some(tip) = gitutil::rev(repo, &format!("refs/remotes/{name}^{{commit}}")) {
             return Some((name, tip));
@@ -2196,10 +2199,15 @@ fn bundle_head(bundle: &Path) -> Result<String, String> {
 fn reject_bundle_config(path: &Path) -> Result<(), CmdErr> {
     let data = fs::read(path).map_err(|e| CmdErr::new(EXIT_USAGE, format!("read bundle: {e}")))?;
     let end = data
-        .windows(4)
-        .position(|w| w == b"PACK")
-        .unwrap_or(data.len().min(4096));
+        .windows(2)
+        .position(|w| w == b"\n\n")
+        .unwrap_or(data.len());
     let header = String::from_utf8_lossy(&data[..end.min(data.len())]);
+    // A `-COMMIT SUBJECT` line names a commit that the bundle builds on.
+    let header: String = header
+        .split_inclusive('\n')
+        .filter(|line| !line.starts_with('-'))
+        .collect();
     if header.contains("[remote ") || header.contains("[core]") || header.contains("url =") {
         return Err(CmdErr::new(
             EXIT_USAGE,
@@ -3383,7 +3391,7 @@ fn render_request_md(
          - Nonce: `{nonce}`\n\
          - Timeout: `{timeout}`\n\n\
          ## Clones\n\n\
-         The request does not hold whole repositories. The runner needs these clones:\n\n\
+         The request does not hold whole repositories. It needs these clones:\n\n\
          - {}\n",
         clone_line(&format!("`{repo}`"), sha, base, "repo.bundle")
     );
@@ -3392,6 +3400,13 @@ fn render_request_md(
         out.push_str(&format!(
             "- {}\n",
             clone_line(&format!("sibling `{}`", s.name), &s.sha, &s.base, file)
+        ));
+    }
+    if let Some(Some(std)) = standards {
+        let what = format!("for the review, the standards `{}`", std.repo);
+        out.push_str(&format!(
+            "- {}\n",
+            clone_line(&what, &std.sha, &std.base, "standards.bundle")
         ));
     }
     out.push_str(&format!(
