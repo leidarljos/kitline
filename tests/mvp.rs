@@ -4918,6 +4918,18 @@ fn a_branch_pin_matches_every_spelling_of_the_branch() {
     ] {
         not_has(&report("app", base, branch), "edge: grid -> app");
     }
+    let tracking = "refs/remotes/origin/develop";
+    for base in [tracking, "develop"] {
+        let ws = [
+            node("grid", "grid", base, tracking).replace("\n\n", "\nland = false\n\n"),
+            node("app", "app", "develop", "bump"),
+        ]
+        .concat();
+        let out = plan(&root, &ws, &[]);
+        assert_eq!(out.code, 0, "{}", out.report);
+        not_has(&out.report, "edge: grid -> app");
+        has(&out.script, "git push origin");
+    }
     checkout(&grid, "develop");
     ahead(&grid);
     let got = report("app", "refs/remotes/origin/develop", "develop");

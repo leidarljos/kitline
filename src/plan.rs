@@ -541,8 +541,8 @@ fn branch_name(branch: &str) -> &str {
     branch.strip_prefix("refs/heads/").unwrap_or(branch)
 }
 
-/// The branch of the forge that `base` stands for. Unlike a head, a base can also
-/// be written as a remote-tracking ref.
+/// The branch of the forge that `base` stands for. Unlike a head that lands, a base
+/// can also be written as a remote-tracking ref.
 fn base_name(base: &str) -> &str {
     if let Some(tracking) = base.strip_prefix("refs/remotes/") {
         return tracking.split_once('/').map_or(tracking, |(_, name)| name);
@@ -1280,16 +1280,17 @@ fn match_branch(
     };
     // A node that brings the local head of `branch` to its remote one is no topic
     // on it. It lands the pinned branch itself, like the topics below.
+    let itself = |n: &Live| base_name(&n.branch) == branch;
     let on_branch = |n: &Live| {
         n.kind != "gate"
             && base_name(&n.base_ref) == branch
-            && (!same_branch(&n.branch, branch) || same_branch(&n.branch, &n.base_ref))
+            && (!itself(n) || same_branch(&n.branch, &n.base_ref))
     };
     if ups.iter().any(|&i| on_branch(&lives[i])) {
         let mut linked = false;
         for i in &ups {
             let n = &lives[*i];
-            if !on_branch(n) || same_branch(&n.branch, branch) || n.branch.is_empty() {
+            if !on_branch(n) || itself(n) || n.branch.is_empty() {
                 continue;
             }
             // Two heads of one repository that both follow its trunk would
