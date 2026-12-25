@@ -68,7 +68,11 @@ kitline --workspace tests/fixtures/example/workspace.toml --report plan.org --sc
 A node has an id, a repo path, a base, and a branch.
 For a node that pushes or requests a pull request, =branch= names a local
 head in that checkout, such as =fix/replay= or =refs/heads/fix/replay=.
-Both publish to =refs/heads/fix/replay= on =origin=. A remote-tracking
+Both publish to =refs/heads/fix/replay= on =origin=. With =open_pr = true=
+the script pushes the head first and then opens the pull request. A refused
+push stops it before =gh= runs. When the remote branch already has the bump
+and merge commits of an earlier run, a second run does not push them again.
+A remote-tracking
 ref can serve as the comparison =base=, such as =refs/remotes/origin/main=.
 A branch pin on =main= matches a node with that base as well as one with =main=.
 Use =land = false= and =open_pr = false= to inspect a remote-tracking

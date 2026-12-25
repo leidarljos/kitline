@@ -1879,7 +1879,7 @@ branch = "bump"
         &["--run", root.join("run.toml").to_str().unwrap()],
     );
     assert_eq!(rerun.code, 0, "{}", rerun.report);
-    not_has(&rerun.script, "git merge");
+    not_has(&rerun.script, "git merge ");
     not_has(&rerun.script, "refs/heads/up'");
     let bump = rerun.script.find("cargo update").unwrap();
     if let Some(push) = rerun.script.find("git push") {
@@ -2412,6 +2412,7 @@ branch = "bump"
 fn script_omits_forbidden_commands() {
     let root = tmp();
     let repo = init(&root, "ttech");
+    bare_at(&repo, &root.join("ttech.git"));
     branch_new(&repo, "land");
     git(&repo, &["commit", "--allow-empty", "-qm", "land"]);
     let open = plan(
@@ -2484,7 +2485,7 @@ open_pr = false
         .env("MARK", &found)
         .status()
         .unwrap();
-    assert!(!listed.success());
+    assert!(listed.success());
     assert!(!found.exists(), "create ran after a listed pull request");
     let empty = Command::new("sh")
         .arg(&saved)
@@ -2493,7 +2494,7 @@ open_pr = false
         .env("MARK", &found)
         .status()
         .unwrap();
-    assert!(!empty.success());
+    assert!(empty.success());
     assert!(
         found.exists(),
         "create did not run when the list was empty\n{}",
@@ -3624,6 +3625,7 @@ branch = "bump"
 fn pr_lookup_treats_any_state_and_stops_on_error() {
     let root = tmp();
     let repo = init(&root, "ttech");
+    bare_at(&repo, &root.join("ttech.git"));
     branch_new(&repo, "land");
     git(&repo, &["commit", "--allow-empty", "-qm", "land"]);
     let out = plan(
@@ -3700,14 +3702,14 @@ exit 0
         (status.success(), mark.exists())
     };
     let (ok, created) = run(r#"[{"number":4,"state":"CLOSED"}]"#, false);
-    assert!(!ok);
+    assert!(ok);
     assert!(
         !created,
         "create ran for a closed pull request\n{}",
         out.script
     );
     let (ok, created) = run(r#"[{"number":5,"state":"MERGED"}]"#, false);
-    assert!(!ok);
+    assert!(ok);
     assert!(
         !created,
         "create ran for a merged pull request\n{}",
@@ -3717,12 +3719,166 @@ exit 0
     assert!(!ok);
     assert!(!created, "create ran after a failed lookup\n{}", out.script);
     let (ok, created) = run("[]", false);
-    assert!(!ok);
+    assert!(ok);
     assert!(
         created,
         "create did not run when no pull request exists\n{}",
         out.script
     );
+}
+
+#[test]
+fn head_is_pushed_before_gh_runs() {
+    let gh = r#"#!/bin/sh
+echo "$2" >> "$CALLS"
+case $2 in
+list) echo '[]' ;;
+create) git --git-dir="$BARE" rev-parse -q --verify "refs/heads/$4" ;;
+esac
+"#;
+    for sync in ["", "sync = \"no-ff\"\n"] {
+        let root = tmp();
+        let repo = init(&root, "app");
+        let bare = root.join("app.git");
+        bare_at(&repo, &bare);
+        branch_new(&repo, "land");
+        write_file(&repo, "land.txt", "1\n");
+        commit_all(&repo, "land");
+        checkout(&repo, "develop");
+        write_file(&repo, "base.txt", "1\n");
+        commit_all(&repo, "base");
+        let ws = format!(
+            "{}\nopen_pr = true\n{sync}",
+            node("app", "app", "develop", "land").trim_end()
+        );
+        let out = plan(&root, &ws, &[]);
+        assert_eq!(out.code, 0, "{}", out.report);
+        assert_eq!(
+            out.script.contains("git merge --no-ff"),
+            !sync.is_empty(),
+            "{}",
+            out.script
+        );
+        let bin = root.join("bin");
+        write_file(&bin, "gh", gh);
+        mode_exec(&bin.join("gh"));
+        let calls = root.join("calls");
+        let run = || {
+            Command::new("sh")
+                .arg(&out.script_path)
+                .env(
+                    "PATH",
+                    format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+                )
+                .env("CALLS", &calls)
+                .env("BARE", &bare)
+                .status()
+                .unwrap()
+                .success()
+        };
+        let hook = bare.join("hooks/pre-receive");
+        write_file(&bare, "hooks/pre-receive", "#!/bin/sh\nexit 1\n");
+        mode_exec(&hook);
+        assert!(!run(), "{}", out.script);
+        assert!(!calls.exists(), "gh ran after a refused push");
+        fs::remove_file(&hook).unwrap();
+        assert!(run(), "{}", out.script);
+        assert_eq!(fs::read_to_string(&calls).unwrap(), "list\ncreate\n");
+    }
+}
+
+#[test]
+fn second_run_goes_on_from_the_pushed_commit() {
+    let root = tmp();
+    let link = init(&root, "link");
+    write_file(&link, "lib.rs", "pub fn x() {}\n");
+    commit_all(&link, "lib");
+    let (old, new) = same_tree(&link);
+    branch_new(&link, "main");
+    bare_at(&link, &root.join("link.git"));
+    let app = init(&root, "app");
+    let wrap = "subprojects/link.wrap";
+    write_file(
+        &app,
+        wrap,
+        &format!("[wrap-git]\nurl = https://github.com/lode-org/link.git\nrevision = {old}\n"),
+    );
+    commit_all(&app, "wrap");
+    let bare = root.join("app.git");
+    bare_at(&app, &bare);
+    branch_new(&app, "bump");
+    write_file(&app, "bump.txt", "1\n");
+    commit_all(&app, "work");
+    let head = rev(&app, "HEAD");
+    checkout(&app, "develop");
+    write_file(&app, "base.txt", "1\n");
+    commit_all(&app, "base");
+    let calls = root.join("calls");
+    let bin = root.join("bin");
+    write_file(
+        &bin,
+        "gh",
+        "#!/bin/sh\necho \"$2\" >> \"$CALLS\"\n[ -z \"$FAIL\" ] || exit 1\n[ \"$2\" != list ] || echo '[]'\n",
+    );
+    mode_exec(&bin.join("gh"));
+    // The date gives the commits of each run their own hash.
+    let run = |script: &Path, day: u32, fail: &str| {
+        let _ = fs::remove_file(&calls);
+        let ok = Command::new("sh")
+            .arg(script)
+            .env(
+                "PATH",
+                format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+            )
+            .env("CALLS", &calls)
+            .env("FAIL", fail)
+            .env("GIT_COMMITTER_DATE", format!("2026-01-{day:02}T00:00:00Z"))
+            .status()
+            .unwrap()
+            .success();
+        (ok, fs::read_to_string(&calls).unwrap_or_default())
+    };
+    for sync in ["", "sync = \"no-ff\"\n"] {
+        let ws = format!(
+            "{}{}\nopen_pr = true\n{sync}",
+            node("link", "link", "develop", "main"),
+            node("app", "app", "develop", "bump").trim_end()
+        );
+        let first = plan(&root, &ws, &[]);
+        assert_eq!(first.code, 0, "{}", first.report);
+        assert_eq!(run(&first.script_path, 1, "1"), (false, "list\n".into()));
+        let pushed = git(&bare, &["rev-parse", "bump"]);
+        assert_ne!(pushed, head);
+        has(
+            &git(&bare, &["show", &format!("bump:{wrap}")]),
+            &format!("revision = {new}"),
+        );
+
+        let done = (true, "list\ncreate\n".to_string());
+        assert_eq!(run(&first.script_path, 2, ""), done, "{}", first.script);
+        assert_eq!(git(&bare, &["rev-parse", "bump"]), pushed);
+        let again = plan(&root, &ws, &[]);
+        assert_eq!(again.code, 0, "{}", again.report);
+        assert_eq!(run(&again.script_path, 3, ""), done, "{}", again.script);
+        assert_eq!(git(&bare, &["rev-parse", "bump"]), pushed);
+
+        // A branch that is behind still gets the push.
+        git(&bare, &["update-ref", "refs/heads/bump", &head]);
+        assert_eq!(run(&again.script_path, 4, ""), done, "{}", again.script);
+        assert_ne!(git(&bare, &["rev-parse", "bump"]), head);
+
+        // A commit of someone else on the branch is neither lost nor skipped over.
+        checkout(&app, "develop");
+        let tree = git(&app, &["rev-parse", "develop^{tree}"]);
+        let other = git(&app, &["commit-tree", &tree, "-p", &head, "-m", "other"]);
+        git(
+            &app,
+            &["push", "-qf", "origin", &format!("{other}:refs/heads/bump")],
+        );
+        assert_eq!(run(&again.script_path, 5, ""), (false, String::new()));
+        assert_eq!(git(&bare, &["rev-parse", "bump"]), other);
+        git(&bare, &["update-ref", "-d", "refs/heads/bump"]);
+    }
 }
 
 #[test]

@@ -2816,18 +2816,6 @@ fn block_lines(n: &Live, rewrites: &[Rewrite], ws: &Workspace) -> Vec<String> {
             _ => {}
         }
     }
-    if n.open_pr && n.pr.is_none() {
-        let head = sh_quote(branch_name(&n.branch));
-        let base = sh_quote(base_name(&n.base_ref));
-        lines.push(format!(
-            "prs=$(gh pr list --head {head} --base {base} --state all --json number) || exit 1"
-        ));
-        lines.push("if ! printf '%s\\n' \"$prs\" | grep -q '\"number\"'; then".into());
-        lines.push(format!(
-            "gh pr create --head {head} --base {base} --title {head}"
-        ));
-        lines.push("fi".into());
-    }
     if n.land && n.kind != "gate" && !n.branch.is_empty() && !n.head_sha.is_empty() {
         let branch_ref = format!("refs/heads/{}", branch_name(&n.branch));
         lines.insert(
@@ -2843,17 +2831,52 @@ fn block_lines(n: &Live, rewrites: &[Rewrite], ws: &Workspace) -> Vec<String> {
                 2,
                 format!("git checkout --detach {}", sh_quote(&n.head_sha)),
             );
+            // The commits made here get another hash in a second run, by their date or
+            // signature. The remote branch has them when it adds the same trees to the
+            // verified head.
+            let head = sh_quote(&n.head_sha);
+            let trees = |tip: &str| {
+                format!("\"$(git log --no-show-signature --topo-order --format=%T {head}..{tip})\"")
+            };
+            lines.push(format!(
+                "if git fetch -q --no-tags origin {} 2>/dev/null && git merge-base --is-ancestor {head} FETCH_HEAD && test {} = {}; then",
+                sh_quote(&branch_ref),
+                trees("HEAD"),
+                trees("FETCH_HEAD")
+            ));
+            lines.push(format!(
+                "printf '%s\\n' {}",
+                sh_quote(&format!(
+                    "kitline: origin has {} already",
+                    branch_name(&n.branch)
+                ))
+            ));
+            lines.push("else".into());
             lines.push(format!(
                 "spec=$(printf '%s:%s' \"$(git rev-parse --verify HEAD)\" {})",
                 sh_quote(&branch_ref)
             ));
             lines.push("git push origin \"$spec\"".into());
+            lines.push("fi".into());
         } else {
             lines.push(format!(
                 "git push origin {}",
                 sh_quote(&format!("{}:{branch_ref}", n.head_sha))
             ));
         }
+    }
+    // `gh pr create --head` does not push, and GitHub refuses a head it does not have.
+    if n.open_pr && n.pr.is_none() {
+        let head = sh_quote(branch_name(&n.branch));
+        let base = sh_quote(base_name(&n.base_ref));
+        lines.push(format!(
+            "prs=$(gh pr list --head {head} --base {base} --state all --json number) || exit 1"
+        ));
+        lines.push("if ! printf '%s\\n' \"$prs\" | grep -q '\"number\"'; then".into());
+        lines.push(format!(
+            "gh pr create --head {head} --base {base} --title {head}"
+        ));
+        lines.push("fi".into());
     }
     lines
 }
