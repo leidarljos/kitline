@@ -1672,6 +1672,8 @@ fn plan_backup(
 }
 
 fn bundle_create(repo: &Path, dest: &Path, revs: &[String]) -> Result<(), String> {
+    // git runs in the repository, so a relative path would land there.
+    let dest = &std::path::absolute(dest).map_err(|e| format!("{}: {e}", dest.display()))?;
     ensure_parent(dest)?;
     let file_name = dest
         .file_name()
@@ -1737,7 +1739,13 @@ fn write_prune_backup(
         manifest.push_str("# bundle_mode: manifest-only\n");
         manifest.push_str(&format!("# trunk_sha: {trunk_sha}\n"));
     } else {
-        bundle_create(repo, bundle_path, &planned.revs)?;
+        bundle_create(repo, bundle_path, &planned.revs).map_err(|err| {
+            if planned.mode == BackupMode::Full {
+                format!("{err}\n{FULL_BUNDLE_HINT}")
+            } else {
+                err
+            }
+        })?;
         let bundle_sha = sha256_file(bundle_path)?;
         let bundle_bytes = fs::metadata(bundle_path)
             .map_err(|e| format!("stat {}: {e}", bundle_path.display()))?
@@ -1762,6 +1770,10 @@ fn write_prune_backup(
     }
     Ok(())
 }
+
+const FULL_BUNDLE_HINT: &str = "nothing was deleted. A git guard may refuse a bundle of the whole \
+repository. Leave out --full-bundle to back up only the commits that are not on the trunk, or pass \
+--no-bundle to write the manifest alone.";
 
 fn backup_label(mode: BackupMode, bundle_path: &Path) -> String {
     if mode == BackupMode::ManifestOnly {

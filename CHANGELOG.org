@@ -3,8 +3,17 @@
 
 * Unreleased
 
+** Changed
+
+- =kitline report request= bundles only the commits after a base, not the whole history. The base is where the commit left the default branch of =origin=, or =origin/BRANCH=, and =--base REV= sets it. A repository with neither needs =--base=. No bundle is written when the base is the commit itself. Sibling and standards bundles follow the same rule.
+- =ci-run.sh= takes a clone of the repository as its second argument, then =NAME=CLONE= for each sibling. A clone without the base stops the run with exit 2 and the name of the missing commit. A runner that has no clone can no longer run a request.
+- =request.json= and =REQUEST.md= name the base of the repository, of each sibling, and of the standards. =verify= compares the commit of a sibling bundle, because its tree cannot be read without the base.
+
 ** Fixed
 
+- =kitline report request= works behind a git guard that refuses a bundle of a whole repository.
+- =kitline triage prune --full-bundle= says that nothing was deleted when git refuses the bundle, and names the normal backup and =--no-bundle=.
+- =kitline triage prune --bundle FILE= takes a relative path from the current directory. It failed when that was not the repository, and left a partial file there.
 - =kitline restack= works behind a git guard that refuses another =core.hooksPath=. With =KITLINE_GIT_CONFIG=operator= it leaves the hooks path alone, so the hooks in effect run during the replay and the =--update-ref= move. Up to 0.7.1 restack ran no hook in any mode, and it still runs none without the operator mode. When a hook changes a commit's =Kitline-Change= line or author, the run stops and no ref moves. Without the operator mode, the error names the variable when the guard refuses.
 
 * 0.7.1 (2026-12-25)

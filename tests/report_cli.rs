@@ -100,6 +100,13 @@ fn init_repo(dir: &Path) {
     // Git reads the user's XDG ignore file even with an empty global config.
     // Keep recipe inputs independent of patterns on the host.
     git(dir, &["config", "core.excludesFile", ".git/info/exclude"]);
+    // The commit that a runner's clone already has.
+    git(dir, &["commit", "-q", "--allow-empty", "-m", "chore: base"]);
+}
+
+/// The commit that `init_repo` made.
+fn base_of(repo: &Path, sha: &str) -> String {
+    git(repo, &["rev-list", "--max-parents=0", sha])
 }
 
 fn commit_file(dir: &Path, name: &str, body: &str, message: &str) -> (String, String) {
@@ -283,9 +290,20 @@ fn stage_request(repo: &Path, sha: &str, out: &Path) -> Output {
         sha,
         "--out",
         out.to_str().unwrap(),
+        "--base",
+        &base_of(repo, sha),
         "--repo",
         "HaoZeke/demo",
     ])
+}
+
+fn run_request(shell: &str, req: &Path, out: &Path, repo: &Path) -> Output {
+    Command::new(shell)
+        .arg(req.join("ci-run.sh"))
+        .arg(out)
+        .arg(repo)
+        .output()
+        .unwrap()
 }
 
 fn assert_code(out: &Output, code: i32, what: &str) {
@@ -793,11 +811,7 @@ fn request_runner_then_verify_round_trip() {
     let refs = git(&repo, &["show-ref"]);
     assert!(!refs.contains("kitline-report"), "{refs}");
     let out = scratch.path().join("out");
-    let ran = Command::new("sh")
-        .arg(req_dir.join("ci-run.sh"))
-        .arg(&out)
-        .output()
-        .unwrap();
+    let ran = run_request("sh", &req_dir, &out, &repo);
     assert!(
         ran.status.success(),
         "runner\nstdout:\n{}\nstderr:\n{}",
@@ -815,6 +829,336 @@ fn request_runner_then_verify_round_trip() {
         "--strict",
     ]);
     assert_code(&verified, 0, "e2e verify");
+}
+
+/// A repository with a remote-tracking trunk at its first commit and one
+/// commit after it, and two clones: one from before that trunk moved there.
+struct Tracked {
+    scratch: Scratch,
+    repo: PathBuf,
+    base: String,
+    sha: String,
+    clone: PathBuf,
+    stale: PathBuf,
+}
+
+fn tracked() -> Tracked {
+    let scratch = Scratch::new();
+    let origin = scratch.path().join("origin");
+    init_repo(&origin);
+    commit_file(&origin, "old.txt", "old\n", "chore: old");
+    let clone_to = |name: &str| {
+        let dir = scratch.path().join(name);
+        git(
+            scratch.path(),
+            &["clone", "-q", "origin", dir.to_str().unwrap()],
+        );
+        dir
+    };
+    let stale = clone_to("stale");
+    // The header of a bundle repeats this subject, which is no git config.
+    let (base, _) = commit_file(&origin, "trunk.txt", "trunk\n", "[core] url = trunk");
+    let clone = clone_to("clone");
+    let repo = clone_to("repo");
+    git(&repo, &["config", "user.name", "Test User"]);
+    git(&repo, &["config", "user.email", "test@example.invalid"]);
+    git(&repo, &["config", "commit.gpgsign", "false"]);
+    let (sha, _) = commit_file(&repo, ".agent-ci.toml", &echo_recipe(), "chore: recipe");
+    Tracked {
+        scratch,
+        repo,
+        base,
+        sha,
+        clone,
+        stale,
+    }
+}
+
+fn request_from(repo: &Path, sha: &str, out: &Path, extra: &[&str]) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_kitline"));
+    cmd.args(["report", "request"])
+        .arg(repo)
+        .args(["--sha", sha, "--repo", "owner/demo", "--out"])
+        .arg(out)
+        .args(extra);
+    cmd
+}
+
+/// Refuses a bundle that has no base, as a shared git guard does.
+fn whole_bundle_guard(scratch: &Scratch) -> PathBuf {
+    let path = scratch.path().join("git-guard");
+    write_exec(
+        &path,
+        "#!/bin/sh\n\
+         case \" $* \" in\n\
+         *' bundle create '*' ^'*) ;;\n\
+         *' bundle create '*) echo 'guard: whole bundle refused' >&2; exit 1 ;;\n\
+         esac\n\
+         exec git \"$@\"\n",
+    );
+    path
+}
+
+fn bundle_needs(bundle: &Path) -> Vec<String> {
+    let bytes = fs::read(bundle).unwrap();
+    String::from_utf8_lossy(&bytes)
+        .lines()
+        .take_while(|line| !line.is_empty())
+        .filter_map(|line| line.strip_prefix('-'))
+        .map(|line| line.split_whitespace().next().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn request_bundles_only_the_commits_after_the_trunk() {
+    let t = tracked();
+    let req = t.scratch.path().join("req");
+    let staged = request_from(&t.repo, &t.sha, &req, &[])
+        .env("KITLINE_GIT", whole_bundle_guard(&t.scratch))
+        .output()
+        .unwrap();
+    assert_code(&staged, 0, "request behind a guard");
+    assert_eq!(bundle_needs(&req.join("repo.bundle")), [t.base.as_str()]);
+    let body = fs::read_to_string(req.join("request.json")).unwrap();
+    assert!(body.contains(&format!("\"base\":\"{}\"", t.base)), "{body}");
+    let text = fs::read_to_string(req.join("REQUEST.md")).unwrap();
+    assert!(text.contains(&format!("- Base: `{}`", t.base)), "{text}");
+
+    let out = t.scratch.path().join("out");
+    assert_code(&run_request("sh", &req, &out, &t.clone), 0, "runner");
+    let verified = kitline(&[
+        "report",
+        "verify",
+        out.to_str().unwrap(),
+        "--request",
+        req.to_str().unwrap(),
+        "--strict",
+    ]);
+    assert_code(&verified, 0, "verify");
+
+    let stale_out = t.scratch.path().join("stale-out");
+    let stale = run_request("sh", &req, &stale_out, &t.stale);
+    assert_code(&stale, 2, "a clone without the base");
+    let err = combined(&stale);
+    let want = format!("the clone must have commit {}", t.base);
+    assert!(err.contains(&want), "{err}");
+    assert!(!stale_out.join("report.json").exists());
+
+    let bare_out = t.scratch.path().join("bare-out");
+    let bare = Command::new("sh")
+        .arg(req.join("ci-run.sh"))
+        .arg(&bare_out)
+        .output()
+        .unwrap();
+    assert_code(&bare, 2, "no clone");
+    let err = combined(&bare);
+    assert!(err.contains("usage: sh ci-run.sh"), "{err}");
+    assert!(err.contains(&t.base), "{err}");
+    assert!(!bare_out.exists());
+}
+
+#[test]
+fn request_for_a_published_commit_has_no_bundle() {
+    let t = tracked();
+    git(&t.repo, &["push", "-q", "origin", "HEAD:refs/heads/next"]);
+    git(&t.clone, &["fetch", "-q", "origin"]);
+    let req = t.scratch.path().join("req");
+    let staged = request_from(&t.repo, &t.sha, &req, &["--base", &t.sha])
+        .output()
+        .unwrap();
+    assert_code(&staged, 0, "request");
+    assert!(!req.join("repo.bundle").exists());
+    let text = fs::read_to_string(req.join("REQUEST.md")).unwrap();
+    assert!(!text.contains("repo.bundle"), "{text}");
+    let out = t.scratch.path().join("out");
+    assert_code(&run_request("sh", &req, &out, &t.clone), 0, "runner");
+}
+
+#[test]
+fn request_names_the_flag_when_it_finds_no_base() {
+    let t = tracked();
+    git(&t.repo, &["remote", "set-head", "origin", "--delete"]);
+    let by_branch = t.scratch.path().join("by-branch");
+    assert_code(
+        &request_from(&t.repo, &t.sha, &by_branch, &[])
+            .output()
+            .unwrap(),
+        0,
+        "origin/develop",
+    );
+    assert_eq!(
+        bundle_needs(&by_branch.join("repo.bundle")),
+        [t.base.as_str()]
+    );
+
+    let none = t.scratch.path().join("none");
+    let refused = request_from(&t.repo, &t.sha, &none, &["--branch", "gone"])
+        .output()
+        .unwrap();
+    assert_code(&refused, 1, "no trunk");
+    let err = combined(&refused);
+    assert!(err.contains("origin/gone"), "{err}");
+    assert!(err.contains("Pass --base REV"), "{err}");
+    assert!(!none.exists());
+
+    git(&t.repo, &["checkout", "-q", "--orphan", "island"]);
+    git(&t.repo, &["commit", "-q", "-m", "chore: island"]);
+    let island = git(&t.repo, &["rev-parse", "HEAD"]);
+    let refused = request_from(&t.repo, &island, &none, &["--base", &t.base])
+        .output()
+        .unwrap();
+    assert_code(&refused, 1, "unrelated base");
+    let err = combined(&refused);
+    assert!(err.contains("shares no history"), "{err}");
+}
+
+#[test]
+fn request_with_a_kit_bundles_the_series_alone() {
+    let t = tracked();
+    let kit = t.scratch.path().join("kit");
+    fs::create_dir_all(&kit).unwrap();
+    let mbox = git(&t.repo, &["format-patch", "--stdout", "HEAD~1"]);
+    fs::write(kit.join("series.mbox"), format!("{mbox}\n")).unwrap();
+    let req = t.scratch.path().join("req");
+    let staged = request_from(&t.repo, &t.base, &req, &["--kit", kit.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_code(&staged, 0, "kit request");
+    assert_eq!(bundle_needs(&req.join("repo.bundle")), [t.base.as_str()]);
+    let out = t.scratch.path().join("out");
+    assert_code(&run_request("sh", &req, &out, &t.clone), 0, "kit runner");
+}
+
+#[test]
+fn runner_takes_a_clone_for_each_sibling() {
+    let t = tracked();
+    let main = t.scratch.path().join("main");
+    let (main_sha, _) = init_repo_with_recipe(&main);
+    let req = t.scratch.path().join("req");
+    let pair = format!("lib={}", t.repo.display());
+    let staged = request_from(
+        &main,
+        &main_sha,
+        &req,
+        &["--base", "HEAD~1", "--sibling", &pair],
+    )
+    .output()
+    .unwrap();
+    assert_code(&staged, 0, "sibling request");
+    let bundle = req.join("sibling-lib.bundle");
+    assert_eq!(bundle_needs(&bundle), [t.base.as_str()]);
+
+    let run = |out: &str, clone: Option<&Path>| {
+        let mut cmd = Command::new("sh");
+        cmd.arg(req.join("ci-run.sh"))
+            .arg(t.scratch.path().join(out))
+            .arg(&main);
+        if let Some(clone) = clone {
+            cmd.arg(format!("lib={}", clone.display()));
+        }
+        cmd.output().unwrap()
+    };
+    let missing = run("out-missing", None);
+    assert_code(&missing, 2, "no sibling clone");
+    let err = combined(&missing);
+    assert!(err.contains("pass lib=CLONE"), "{err}");
+    assert!(err.contains(&t.base), "{err}");
+    let stale = run("out-stale", Some(&t.stale));
+    assert_code(&stale, 2, "stale sibling clone");
+    let err = combined(&stale);
+    assert!(
+        err.contains(&format!("must have commit {}", t.base)),
+        "{err}"
+    );
+    assert_code(&run("out", Some(&t.clone)), 0, "sibling runner");
+
+    let out = t.scratch.path().join("out");
+    let verify = || {
+        kitline(&[
+            "report",
+            "verify",
+            out.to_str().unwrap(),
+            "--request",
+            req.to_str().unwrap(),
+        ])
+    };
+    assert_code(&verify(), 0, "sibling verify");
+    let (_, _) = commit_file(&t.repo, "more.txt", "more\n", "chore: more");
+    git(
+        &t.repo,
+        &[
+            "bundle",
+            "create",
+            "-q",
+            bundle.to_str().unwrap(),
+            "HEAD",
+            "^HEAD~1",
+        ],
+    );
+    let swapped = verify();
+    assert_code(&swapped, 2, "another sibling bundle");
+    let err = combined(&swapped);
+    assert!(err.contains("sibling lib bundle holds"), "{err}");
+}
+
+#[test]
+fn standards_are_named_by_commit() {
+    let t = tracked();
+    let main = t.scratch.path().join("main");
+    let (main_sha, _) = init_repo_with_recipe(&main);
+    let stage = |name: &str, standards: &Path| {
+        let out = t.scratch.path().join(name);
+        let args = [
+            "--base",
+            "HEAD~1",
+            "--standards",
+            standards.to_str().unwrap(),
+        ];
+        let staged = request_from(&main, &main_sha, &out, &args)
+            .output()
+            .unwrap();
+        (out, staged)
+    };
+    let (ahead, staged) = stage("ahead", &t.repo);
+    assert_code(&staged, 0, "standards ahead of their trunk");
+    let bundle = ahead.join("standards.bundle");
+    assert_eq!(bundle_needs(&bundle), [t.base.as_str()]);
+    let text = fs::read_to_string(ahead.join("REQUEST.md")).unwrap();
+    assert!(
+        text.contains(&format!("against commit `{}`", t.sha)),
+        "{text}"
+    );
+
+    assert!(
+        text.contains(&format!(
+            "with commit `{}`. `standards.bundle` holds",
+            t.base
+        )),
+        "{text}"
+    );
+
+    git(&t.repo, &["remote", "set-head", "origin", "--delete"]);
+    let main_ref = "refs/remotes/origin/main";
+    git(&t.repo, &["update-ref", main_ref, &t.base]);
+    let (no_head, staged) = stage("no-head", &t.repo);
+    assert_code(&staged, 0, "standards without origin/HEAD");
+    let bundle = no_head.join("standards.bundle");
+    assert_eq!(bundle_needs(&bundle), [t.base.as_str()]);
+
+    let (same, staged) = stage("same", &t.clone);
+    assert_code(&staged, 0, "standards on their trunk");
+    assert!(!same.join("standards.bundle").exists());
+    let text = fs::read_to_string(same.join("REQUEST.md")).unwrap();
+    assert!(
+        text.contains(&format!("against commit `{}`", t.base)),
+        "{text}"
+    );
+
+    let (thin, staged) = stage("thin", &bundle);
+    assert_code(&staged, 1, "a standards file that needs another commit");
+    let err = combined(&staged);
+    assert!(err.contains(&t.base), "{err}");
+    assert!(!thin.exists());
 }
 
 #[test]
@@ -1095,6 +1439,8 @@ fn request_allows_ordinary_word_and_refuses_history_tokens() {
         main.to_str().unwrap(),
         "--sha",
         &main_sha,
+        "--base",
+        "HEAD~1",
         "--out",
         out_sib.to_str().unwrap(),
         "--repo",
@@ -1120,6 +1466,8 @@ fn request_relative_paths_dot_and_bad_siblings_leave_no_dir() {
             ".",
             "--sha",
             &sha,
+            "--base",
+            "HEAD~1",
             "--out",
             abs_out.to_str().unwrap(),
             "--repo",
@@ -1138,6 +1486,8 @@ fn request_relative_paths_dot_and_bad_siblings_leave_no_dir() {
             "repo",
             "--sha",
             &sha,
+            "--base",
+            "HEAD~1",
             "--out",
             "rel-out",
             "--repo",
@@ -1154,6 +1504,8 @@ fn request_relative_paths_dot_and_bad_siblings_leave_no_dir() {
         repo.to_str().unwrap(),
         "--sha",
         &sha,
+        "--base",
+        "HEAD~1",
         "--out",
         bad_out.to_str().unwrap(),
         "--repo",
@@ -1171,6 +1523,8 @@ fn request_relative_paths_dot_and_bad_siblings_leave_no_dir() {
         repo.to_str().unwrap(),
         "--sha",
         &sha,
+        "--base",
+        "HEAD~1",
         "--out",
         miss_out.to_str().unwrap(),
         "--repo",
@@ -1198,6 +1552,8 @@ fn slug_is_origin_then_directory_in_request_json() {
             repo.to_str().unwrap(),
             "--sha",
             &sha,
+            "--base",
+            "HEAD~1",
             "--out",
             out1.to_str().unwrap(),
         ]),
@@ -1224,6 +1580,8 @@ fn slug_is_origin_then_directory_in_request_json() {
             repo.to_str().unwrap(),
             "--sha",
             &sha,
+            "--base",
+            "HEAD~1",
             "--out",
             out2.to_str().unwrap(),
         ]),
@@ -1250,6 +1608,8 @@ fn slug_is_origin_then_directory_in_request_json() {
             repo.to_str().unwrap(),
             "--sha",
             &sha,
+            "--base",
+            "HEAD~1",
             "--out",
             out3.to_str().unwrap(),
         ]),
@@ -1320,11 +1680,7 @@ fn matrix_ubuntu_runs_and_strict_rejects_zero_steps() {
     let script = fs::read_to_string(req.join("ci-run.sh")).unwrap();
     assert!(script.contains("echo from-matrix"), "{script}");
     let out = scratch.path().join("out");
-    let ran = Command::new("sh")
-        .arg(req.join("ci-run.sh"))
-        .arg(&out)
-        .output()
-        .unwrap();
+    let ran = run_request("sh", &req, &out, &repo);
     assert!(
         ran.status.success(),
         "{}",
@@ -1362,11 +1718,7 @@ fn matrix_ubuntu_runs_and_strict_rejects_zero_steps() {
         "windows request",
     );
     let win_out = scratch.path().join("win-out");
-    let ran = Command::new("sh")
-        .arg(win_req.join("ci-run.sh"))
-        .arg(&win_out)
-        .output()
-        .unwrap();
+    let ran = run_request("sh", &win_req, &win_out, &win);
     assert!(
         ran.status.success(),
         "{}",
@@ -1623,11 +1975,7 @@ fn verify_rejects_symlink_fifo_bad_exit_skip_duration_and_crlf() {
         "crlf request",
     );
     let crlf_out = scratch.path().join("crlf-out");
-    let ran = Command::new("sh")
-        .arg(crlf_req.join("ci-run.sh"))
-        .arg(&crlf_out)
-        .output()
-        .unwrap();
+    let ran = run_request("sh", &crlf_req, &crlf_out, &crlf_repo);
     assert!(
         ran.status.success(),
         "{}",
@@ -1795,6 +2143,8 @@ rev = \"{parent}\"\n\n[[job]]\nname = \"test\"\n[[job.step]]\nname = \"unit\"\nr
             main.to_str().unwrap(),
             "--sha",
             &sha,
+            "--base",
+            "HEAD~1",
             "--out",
             out.to_str().unwrap(),
             "--repo",
@@ -1840,6 +2190,8 @@ rev = \"{parent}\"\n\n[[job]]\nname = \"test\"\n[[job.step]]\nname = \"unit\"\nr
         req_repo.to_str().unwrap(),
         "--sha",
         &req_sha,
+        "--base",
+        "HEAD~1",
         "--out",
         missing.to_str().unwrap(),
         "--repo",
@@ -1931,6 +2283,8 @@ fn request_with_override(repo: &Path, sha: &str, out: &Path, extra: &[&str]) -> 
         repo.to_str().unwrap(),
         "--sha",
         sha,
+        "--base",
+        "HEAD~1",
         "--out",
         out.to_str().unwrap(),
         "--repo",
@@ -2169,6 +2523,8 @@ fn request_sees_objects_hidden_by_replace_and_grafts() {
         repo.to_str().unwrap(),
         "--sha",
         &tip,
+        "--base",
+        "HEAD~1",
         "--out",
         out.to_str().unwrap(),
         "--repo",
@@ -2203,6 +2559,8 @@ fn request_sees_objects_hidden_by_replace_and_grafts() {
         grepo.to_str().unwrap(),
         "--sha",
         &c3,
+        "--base",
+        "HEAD~1",
         "--out",
         gout.to_str().unwrap(),
         "--repo",
@@ -2275,6 +2633,8 @@ run = \"echo ok\"
         main.to_str().unwrap(),
         "--sha",
         &tip,
+        "--base",
+        "HEAD~1",
         "--out",
         out.to_str().unwrap(),
         "--repo",
@@ -2301,6 +2661,8 @@ run = \"echo ok\"
         missing_repo.to_str().unwrap(),
         "--sha",
         &missing_sha,
+        "--base",
+        "HEAD~1",
         "--out",
         missing_out.to_str().unwrap(),
         "--repo",
@@ -2357,6 +2719,8 @@ run = \"echo ok\"
         main.to_str().unwrap(),
         "--sha",
         &sha,
+        "--base",
+        "HEAD~1",
         "--out",
         out.to_str().unwrap(),
         "--repo",
@@ -2736,6 +3100,8 @@ run = \"echo ok\"
         main.to_str().unwrap(),
         "--sha",
         &tip,
+        "--base",
+        "HEAD~1",
         "--out",
         out.to_str().unwrap(),
         "--repo",
@@ -2955,6 +3321,7 @@ fn runner_writes_a_relative_out_dir_where_it_was_asked() {
     let ran = Command::new("sh")
         .arg(req.join("ci-run.sh"))
         .arg("rel/out")
+        .arg("repo")
         .current_dir(scratch.path())
         .output()
         .unwrap();
@@ -3024,12 +3391,14 @@ fn watchdog_sleep_leaves_the_runner_pipes_closed() {
     for shell in ["/bin/dash", "/bin/bash"] {
         let out = scratch.path().join(shell.rsplit('/').next().unwrap());
         let script = script.clone();
+        let repo = scratch.path().join("repo");
         let path = path.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let ran = Command::new(shell)
                 .arg(&script)
                 .arg(&out)
+                .arg(&repo)
                 .env("PATH", path)
                 .output();
             let _ = tx.send(ran.map(|o| o.status.success()));
@@ -3050,11 +3419,7 @@ fn runner_stops_and_reports_a_timed_out_step() {
     for shell in ["/bin/dash", "/bin/bash"] {
         let out = scratch.path().join(shell.rsplit('/').next().unwrap());
         let started = std::time::Instant::now();
-        let ran = Command::new(shell)
-            .arg(req.join("ci-run.sh"))
-            .arg(&out)
-            .output()
-            .unwrap();
+        let ran = run_request(shell, &req, &out, &scratch.path().join("repo"));
         assert!(
             ran.status.success(),
             "{shell} {}",
@@ -3312,11 +3677,7 @@ fn runner_timeout_stops_grandchildren_and_keeps_sha256sums_valid() {
         assert_code(&stage_request(&repo, &sha, &req), 0, "request");
         let out = scratch.path().join("out");
         let started = std::time::Instant::now();
-        let ran = Command::new(shell)
-            .arg(req.join("ci-run.sh"))
-            .arg(&out)
-            .output()
-            .unwrap();
+        let ran = run_request(shell, &req, &out, &scratch.path().join("repo"));
         assert!(
             ran.status.success(),
             "{shell} {}",
@@ -3855,7 +4216,7 @@ fn assert_timeout_leaves_no_writer(script: &str, hide_session_tools: bool) {
         let req = scratch.path().join("req");
         assert_code(&stage_request(&repo, &sha, &req), 0, "request");
         let mut cmd = Command::new(shell);
-        cmd.arg(req.join("ci-run.sh")).arg(&out);
+        cmd.arg(req.join("ci-run.sh")).arg(&out).arg(&repo);
         if hide_session_tools {
             let bin = scratch.path().join("bin");
             fs::create_dir_all(&bin).unwrap();

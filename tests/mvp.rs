@@ -3776,12 +3776,11 @@ esac
                 .unwrap()
                 .success()
         };
-        let hook = bare.join("hooks/pre-receive");
-        write_file(&bare, "hooks/pre-receive", "#!/bin/sh\nexit 1\n");
-        mode_exec(&hook);
+        // Not a pre-receive hook: a git guard may set another core.hooksPath.
+        git(&bare, &["config", "receive.hideRefs", "refs/heads/land"]);
         assert!(!run(), "{}", out.script);
         assert!(!calls.exists(), "gh ran after a refused push");
-        fs::remove_file(&hook).unwrap();
+        git(&bare, &["config", "--unset", "receive.hideRefs"]);
         assert!(run(), "{}", out.script);
         assert_eq!(fs::read_to_string(&calls).unwrap(), "list\ncreate\n");
     }
