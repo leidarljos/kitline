@@ -1,16 +1,25 @@
 # Changelog
 
-## Unreleased
+## 0.8.0 - 2026-12-25
+
+There is no 0.7.1. Its fixes are in this release.
 
 ### Changed
 
-- `kitline report request` bundles only the commits after a base: where
-  the commit left the default branch of `origin`, or `--base REV`. A
-  repository with no `origin` needs `--base`.
-- `ci-run.sh` takes a clone of the repository, and `NAME=CLONE` for each
-  sibling. A clone without the base stops the run with the name of the
-  missing commit. A runner that has no clone can no longer run a
-  request.
+- **Breaking:** `kitline report request` bundles only the commits after
+  a base, and `ci-run.sh` takes the rest from a clone. What to change:
+  - Run `sh ci-run.sh OUT_DIR CLONE`, where `CLONE` is a clone of the
+    repository that has the base. A call without it exits 2.
+  - Add `NAME=CLONE` for each sibling of the request.
+  - Put a clone on each runner that has none. Such a runner can no
+    longer run a request.
+  - Pass `--base REV` to `request` when the repository has neither the
+    default branch of `origin` nor `origin/BRANCH`.
+  - A script of your own that clones `repo.bundle` has to fetch it into
+    a clone that has the base.
+- The base is where the commit left the default branch of `origin`, or
+  `--base REV`. A clone that does not have the base stops `ci-run.sh`
+  with the name of the missing commit.
 
 ### Fixed
 
@@ -30,11 +39,6 @@
 - `kitline restack` writes the `Kitline-Change` line into a new commit
   whose change id was only in the `change-id` header, as jj writes it.
   git drops that header, so the id was lost without a word.
-
-## 0.7.1 - 2026-12-25
-
-### Fixed
-
 - `kitline --workspace` lists the pins of every node, also when several
   nodes share one clone.
 - A stacked node that does not contain its parent's tip is scheduled in a
