@@ -1,6 +1,18 @@
 #+title: Changelog
 #+options: toc:nil num:nil ^:{}
 
+* Unreleased
+
+** Fixed
+
+- List and match the pins of every node. The planner read them once per clone, from the first node there, so further nodes of the same clone had no pins, edges, or bumps.
+- Schedule a stacked node after its parent when it does not contain the parent's tip. The pair gets a =restack= edge, next to the =restack:= line it already had.
+- Match a stacked node to its parent when only one of them spells the branch =refs/heads/NAME=.
+- Read =[records]= from every open node of the repository, so two heads that supersede the same record are a fork and exit 2.
+- Order a =wrap-file= consumer after every head of its upstream that is to land, not only the first node there.
+- Commit the =Cargo.lock= that =cargo update= changed when the head tracks one. The change stayed in the clone and could reach the next node's commit.
+- Leave out edges between two nodes of one repository when a manifest in it follows the repository's own trunk.
+
 * 0.7.0 (2026-12-24)
 
 ** Added

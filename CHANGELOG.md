@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `kitline --workspace` lists the pins of every node, also when several
+  nodes share one clone.
+- A stacked node that does not contain its parent's tip is scheduled in a
+  later wave than its parent.
+- Records and `wrap-file` pins are read against every node of a
+  repository, and a bump commits the `Cargo.lock` it changed.
+
 ## 0.7.0 - 2026-12-24
 
 ### Added

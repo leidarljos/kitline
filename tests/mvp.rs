@@ -3836,3 +3836,316 @@ open_pr = false
     has(&observe.report, &format!("head sha: {tip}"));
     not_has(&observe.script, "git push");
 }
+
+fn node(id: &str, repo: &str, base: &str, branch: &str) -> String {
+    format!(
+        "[[node]]\nid = \"{id}\"\nrepo = \"{repo}\"\npath = \"{repo}\"\nbase = \"{base}\"\nbranch = \"{branch}\"\n\n"
+    )
+}
+
+/// `develop` pins `old`, and one topic branch per name pins the rev beside it.
+fn pin_heads(dir: &Path, old: &str, heads: &[(&str, &str)]) {
+    let manifest = |sha: &str| {
+        cargo_pkg(
+            "app",
+            &format!(
+                "[dependencies]\nlinkcell = {{ git = \"https://github.com/lode-org/linkcell\", rev = \"{sha}\" }}\nserde = \"=1.0.0\"\nouter = {{ git = \"https://github.com/example/outer\", rev = \"{}\" }}\n",
+                "ab".repeat(20)
+            ),
+        )
+    };
+    write_file(dir, "Cargo.toml", &manifest(old));
+    write_file(dir, "Cargo.lock", "version = 4\n");
+    commit_all(dir, "pins");
+    for (name, sha) in heads {
+        checkout(dir, "develop");
+        branch_new(dir, name);
+        write_file(dir, "Cargo.toml", &manifest(sha));
+        write_file(dir, &format!("{name}.txt"), name);
+        commit_all(dir, name);
+    }
+}
+
+#[test]
+fn every_node_of_one_clone_lists_its_pins() {
+    let root = tmp();
+    let link = init(&root, "linkcell");
+    let old = rev(&link, "HEAD");
+    branch_new(&link, "walk");
+    ahead(&link);
+    let walk = rev(&link, "HEAD");
+    checkout(&link, "develop");
+    branch_new(&link, "widths");
+    git(&link, &["commit", "--allow-empty", "-qm", "widths"]);
+    let widths = rev(&link, "HEAD");
+    let app = init(&root, "app");
+    pin_heads(&app, &old, &[("one", &walk), ("two", &widths)]);
+
+    let ws = [
+        node("walk", "linkcell", "develop", "walk"),
+        node("widths", "linkcell", "develop", "widths"),
+        node("one", "app", "develop", "one"),
+        node("two", "app", "develop", "two"),
+    ]
+    .concat();
+    let out = plan(&root, &ws, &[]);
+    assert_eq!(out.code, 0, "{}", out.report);
+    for (id, sha) in [("one", &walk), ("two", &widths)] {
+        let want = format!("spec: commit {sha} dep: linkcell");
+        assert!(
+            out.report
+                .lines()
+                .any(|l| l.starts_with(&format!("pin: {id} ")) && l.ends_with(&want)),
+            "{}",
+            out.report
+        );
+    }
+    has(&out.report, "edge: walk -> one cargo");
+    has(&out.report, "edge: widths -> two cargo");
+    not_has(&out.report, "edge: walk -> two");
+    has(&out.report, "wave 1: walk, widths\nwave 2: one, two\n");
+    assert_eq!(
+        out.report
+            .lines()
+            .filter(|l| *l == "pin unmatched: outer")
+            .count(),
+        1,
+        "{}",
+        out.report
+    );
+}
+
+#[test]
+fn bumps_in_one_clone_keep_each_lock_on_its_own_branch() {
+    let root = tmp();
+    let link = init(&root, "linkcell");
+    branch_new(&link, "walk");
+    ahead(&link);
+    let old = rev(&link, "HEAD");
+    git(&link, &["commit", "--allow-empty", "-qm", "tip"]);
+    let tip = rev(&link, "HEAD");
+    let app = init(&root, "app");
+    pin_heads(&app, &old, &[("one", &old), ("two", &old)]);
+    let bare = root.join("app.git");
+    bare_at(&app, &bare);
+    fs::write(
+        root.join("run.toml"),
+        "[[done]]\nid = \"walk\"\nlanded = true\n",
+    )
+    .unwrap();
+    let ws = [
+        node("walk", "linkcell", "develop", "walk"),
+        node("one", "app", "develop", "one"),
+        node("two", "app", "develop", "two"),
+    ]
+    .concat();
+    let out = plan(
+        &root,
+        &ws,
+        &["--run", root.join("run.toml").to_str().unwrap()],
+    );
+    assert_eq!(out.code, 0, "{}", out.report);
+
+    let bin = root.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    fs::write(
+        bin.join("cargo"),
+        "#!/bin/sh\ngit log -1 --format=%s >> Cargo.lock\n",
+    )
+    .unwrap();
+    mode_exec(&bin.join("cargo"));
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let ran = Command::new("sh")
+        .arg(&out.script_path)
+        .env("PATH", path)
+        .status()
+        .unwrap();
+    assert!(ran.success(), "{}", out.script);
+    for name in ["one", "two"] {
+        has(&git(&bare, &["show", &format!("{name}:Cargo.toml")]), &tip);
+        assert_eq!(
+            git(&bare, &["show", &format!("{name}:Cargo.lock")]),
+            format!("version = 4\n{name}")
+        );
+    }
+    assert_eq!(
+        git(&app, &["status", "--porcelain", "--untracked-files=no"]),
+        ""
+    );
+}
+
+#[test]
+fn heads_that_follow_their_own_trunk_do_not_wait_for_each_other() {
+    let root = tmp();
+    let app = init(&root, "app");
+    write_file(
+        &app,
+        "examples/use/Cargo.toml",
+        &cargo_pkg(
+            "use",
+            "[dependencies]\napp = { git = \"https://github.com/example/app\", branch = \"develop\" }\n",
+        ),
+    );
+    commit_all(&app, "example");
+    for name in ["one", "two"] {
+        checkout(&app, "develop");
+        branch_new(&app, name);
+        write_file(&app, name, name);
+        commit_all(&app, name);
+    }
+    let ws = [
+        node("one", "app", "develop", "one"),
+        node("two", "app", "develop", "two"),
+    ]
+    .concat();
+    let out = plan(&root, &ws, &[]);
+    assert_eq!(out.code, 0, "{}", out.report);
+    has(&out.report, "wave 1: one, two\n");
+}
+
+#[test]
+fn wrap_file_waits_for_every_node_of_its_upstream() {
+    let root = tmp();
+    let up = init(&root, "potentials");
+    for name in ["left", "right"] {
+        checkout(&up, "develop");
+        branch_new(&up, name);
+        write_file(&up, name, name);
+        commit_all(&up, name);
+    }
+    let cons = init(&root, "cpmdc");
+    write_file(
+        &cons,
+        "subprojects/potentials.wrap",
+        "[wrap-file]\nsource_url = https://github.com/lode-org/potentials\nsource_hash = abcdef\n",
+    );
+    commit_all(&cons, "wrap");
+    branch_new(&cons, "bump");
+    ahead(&cons);
+    let ws = [
+        "hash_command = \"true\"\n\n".to_string(),
+        node("left", "potentials", "develop", "left"),
+        node("right", "potentials", "develop", "right"),
+        node("cpmdc", "cpmdc", "develop", "bump"),
+    ]
+    .concat();
+    let out = plan(&root, &ws, &[]);
+    assert_eq!(out.code, 0, "{}", out.report);
+    has(&out.report, "edge: left -> cpmdc meson");
+    has(&out.report, "edge: right -> cpmdc meson");
+
+    // Nodes that will not land beside `left` do not hold the consumer back.
+    let left = node("left", "potentials", "develop", "left");
+    let right = node("right", "potentials", "develop", "right");
+    let cpmdc = node("cpmdc", "cpmdc", "develop", "bump");
+    fs::write(
+        root.join("run.toml"),
+        "[[done]]\nid = \"left\"\nlanded = true\n",
+    )
+    .unwrap();
+    for extra in ["land = false", "pr_state = \"closed\""] {
+        let held = format!("{}\n{extra}\n\n", right.trim_end());
+        let gate = "[[node]]\nid = \"release\"\nrepo = \"potentials\"\npath = \"potentials\"\ngate = \"tag\"\ntag = \"v9\"\n\n";
+        let out = plan(
+            &root,
+            &format!("hash_command = \"true\"\n\n{gate}{held}{left}{cpmdc}"),
+            &["--run", root.join("run.toml").to_str().unwrap()],
+        );
+        assert_eq!(out.code, 0, "{}", out.report);
+        has(&out.report, "edge: left -> cpmdc meson");
+        not_has(&out.report, "edge: right -> cpmdc");
+        not_has(&out.report, "edge: release -> cpmdc");
+        has(&out.script, "refs/heads/bump'");
+    }
+}
+
+#[test]
+fn records_fork_across_two_heads_of_one_clone() {
+    let root = tmp();
+    let repo = init(&root, "readcon");
+    for name in ["writer", "reframe"] {
+        checkout(&repo, "develop");
+        branch_new(&repo, name);
+        write_file(
+            &repo,
+            &format!("records/{name}.json"),
+            "{ \"supersedes\": \"referee\" }\n",
+        );
+        commit_all(&repo, name);
+    }
+    let records =
+        "[records]\nrepo = \"readcon\"\ndirectory = \"records\"\nfield = \"supersedes\"\n";
+    let writer = node("writer", "readcon", "develop", "writer");
+    let reframe = node("reframe", "readcon", "develop", "reframe");
+    let fork = plan(&root, &format!("{writer}{reframe}{records}"), &[]);
+    assert_eq!(fork.code, 2, "{}", fork.report);
+    has(
+        &fork.report,
+        "supersedes fork: records/reframe.json records/writer.json",
+    );
+
+    let closed = reframe.trim_end().to_string() + "\npr_state = \"closed\"\n\n";
+    let one = plan(&root, &format!("{writer}{closed}{records}"), &[]);
+    assert_eq!(one.code, 0, "{}", one.report);
+    has(&one.report, "record edge: referee -> writer");
+}
+
+#[test]
+fn child_behind_its_parent_lands_in_a_later_wave() {
+    let root = tmp();
+    let app = init(&root, "app");
+    branch_new(&app, "parent");
+    write_file(&app, "parent.txt", "1\n");
+    commit_all(&app, "parent");
+    branch_new(&app, "child");
+    write_file(&app, "child.txt", "1\n");
+    commit_all(&app, "child");
+    let head = rev(&app, "HEAD");
+    branch_new(&app, "grandchild");
+    write_file(&app, "grandchild.txt", "1\n");
+    commit_all(&app, "grandchild");
+    checkout(&app, "parent");
+    write_file(&app, "parent.txt", "2\n");
+    commit_all(&app, "parent moves");
+    let tip = rev(&app, "HEAD");
+
+    // Both spellings of the parent's branch name the same local head.
+    for base in ["parent", "refs/heads/parent"] {
+        let ws = [
+            node("child", "app", base, "child"),
+            node("grandchild", "app", "child", "grandchild"),
+            node("parent", "app", "develop", "parent"),
+        ]
+        .concat();
+        let out = plan(&root, &ws, &[]);
+        assert_eq!(out.code, 0, "{}", out.report);
+        has(&out.report, "behind: 1\nmerge-tree: clean\n");
+        has(&out.report, &format!("restack: child {head} {tip}\n"));
+        has(&out.report, "edge: parent -> child restack\n");
+        has(
+            &out.report,
+            "wave 1: parent\nwave 2: child\nwave 3: grandchild\n",
+        );
+        has(&out.report, "batch 1 unordered: parent\n");
+        not_has(&out.script, "refs/heads/child'");
+    }
+}
+
+#[test]
+fn child_already_inside_its_parent_makes_no_cycle() {
+    let root = tmp();
+    let app = init(&root, "app");
+    branch_new(&app, "child");
+    ahead(&app);
+    branch_new(&app, "parent");
+    git(&app, &["commit", "--allow-empty", "-qm", "parent"]);
+    let ws = [
+        node("child", "app", "parent", "child"),
+        node("parent", "app", "develop", "parent"),
+    ]
+    .concat();
+    let out = plan(&root, &ws, &[]);
+    assert_eq!(out.code, 0, "{}", out.report);
+    not_has(&out.report, "edge: parent -> child restack");
+    has(&out.report, "edge: child -> parent ancestry");
+}

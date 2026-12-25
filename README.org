@@ -75,6 +75,9 @@ branch without generating a push or pull-request command for that node.
 A tag check sits ahead of a pin bump.
 A registry publish check sits ahead of a pin bump.
 Pins come from =build.zig.zon=, Cargo manifests, meson wrap files, and the Cargo metadata keys the workspace lists.
+Every node lists the pins of its own head, also when several nodes share one clone.
+A node whose =base= is another node's branch lands in a later wave than that node.
+When it does not contain that branch's tip, the report adds a =restack:= line and a =restack= edge.
 A run file marks nodes that have already merged.
 =--tickets= is optional.
 The planner reads the local checkout. It does not call =git ls-remote=.
