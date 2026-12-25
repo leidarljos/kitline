@@ -2831,11 +2831,33 @@ fn block_lines(n: &Live, rewrites: &[Rewrite], ws: &Workspace) -> Vec<String> {
                 2,
                 format!("git checkout --detach {}", sh_quote(&n.head_sha)),
             );
+            // The commits made here get another hash in a second run, by their date or
+            // signature. The remote branch has them when it adds the same trees to the
+            // verified head.
+            let head = sh_quote(&n.head_sha);
+            let trees = |tip: &str| {
+                format!("\"$(git log --no-show-signature --topo-order --format=%T {head}..{tip})\"")
+            };
+            lines.push(format!(
+                "if git fetch -q --no-tags origin {} 2>/dev/null && git merge-base --is-ancestor {head} FETCH_HEAD && test {} = {}; then",
+                sh_quote(&branch_ref),
+                trees("HEAD"),
+                trees("FETCH_HEAD")
+            ));
+            lines.push(format!(
+                "printf '%s\\n' {}",
+                sh_quote(&format!(
+                    "kitline: origin has {} already",
+                    branch_name(&n.branch)
+                ))
+            ));
+            lines.push("else".into());
             lines.push(format!(
                 "spec=$(printf '%s:%s' \"$(git rev-parse --verify HEAD)\" {})",
                 sh_quote(&branch_ref)
             ));
             lines.push("git push origin \"$spec\"".into());
+            lines.push("fi".into());
         } else {
             lines.push(format!(
                 "git push origin {}",

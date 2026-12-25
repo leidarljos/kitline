@@ -3788,6 +3788,100 @@ esac
 }
 
 #[test]
+fn second_run_goes_on_from_the_pushed_commit() {
+    let root = tmp();
+    let link = init(&root, "link");
+    write_file(&link, "lib.rs", "pub fn x() {}\n");
+    commit_all(&link, "lib");
+    let (old, new) = same_tree(&link);
+    branch_new(&link, "main");
+    bare_at(&link, &root.join("link.git"));
+    let app = init(&root, "app");
+    let wrap = "subprojects/link.wrap";
+    write_file(
+        &app,
+        wrap,
+        &format!("[wrap-git]\nurl = https://github.com/lode-org/link.git\nrevision = {old}\n"),
+    );
+    commit_all(&app, "wrap");
+    let bare = root.join("app.git");
+    bare_at(&app, &bare);
+    branch_new(&app, "bump");
+    write_file(&app, "bump.txt", "1\n");
+    commit_all(&app, "work");
+    let head = rev(&app, "HEAD");
+    checkout(&app, "develop");
+    write_file(&app, "base.txt", "1\n");
+    commit_all(&app, "base");
+    let calls = root.join("calls");
+    let bin = root.join("bin");
+    write_file(
+        &bin,
+        "gh",
+        "#!/bin/sh\necho \"$2\" >> \"$CALLS\"\n[ -z \"$FAIL\" ] || exit 1\n[ \"$2\" != list ] || echo '[]'\n",
+    );
+    mode_exec(&bin.join("gh"));
+    // The date gives the commits of each run their own hash.
+    let run = |script: &Path, day: u32, fail: &str| {
+        let _ = fs::remove_file(&calls);
+        let ok = Command::new("sh")
+            .arg(script)
+            .env(
+                "PATH",
+                format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+            )
+            .env("CALLS", &calls)
+            .env("FAIL", fail)
+            .env("GIT_COMMITTER_DATE", format!("2026-01-{day:02}T00:00:00Z"))
+            .status()
+            .unwrap()
+            .success();
+        (ok, fs::read_to_string(&calls).unwrap_or_default())
+    };
+    for sync in ["", "sync = \"no-ff\"\n"] {
+        let ws = format!(
+            "{}{}\nopen_pr = true\n{sync}",
+            node("link", "link", "develop", "main"),
+            node("app", "app", "develop", "bump").trim_end()
+        );
+        let first = plan(&root, &ws, &[]);
+        assert_eq!(first.code, 0, "{}", first.report);
+        assert_eq!(run(&first.script_path, 1, "1"), (false, "list\n".into()));
+        let pushed = git(&bare, &["rev-parse", "bump"]);
+        assert_ne!(pushed, head);
+        has(
+            &git(&bare, &["show", &format!("bump:{wrap}")]),
+            &format!("revision = {new}"),
+        );
+
+        let done = (true, "list\ncreate\n".to_string());
+        assert_eq!(run(&first.script_path, 2, ""), done, "{}", first.script);
+        assert_eq!(git(&bare, &["rev-parse", "bump"]), pushed);
+        let again = plan(&root, &ws, &[]);
+        assert_eq!(again.code, 0, "{}", again.report);
+        assert_eq!(run(&again.script_path, 3, ""), done, "{}", again.script);
+        assert_eq!(git(&bare, &["rev-parse", "bump"]), pushed);
+
+        // A branch that is behind still gets the push.
+        git(&bare, &["update-ref", "refs/heads/bump", &head]);
+        assert_eq!(run(&again.script_path, 4, ""), done, "{}", again.script);
+        assert_ne!(git(&bare, &["rev-parse", "bump"]), head);
+
+        // A commit of someone else on the branch is neither lost nor skipped over.
+        checkout(&app, "develop");
+        let tree = git(&app, &["rev-parse", "develop^{tree}"]);
+        let other = git(&app, &["commit-tree", &tree, "-p", &head, "-m", "other"]);
+        git(
+            &app,
+            &["push", "-qf", "origin", &format!("{other}:refs/heads/bump")],
+        );
+        assert_eq!(run(&again.script_path, 5, ""), (false, String::new()));
+        assert_eq!(git(&bare, &["rev-parse", "bump"]), other);
+        git(&bare, &["update-ref", "-d", "refs/heads/bump"]);
+    }
+}
+
+#[test]
 fn push_uses_the_verified_branch_object() {
     let root = tmp();
     let repo = init(&root, "box");
