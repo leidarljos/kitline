@@ -1083,6 +1083,15 @@ fn runner_takes_a_clone_for_each_sibling() {
         ])
     };
     assert_code(&verify(), 0, "sibling verify");
+    for (dir, request) in [(t.scratch.path(), "req"), (req.as_path(), ".")] {
+        let relative = Command::new(env!("CARGO_BIN_EXE_kitline"))
+            .current_dir(dir)
+            .args(["report", "verify", out.to_str().unwrap()])
+            .args(["--request", request])
+            .output()
+            .unwrap();
+        assert_code(&relative, 0, &format!("verify --request {request}"));
+    }
     let (_, _) = commit_file(&t.repo, "more.txt", "more\n", "chore: more");
     git(
         &t.repo,

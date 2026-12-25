@@ -2178,10 +2178,13 @@ fn create_bundle(repo_dir: &Path, sha: &str, base: &str, out_file: &Path) -> Res
 /// The commit that a bundle carries as `HEAD`. Works without the commits that
 /// the bundle builds on.
 fn bundle_head(bundle: &Path) -> Result<String, String> {
-    let dir = bundle.parent().unwrap_or(Path::new("."));
+    // git runs in the directory of the bundle, where a relative path is wrong.
+    let path =
+        std::path::absolute(bundle).map_err(|e| format!("bundle {}: {e}", bundle.display()))?;
+    let dir = path.parent().unwrap_or(Path::new("/"));
     let out = gitutil::git(
         dir,
-        &["bundle", "list-heads", &bundle.to_string_lossy(), "HEAD"],
+        &["bundle", "list-heads", &path.to_string_lossy(), "HEAD"],
     );
     out.stdout
         .split_whitespace()
