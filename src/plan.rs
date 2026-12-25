@@ -1457,10 +1457,17 @@ fn match_pin(
             let gid = lives[g].id.clone();
             let cid = lives[consumer_idx].id.clone();
             add_edge(edges, &gid, &cid, "tag");
-            if lives[g].done && pin.family != "vendored" {
+            // The manifest already names the tag. Only what is computed from its
+            // commit has to follow.
+            let kind = match pin.family.as_str() {
+                "cargo" => "cargo-tag",
+                "zig" => "zig",
+                _ => "",
+            };
+            if lives[g].done && !kind.is_empty() {
                 rewrites.push(Rewrite {
                     consumer: cid,
-                    kind: "zig".into(),
+                    kind: kind.into(),
                     dep: pin.dep.clone(),
                     old: String::new(),
                     new_sha: String::new(),
@@ -1663,16 +1670,7 @@ fn match_pin(
     if !check_companions(lives, consumer_idx, &full) {
         return;
     }
-    let mut extra = companion_paths(lives, consumer_idx, &full);
-    if let Some(text) = gitutil::show_text(
-        &lives[consumer_idx].dir,
-        &lives[consumer_idx].head_sha,
-        "Cargo.lock",
-    ) {
-        if text.contains(&full) {
-            extra.push("Cargo.lock".into());
-        }
-    }
+    let extra = companion_paths(lives, consumer_idx, &full);
     let mut recipes = Vec::new();
     if !pin.diff_files.is_empty() {
         let head = lives[consumer_idx].head_sha.clone();
@@ -2503,28 +2501,66 @@ fn detect_cross_conflicts(lives: &[Live], waves: &[ScheduleWave]) -> Vec<Conflic
     conflicts
 }
 
-/// Turn each `branch = "NAME"` of a manifest into the landed `rev`, one commit a
-/// dependency, each written on top of the ones before it.
-fn branch_bumps(lines: &mut Vec<String>, n: &Live, rewrites: &[Rewrite]) -> bool {
-    let mut files: BTreeMap<&str, Vec<&Rewrite>> = BTreeMap::new();
+/// A change of a manifest that a tracked `Cargo.lock` has to follow.
+#[derive(Default)]
+struct Edit {
+    lines: Vec<String>,
+    paths: Vec<String>,
+    message: String,
+    lock: Option<String>,
+}
+
+/// The `Cargo.lock` that cargo uses for `file`: the nearest one at or above it.
+fn lock_of(files: &[String], file: &str) -> Option<String> {
+    let mut dir = file;
+    while let Some((above, _)) = dir.rsplit_once('/') {
+        let lock = format!("{above}/Cargo.lock");
+        if files.contains(&lock) {
+            return Some(lock);
+        }
+        dir = above;
+    }
+    files.iter().find(|f| *f == "Cargo.lock").cloned()
+}
+
+fn cargo_update(what: &str, lock: Option<&str>) -> String {
+    match lock.and_then(|l| l.strip_suffix("/Cargo.lock")) {
+        Some(dir) => format!(
+            "cargo update {what} --manifest-path {}",
+            sh_quote(&format!("{dir}/Cargo.toml"))
+        ),
+        None => format!("cargo update {what}"),
+    }
+}
+
+/// Commit the edits in order. The last edit of each lock brings the lock along:
+/// between two bumps the manifests can disagree, and cargo would find no lock.
+fn commit_edits(lines: &mut Vec<String>, edits: Vec<Edit>) -> bool {
+    let locks: Vec<Option<String>> = edits.iter().map(|e| e.lock.clone()).collect();
+    let mut moved = false;
+    for (i, mut edit) in edits.into_iter().enumerate() {
+        lines.append(&mut edit.lines);
+        if let Some(lock) = edit.lock.filter(|_| !locks[i + 1..].contains(&locks[i])) {
+            lines.push(cargo_update("--workspace", Some(&lock)));
+            edit.paths.push(lock);
+        }
+        moved |= sh_commit(lines, &edit.paths, &edit.message);
+    }
+    moved
+}
+
+/// Turn each `branch = "NAME"` of a manifest into the landed `rev`, one edit a
+/// dependency, each written on top of the ones before it. `from` is the tree that
+/// the script has checked out by then.
+fn branch_bumps(n: &Live, from: &str, files: &[String], rewrites: &[Rewrite]) -> Vec<Edit> {
+    let mut manifests: BTreeMap<&str, Vec<&Rewrite>> = BTreeMap::new();
     for rw in rewrites {
         if rw.consumer == n.id && rw.kind == "branch-sha" {
-            files.entry(&rw.file).or_default().push(rw);
+            manifests.entry(&rw.file).or_default().push(rw);
         }
     }
-    if files.is_empty() {
-        return false;
-    }
-    // After a sync the file holds the changes of the base too.
-    let mut from = n.head_sha.clone();
-    if n.sync == "no-ff" && !n.base_ref.is_empty() {
-        let (clean, tree, _) = gitutil::merge_tree(&n.dir, &n.head_sha, &n.base_ref);
-        if clean && !tree.is_empty() {
-            from = tree;
-        }
-    }
-    let mut moved = false;
-    for (file, bumps) in files {
+    let mut edits = Vec::new();
+    for (file, bumps) in manifests {
         let shown = gitutil::git(&n.dir, &["show", &format!("{from}:{file}")]);
         if shown.status != 0 {
             continue;
@@ -2549,15 +2585,19 @@ fn branch_bumps(lines: &mut Vec<String>, n: &Live, rewrites: &[Rewrite]) -> bool
             for at in places {
                 text.replace_range(at, &format!("rev = \"{}\"", rw.new_sha));
             }
-            lines.push(format!(
-                "printf '%s' {} > {}",
-                sh_quote(&text),
-                sh_quote(file)
-            ));
-            moved |= sh_commit(lines, &[file.to_string()], &format!("bump {}", rw.dep));
+            edits.push(Edit {
+                lines: vec![format!(
+                    "printf '%s' {} > {}",
+                    sh_quote(&text),
+                    sh_quote(file)
+                )],
+                paths: vec![file.to_string()],
+                message: format!("bump {}", rw.dep),
+                lock: lock_of(files, file),
+            });
         }
     }
-    moved
+    edits
 }
 
 fn block_lines(n: &Live, rewrites: &[Rewrite], ws: &Workspace) -> Vec<String> {
@@ -2576,43 +2616,81 @@ fn block_lines(n: &Live, rewrites: &[Rewrite], ws: &Workspace) -> Vec<String> {
         ));
         return lines;
     }
-    // Another node of this clone is checked out next, so an updated lock has
-    // to be in this node's commit.
-    let lock = "Cargo.lock".to_string();
-    let has_lock = gitutil::show_text(&n.dir, &n.head_sha, &lock).is_some();
+    let mut from = n.head_sha.clone();
     let mut moved = false;
     if n.sync == "no-ff" && !n.base_ref.is_empty() {
         lines.push(format!("git merge --no-ff {}", sh_quote(&n.base_ref)));
         moved = true;
+        // The files then hold the changes of the base too.
+        let (clean, tree, _) = gitutil::merge_tree(&n.dir, &n.head_sha, &n.base_ref);
+        if clean && !tree.is_empty() {
+            from = tree;
+        }
     }
+    let mine = || rewrites.iter().filter(|r| r.consumer == n.id);
+    let files = if mine().next().is_some() {
+        gitutil::list_files(&n.dir, &from)
+    } else {
+        Vec::new()
+    };
     // These write whole files, so they go before the bumps that edit in place.
-    moved |= branch_bumps(&mut lines, n, rewrites);
-    for rw in rewrites.iter().filter(|r| r.consumer == n.id) {
+    let mut edits = branch_bumps(n, &from, &files, rewrites);
+    for rw in mine() {
+        let lock = lock_of(&files, &rw.file);
+        let message = format!("bump {}", rw.dep);
         match rw.kind.as_str() {
-            "cargo" => {
-                lines.push(format!("cargo update -p {}", sh_quote(&rw.dep)));
-                let mut paths = vec![rw.file.clone()];
-                paths.extend(rw.extra.clone());
-                if !rw.old.is_empty() && !rw.new_sha.is_empty() {
-                    let expr = format!("s/{}/{}/g", rw.old, rw.new_sha);
-                    for p in &paths {
-                        sh_replace(&mut lines, &expr, p);
-                    }
+            "cargo" if !rw.old.is_empty() && !rw.new_sha.is_empty() => {
+                let mut edit = Edit {
+                    message,
+                    ..Edit::default()
+                };
+                if lock.is_none() {
+                    edit.lines
+                        .push(cargo_update(&format!("-p {}", sh_quote(&rw.dep)), None));
                 }
-                if has_lock && !paths.contains(&lock) {
-                    paths.push(lock.clone());
+                edit.paths.push(rw.file.clone());
+                edit.paths.extend(rw.extra.clone());
+                let expr = format!("s/{}/{}/g", rw.old, rw.new_sha);
+                for p in &edit.paths {
+                    sh_replace(&mut edit.lines, &expr, p);
                 }
-                moved |= sh_commit(&mut lines, &paths, &format!("bump {}", rw.dep));
+                edit.lock = lock;
+                edits.push(edit);
             }
-            "cargo-ver" => {
-                lines.push(format!("cargo update -p {}", sh_quote(&rw.dep)));
-                if has_lock {
-                    moved |= sh_commit(
-                        &mut lines,
-                        std::slice::from_ref(&lock),
-                        &format!("bump {}", rw.dep),
-                    );
+            "cargo-tag" => edits.push(Edit {
+                message,
+                lock,
+                ..Edit::default()
+            }),
+            "drop-table" => edits.push(Edit {
+                lines: vec![
+                    "awk 'BEGIN { skip = 0 } /^\\[patch\\.crates-io\\]/ { skip = 1; next } /^\\[/ { skip = 0 } skip == 0 { print }' Cargo.toml > Cargo.toml.new"
+                        .into(),
+                    "mv Cargo.toml.new Cargo.toml".into(),
+                ],
+                paths: vec!["Cargo.toml".into()],
+                message: "drop patch".into(),
+                lock,
+            }),
+            _ => {}
+        }
+    }
+    moved |= commit_edits(&mut lines, edits);
+    for rw in mine() {
+        match rw.kind.as_str() {
+            // Another node of this clone is checked out next, so an updated lock
+            // has to be in this node's commit.
+            "cargo" | "cargo-ver" if rw.old.is_empty() || rw.new_sha.is_empty() => {
+                let lock = lock_of(&files, &rw.file);
+                let what = format!("-p {}", sh_quote(&rw.dep));
+                lines.push(cargo_update(&what, lock.as_deref()));
+                let mut paths = Vec::new();
+                if rw.kind == "cargo" {
+                    paths.push(rw.file.clone());
+                    paths.extend(rw.extra.clone());
                 }
+                paths.extend(lock);
+                moved |= sh_commit(&mut lines, &paths, &format!("bump {}", rw.dep));
             }
             "zig" => {
                 let url = if rw.url.is_empty() {
@@ -2660,16 +2738,6 @@ fn block_lines(n: &Live, rewrites: &[Rewrite], ws: &Workspace) -> Vec<String> {
                     paths.push(recipe.clone());
                 }
                 moved |= sh_commit(&mut lines, &paths, &format!("bump {}", rw.dep));
-            }
-            "drop-table" => {
-                lines.push(
-                    "awk 'BEGIN { skip = 0 } /^\\[patch\\.crates-io\\]/ { skip = 1; next } /^\\[/ { skip = 0 } skip == 0 { print }' Cargo.toml > Cargo.toml.new"
-                        .into(),
-                );
-                lines.push("mv Cargo.toml.new Cargo.toml".into());
-                lines.push("git add -- Cargo.toml".into());
-                lines.push("git commit -m 'drop patch'".into());
-                moved = true;
             }
             "meta" => {
                 let expr = format!("s/{}/{}/g", rw.old, rw.new_sha);
