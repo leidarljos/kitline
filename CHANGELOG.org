@@ -6,6 +6,7 @@
 ** Fixed
 
 - =kitline restack= works behind a git guard that refuses another =core.hooksPath=. With =KITLINE_GIT_CONFIG=operator= it leaves the hooks path alone, so the hooks in effect run during the replay and the =--update-ref= move. Up to 0.7.1 restack ran no hook in any mode, and it still runs none without the operator mode. When a hook changes a commit's =Kitline-Change= line or author, the run stops and no ref moves. Without the operator mode, the error names the variable when the guard refuses.
+- =kitline restack= writes the =Kitline-Change= line into a new commit whose change id was only in the =change-id= header, as jj writes it. git drops that header, so the id was lost without a word.
 
 * 0.7.1 (2026-12-25)
 

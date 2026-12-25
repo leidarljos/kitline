@@ -42,8 +42,15 @@ struct Prepared {
     repo: PathBuf,
     onto: String,
     commits: Vec<String>,
-    changes: Vec<String>,
+    changes: Vec<Change>,
     update: Option<(String, String)>,
+}
+
+struct Change {
+    id: String,
+    /// Writes the `Kitline-Change` line when only the `change-id` header has
+    /// the id, because git drops that header in the replay.
+    editor: Option<String>,
 }
 
 struct Row {
@@ -287,7 +294,7 @@ fn load_changes(
     repo: &Path,
     commits: &[String],
     allow_unstamped: bool,
-) -> Result<Vec<String>, String> {
+) -> Result<Vec<Change>, String> {
     let batch =
         kitline_core::cat_file_batch(repo, commits).map_err(|err| format!("restack: {err}"))?;
     if batch.len() != commits.len() {
@@ -303,13 +310,49 @@ fn load_changes(
         }
         let text = String::from_utf8_lossy(&bytes);
         match kitline_core::read_commit(&text) {
-            Ok(Some(id)) => ids.push(id.to_string()),
-            Ok(None) if allow_unstamped => ids.push("-".to_string()),
+            Ok(Some(id)) => {
+                let id = id.to_string();
+                let editor =
+                    line_editor(&text, &id).map_err(|err| format!("restack: {sha}: {err}"))?;
+                ids.push(Change { id, editor });
+            }
+            Ok(None) if allow_unstamped => ids.push(Change {
+                id: "-".to_string(),
+                editor: None,
+            }),
             Ok(None) => return Err(format!("restack: {sha} has no Kitline-Change")),
             Err(err) => return Err(format!("restack: {sha}: {err}")),
         }
     }
     Ok(ids)
+}
+
+fn line_editor(object: &str, id: &str) -> Result<Option<String>, String> {
+    let Some((headers, message)) = object.split_once("\n\n") else {
+        return Ok(None);
+    };
+    if !headers.lines().any(|line| line.starts_with("change-id ")) {
+        return Ok(None);
+    }
+    if kitline_core::read(message)
+        .map_err(|err| err.to_string())?
+        .is_some()
+    {
+        return Ok(None);
+    }
+    let git = gitenv::git_program();
+    let git = git.to_str().ok_or("the git program is not utf-8")?;
+    // Without a final newline the new line would join the last paragraph.
+    let end = if message.ends_with('\n') {
+        ""
+    } else {
+        "echo >> \"$1\"; "
+    };
+    Ok(Some(format!(
+        "f() {{ {end}{} -c trailer.separators=: interpret-trailers --in-place \
+         --where end --if-exists doNothing --if-missing add --trailer 'Kitline-Change: {id}' \"$1\"; }}; f",
+        crate::emit::sh_quote(git)
+    )))
 }
 
 fn replay_series(prep: &Prepared, session: &TempWt) -> Result<Outcome, String> {
@@ -318,7 +361,7 @@ fn replay_series(prep: &Prepared, session: &TempWt) -> Result<Outcome, String> {
         match replay_one(session, sha, change) {
             Ok(new_sha) => {
                 rows.push(Row {
-                    change: change.clone(),
+                    change: change.id.clone(),
                     old: sha.clone(),
                     new_sha,
                     status: "replayed",
@@ -326,7 +369,7 @@ fn replay_series(prep: &Prepared, session: &TempWt) -> Result<Outcome, String> {
             }
             Err(PickError::Conflict(paths)) => {
                 rows.push(Row {
-                    change: change.clone(),
+                    change: change.id.clone(),
                     old: sha.clone(),
                     new_sha: "-".to_string(),
                     status: "conflict",
@@ -334,7 +377,7 @@ fn replay_series(prep: &Prepared, session: &TempWt) -> Result<Outcome, String> {
                 classify_rows(&prep.repo, &mut rows)?;
                 return Ok(Outcome::Conflict {
                     rows,
-                    change: change.clone(),
+                    change: change.id.clone(),
                     old: sha.clone(),
                     paths,
                 });
@@ -356,23 +399,38 @@ fn replay_series(prep: &Prepared, session: &TempWt) -> Result<Outcome, String> {
     Ok(Outcome::Done { rows, tip })
 }
 
-fn replay_one(session: &TempWt, sha: &str, change: &str) -> Result<String, PickError> {
+fn replay_one(session: &TempWt, sha: &str, change: &Change) -> Result<String, PickError> {
+    let mut args = Vec::new();
+    let editor = change
+        .editor
+        .as_ref()
+        .map(|editor| format!("core.editor={editor}"));
+    if let Some(editor) = &editor {
+        // With an editor git would add its own comments and strip `#` lines.
+        for config in [editor, "commit.cleanup=verbatim", "commit.status=false"] {
+            args.extend(["-c", config]);
+        }
+    }
+    args.push("cherry-pick");
+    if editor.is_some() {
+        args.push("--edit");
+    }
+    args.extend([
+        "--allow-empty",
+        "--keep-redundant-commits",
+        "--end-of-options",
+        sha,
+    ]);
     let out = git_replay(
         &session.wt,
         &session.hooks,
         session.committer.as_ref(),
-        &[
-            "cherry-pick",
-            "--allow-empty",
-            "--keep-redundant-commits",
-            "--end-of-options",
-            sha,
-        ],
+        &args,
     );
     if out.status == 0 {
         let new = head_of(&session.wt).map_err(PickError::Failed)?;
-        if !hooks_are_off() {
-            check_kept(&session.repo, sha, &new, change).map_err(PickError::Failed)?;
+        if !hooks_are_off() || change.editor.is_some() {
+            check_kept(&session.repo, sha, &new, &change.id).map_err(PickError::Failed)?;
         }
         return Ok(new);
     }
@@ -387,14 +445,17 @@ fn replay_one(session: &TempWt, sha: &str, change: &str) -> Result<String, PickE
 /// A hook can rewrite the message, or the whole commit from `post-commit`.
 fn check_kept(repo: &Path, old: &str, new: &str, change: &str) -> Result<(), String> {
     if change != "-" {
-        let now = load_changes(repo, &[new.to_string()], true)?.remove(0);
-        // git drops a `change-id` header in the replay, so only a trailer can be
-        // missing because of a hook.
-        if now != change && (now != "-" || has_trailer(repo, old)?) {
-            return Err(if now == "-" {
-                format!("a hook removed Kitline-Change {change}")
+        let now = load_changes(repo, &[new.to_string()], true)?.remove(0).id;
+        if now != change {
+            let who = if hooks_are_off() {
+                "the replay"
             } else {
-                format!("a hook changed Kitline-Change {change} to {now}")
+                "a hook"
+            };
+            return Err(if now == "-" {
+                format!("{who} removed Kitline-Change {change}")
+            } else {
+                format!("{who} changed Kitline-Change {change} to {now}")
             });
         }
     }
@@ -405,19 +466,7 @@ fn check_kept(repo: &Path, old: &str, new: &str, change: &str) -> Result<(), Str
     Ok(())
 }
 
-fn has_trailer(repo: &Path, sha: &str) -> Result<bool, String> {
-    let message = log_format(repo, sha, "%B")?;
-    kitline_core::read(&message)
-        .map(|id| id.is_some())
-        .map_err(|err| err.to_string())
-}
-
 fn author_of(repo: &Path, sha: &str) -> Result<String, String> {
-    log_format(repo, sha, "%an <%ae> %ad")
-}
-
-fn log_format(repo: &Path, sha: &str, format: &str) -> Result<String, String> {
-    let format = format!("--format={format}");
     let out = gitutil::git(
         repo,
         &[
@@ -425,7 +474,7 @@ fn log_format(repo: &Path, sha: &str, format: &str) -> Result<String, String> {
             "-1",
             "--encoding=UTF-8",
             "--date=raw",
-            &format,
+            "--format=%an <%ae> %ad",
             "--end-of-options",
             sha,
         ],
@@ -758,10 +807,15 @@ fn hooks_config(hooks: &Path) -> Result<String, String> {
 }
 
 fn replay_label<'a>(args: &'a [&'a str]) -> &'a str {
-    args.iter()
-        .copied()
-        .find(|arg| !arg.starts_with('-'))
-        .unwrap_or("git")
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if *arg == "-c" {
+            args.next();
+        } else if !arg.starts_with('-') {
+            return arg;
+        }
+    }
+    "git"
 }
 
 fn git_failed(err: String) -> gitutil::GitOut {
