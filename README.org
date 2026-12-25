@@ -161,6 +161,7 @@ are eliminated.
 =kitline restack BASE..TIP --onto NEW [--repo DIR] [--update-ref REF] [--allow-unstamped]=
 replays each commit of the range onto the new base, oldest first.
 Each commit keeps its message and its Kitline-Change line.
+A commit whose change id is only in the =change-id= header, as jj writes it, gets the Kitline-Change line, because git drops that header.
 The replay and the =--update-ref= move run no hook, because git gets an empty =core.hooksPath=.
 A guard in front of git can refuse that. Then the run stops and names the variable =KITLINE_GIT_CONFIG=.
 With =KITLINE_GIT_CONFIG=operator= the hooks path stays as it is, and the hooks in effect run, which can be the repository's own.

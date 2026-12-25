@@ -27,6 +27,9 @@
   changes a commit's `Kitline-Change` line or author. In the default
   mode restack still runs no hook, and the error names the variable
   when the guard refuses.
+- `kitline restack` writes the `Kitline-Change` line into a new commit
+  whose change id was only in the `change-id` header, as jj writes it.
+  git drops that header, so the id was lost without a word.
 
 ## 0.7.1 - 2026-12-25
 
