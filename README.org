@@ -85,6 +85,7 @@ The script does not change these files, because the copied files have to move wi
 Every node lists the pins of its own head, also when several nodes share one clone.
 A node whose =base= is another node's branch lands in a later wave than that node.
 When it does not contain that branch's tip, the report adds a =restack:= line and a =restack= edge.
+A =base= written as a remote-tracking ref, such as =refs/remotes/origin/parent=, means the commit of that ref, so it adds no =restack= edge to the node of the local =parent=.
 A node that waits for a closed, refused, held, or superseded node, or for a crate that is not published, is in no wave. The report adds a =waits for:= line to it.
 A =Depends-on:= line in a commit message orders the node after each node whose whole id it names.
 A run file marks nodes that have already merged.

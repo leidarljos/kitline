@@ -4923,3 +4923,51 @@ fn a_branch_pin_matches_every_spelling_of_the_branch() {
     let got = report("app", "refs/remotes/origin/develop", "develop");
     has(&got, "edge: grid -> app cargo\n");
 }
+
+#[test]
+fn gh_gets_the_branch_name_of_the_base() {
+    let root = tmp();
+    let app = init(&root, "app");
+    branch_new(&app, "parent");
+    ahead(&app);
+    let tip = rev(&app, "HEAD");
+    git(&app, &["update-ref", "refs/remotes/origin/parent", &tip]);
+    branch_new(&app, "child");
+    write_file(&app, "child.txt", "1\n");
+    commit_all(&app, "child");
+    // The remote parent is a commit of its own, whatever the local one is at.
+    checkout(&app, "parent");
+    write_file(&app, "parent.txt", "1\n");
+    commit_all(&app, "more");
+    let parent = node("parent", "app", "develop", "parent");
+    for base in [
+        "parent",
+        "refs/heads/parent",
+        "refs/remotes/origin/parent",
+        "origin/parent",
+    ] {
+        let child = node("child", "app", base, "child");
+        let alone = plan(
+            &root,
+            &format!("{}\nopen_pr = true\n", child.trim_end()),
+            &[],
+        );
+        assert_eq!(alone.code, 0, "{}", alone.report);
+        has(
+            &alone.script,
+            "gh pr list --head 'child' --base 'parent' --state all",
+        );
+        has(
+            &alone.script,
+            "gh pr create --head 'child' --base 'parent' --title 'child'\n",
+        );
+        let both = plan(&root, &format!("{parent}{child}"), &[]);
+        assert_eq!(both.code, 0, "{}", both.report);
+        assert_eq!(
+            both.report.contains("edge: parent -> child restack\n"),
+            !base.contains("origin/"),
+            "{}",
+            both.report
+        );
+    }
+}

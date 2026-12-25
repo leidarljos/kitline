@@ -2817,7 +2817,7 @@ fn block_lines(n: &Live, rewrites: &[Rewrite], ws: &Workspace) -> Vec<String> {
     }
     if n.open_pr && n.pr.is_none() {
         let head = sh_quote(branch_name(&n.branch));
-        let base = sh_quote(&n.base_ref);
+        let base = sh_quote(base_name(&n.base_ref));
         lines.push(format!(
             "prs=$(gh pr list --head {head} --base {base} --state all --json number) || exit 1"
         ));

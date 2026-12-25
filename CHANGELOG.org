@@ -9,6 +9,7 @@
 - Schedule a stacked node after its parent when it does not contain the parent's tip. The pair gets a =restack= edge, next to the =restack:= line it already had.
 - Match a stacked node to its parent when only one of them spells the branch =refs/heads/NAME=.
 - Match a branch pin to the node that lands on that branch when the node writes its =base= as =refs/heads/NAME=, =refs/remotes/REMOTE/NAME=, or =origin/NAME=, or its =branch= as =refs/heads/NAME=. The pair had no edge and could share a wave.
+- Give =gh pr list= and =gh pr create= the branch name of a =base= that is written as a ref. They got the whole ref.
 - Read =[records]= from every open node of the repository, so two heads that supersede the same record are a fork and exit 2.
 - Order a =wrap-file= consumer after every head of its upstream that is to land, not only the first node there.
 - Commit the =Cargo.lock= that =cargo update= changed when the head tracks one. The change stayed in the clone and could reach the next node's commit.
