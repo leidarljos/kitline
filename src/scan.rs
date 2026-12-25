@@ -20,7 +20,8 @@ pub struct Pin {
     pub root: bool,
     pub raw_hash: String,
     pub path_dep: bool,
-    /// Bytes of the `branch = "NAME"` entry of a Cargo branch pin.
+    /// Bytes of the `branch = "NAME"` entry of a Cargo branch pin. A Cargo pin of
+    /// the default branch has none.
     pub span: Option<Range<usize>>,
 }
 
@@ -202,6 +203,10 @@ fn scan_cargo(text: &str, file: &str, root: bool, metadata_rev: &[String], out: 
     }
 }
 
+/// The spec of a git dependency without `rev`, `branch`, or `tag`. Only a clone of
+/// the repository says which branch that is.
+pub const DEFAULT_BRANCH: &str = "branch HEAD";
+
 const DEPENDENCIES: [&str; 3] = ["dependencies", "dev-dependencies", "build-dependencies"];
 
 fn subtable<'a, 'b>(table: &'a DeTable<'b>, key: &str) -> Option<&'a DeTable<'b>> {
@@ -239,7 +244,7 @@ fn push_dep(
         DeValue::Table(table) => {
             let version = field(table, "version");
             pin.version = version.as_ref().map_or("", |v| v.0).to_string();
-            if let Some((git, _)) = field(table, "git") {
+            if let Some((git, at)) = field(table, "git") {
                 if let Some((rev, at)) = field(table, "rev") {
                     pin.line = line_at(text, at.start);
                     pin.spec = format!("commit {rev}");
@@ -264,6 +269,11 @@ fn push_dep(
                     out.push(pin);
                     return;
                 }
+                pin.line = line_at(text, at.start);
+                pin.spec = DEFAULT_BRANCH.into();
+                pin.url = git.to_string();
+                out.push(pin);
+                return;
             } else if let Some(path) = table.get("path") {
                 pin.line = line_at(text, path.span().start);
                 pin.spec = "path".into();

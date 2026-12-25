@@ -309,7 +309,12 @@ fn build(cli: &Cli) -> Result<Report, String> {
         let private = lives[i].private;
         let mut pin_notes = Vec::new();
         let mut pin_reasons = Vec::new();
-        for pin in found {
+        for mut pin in found {
+            if pin.spec == scan::DEFAULT_BRANCH {
+                if let Some(branch) = default_branch_of(&lives, &pin.url) {
+                    pin.spec = format!("branch {branch}");
+                }
+            }
             pins_out.push(PinRep {
                 consumer: consumer.clone(),
                 file: pin.file.clone(),
@@ -1210,6 +1215,15 @@ fn resolve_pin_sha(dir: &Path, sha: &str) -> PinSha {
     }
 }
 
+/// The default branch of the repository at `url`, from the clone of a node there.
+fn default_branch_of(lives: &[Live], url: &str) -> Option<String> {
+    let slug = scan::slug(url);
+    lives
+        .iter()
+        .filter(|n| n.kind != "gate" && slug_hit(n, &slug, url))
+        .find_map(|n| gitutil::default_branch(&n.dir))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn match_branch(
     run: &RunFile,
@@ -1234,7 +1248,24 @@ fn match_branch(
         notes.push(format!("pin unmatched: {}", pin.dep));
         return;
     }
+    if pin.spec == scan::DEFAULT_BRANCH {
+        notes.push(format!("default branch unknown: {}", pin.dep));
+        return;
+    }
     let cid = lives[consumer_idx].id.clone();
+    let kind = if pin.family == "zig" { "zig" } else { "cargo" };
+    let follow = |consumer: String| Rewrite {
+        consumer,
+        kind: kind.into(),
+        dep: pin.dep.clone(),
+        old: String::new(),
+        new_sha: String::new(),
+        file: pin.file.clone(),
+        extra: Vec::new(),
+        depth: String::new(),
+        url: pin.url.clone(),
+        recipes: Vec::new(),
+    };
     let floating = ups
         .iter()
         .any(|&i| lives[i].kind != "gate" && lives[i].base_ref == branch);
@@ -1255,19 +1286,7 @@ fn match_branch(
             linked = true;
         }
         if linked {
-            let kind = if pin.family == "zig" { "zig" } else { "cargo" };
-            rewrites.push(Rewrite {
-                consumer: cid,
-                kind: kind.into(),
-                dep: pin.dep.clone(),
-                old: String::new(),
-                new_sha: String::new(),
-                file: pin.file.clone(),
-                extra: Vec::new(),
-                depth: String::new(),
-                url: pin.url.clone(),
-                recipes: Vec::new(),
-            });
+            rewrites.push(follow(cid));
         }
         return;
     }
@@ -1289,9 +1308,13 @@ fn match_branch(
     };
     let landed = landed_sha(&lives[up], run);
     let gid = lives[up].id.clone();
-    let kind = if pin.family == "zig" { "zig" } else { "cargo" };
     add_edge(edges, &gid, &cid, kind);
     if landed.is_empty() {
+        return;
+    }
+    // The manifest names no branch to replace, and the default branch stays.
+    if pin.family == "cargo" && pin.span.is_none() {
+        rewrites.push(follow(cid));
         return;
     }
     rewrites.push(Rewrite {

@@ -4779,3 +4779,85 @@ fn pins_of_every_cargo_section_and_pin_file_are_read() {
     not_has(&out.report, "pin unmatched: cell");
     not_has(&out.report, "pin unmatched: grid");
 }
+
+#[test]
+fn a_git_pin_without_a_ref_follows_the_default_branch() {
+    let root = tmp();
+    let grid = init(&root, "grid");
+    let bare = root.join("grid.git");
+    bare_at(&grid, &bare);
+    git(&grid, &["push", "-q", "origin", "develop"]);
+    branch_new(&grid, "topic");
+    ahead(&grid);
+    let app = init(&root, "app");
+    let text = cargo_pkg(
+        "app",
+        "[dependencies]\nfar = { git = \"https://github.com/example/far\", version = \"=1.0.0\" }\n\n[dependencies.grid]\npackage = \"grid\"\ngit = \"https://github.com/example/grid\"\n",
+    );
+    write_file(&app, "Cargo.toml", &text);
+    write_file(&app, "Cargo.lock", "version = 4\n");
+    commit_all(&app, "pins");
+    branch_new(&app, "bump");
+    ahead(&app);
+    let line = |want: &str| text.lines().position(|l| l.contains(want)).unwrap() + 1;
+    let pins = |report: &str, branch: &str| {
+        assert_eq!(
+            pins_of(report, "app"),
+            [
+                format!("Cargo.toml:{} spec: branch HEAD dep: far", line("far =")),
+                format!(
+                    "Cargo.toml:{} spec: branch {branch} dep: grid",
+                    line("example/grid")
+                ),
+            ]
+        );
+    };
+    let app_node = node("app", "app", "develop", "bump");
+    let topic = format!("{}{app_node}", node("grid", "grid", "develop", "topic"));
+
+    let unknown = plan(&root, &topic, &[]);
+    assert_eq!(unknown.code, 0, "{}", unknown.report);
+    pins(&unknown.report, "HEAD");
+    has(&unknown.report, "pin unmatched: far\n");
+    has(&unknown.report, "default branch unknown: grid\n");
+    not_has(&unknown.report, "edge: grid -> app");
+
+    git(
+        &grid,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/develop",
+        ],
+    );
+    let known = plan(&root, &topic, &[]);
+    assert_eq!(known.code, 0, "{}", known.report);
+    pins(&known.report, "develop");
+    has(&known.report, "edge: grid -> app branch\n");
+    has(&known.report, "wave 1: grid\nwave 2: app\n");
+    not_has(&known.report, "default branch unknown");
+
+    // The node lands the default branch itself.
+    let run = root.join("run.toml");
+    fs::write(&run, "[[done]]\nid = \"grid\"\nlanded = true\n").unwrap();
+    git(&grid, &["branch", "release", "develop"]);
+    checkout(&grid, "develop");
+    ahead(&grid);
+    let trunk = format!("{}{app_node}", node("grid", "grid", "release", "develop"));
+    let landed = plan(&root, &trunk, &["--run", run.to_str().unwrap()]);
+    assert_eq!(landed.code, 0, "{}", landed.report);
+    has(&landed.report, "edge: grid -> app cargo\n");
+    has(&landed.script, "cargo update -p 'grid'\n");
+    has(&landed.script, "git add -- 'Cargo.toml' 'Cargo.lock'\n");
+    not_has(&landed.script, "rev = ");
+
+    // A bare clone has the default branch as its HEAD.
+    fs::remove_dir_all(&grid).unwrap();
+    git(&bare, &["symbolic-ref", "HEAD", "refs/heads/develop"]);
+    let cloned = topic
+        .replace("path = \"grid\"", "path = \"grid.git\"")
+        .replace("branch = \"topic\"", "branch = \"develop\"");
+    let cloned = plan(&root, &cloned, &[]);
+    assert_eq!(cloned.code, 0, "{}", cloned.report);
+    pins(&cloned.report, "develop");
+}
