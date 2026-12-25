@@ -148,6 +148,25 @@ pub fn cargo_pins(text: &str, file: &str) -> Vec<Pin> {
     out
 }
 
+/// Whether this manifest is the workspace root of the package at `member`, a path
+/// from its directory. The root is its own member, with an empty path.
+pub fn workspace_root_of(text: &str, member: &str) -> bool {
+    let Ok(doc) = DeTable::parse(text) else {
+        return false;
+    };
+    let Some(workspace) = subtable(doc.get_ref(), "workspace") else {
+        return false;
+    };
+    let lists = |key: &str| {
+        let paths = workspace.get(key).and_then(|v| v.get_ref().as_array());
+        paths.into_iter().flatten().any(|path| {
+            let path = path.get_ref().as_str().unwrap_or_default();
+            Path::new(member).starts_with(path.trim_start_matches("./"))
+        })
+    };
+    member.is_empty() || !lists("exclude") || lists("members")
+}
+
 fn scan_cargo(text: &str, file: &str, root: bool, metadata_rev: &[String], out: &mut Vec<Pin>) {
     let Ok(doc) = DeTable::parse(text) else {
         return;
@@ -503,10 +522,9 @@ fn scan_pin_file(text: &str, file: &str, out: &mut Vec<Pin>) {
             continue;
         }
         let mut words = t.split_whitespace();
-        if let Some(repo) = words.next().filter(|w| w.contains('/')) {
-            if let Some(sha) = words.find(|w| looks_like_sha(w)) {
-                flush("", repo, Some((sha.to_string(), idx + 1)));
-            }
+        let repo = words.next().filter(|w| w.contains('/'));
+        if let (Some(repo), Some(sha)) = (repo, words.find(|w| looks_like_sha(w))) {
+            flush("", repo, Some((sha.to_string(), idx + 1)));
             continue;
         }
         let Some((key, value)) = t.split_once(['=', ':']) else {

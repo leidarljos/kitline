@@ -4606,6 +4606,8 @@ fn a_bump_brings_the_cargo_lock_along() {
     write_file(&app, "tool/src/lib.rs", "");
     cargo(&app, &["generate-lockfile"]);
     cargo(&app.join("tool"), &["generate-lockfile"]);
+    // Cargo does not read a lock inside a member.
+    write_file(&app, "part/Cargo.lock", "version = 4\n");
     commit_all(&app, "app");
     branch_new(&app, "bump");
     write_file(&app, "bump.txt", "1\n");
@@ -4621,7 +4623,10 @@ fn a_bump_brings_the_cargo_lock_along() {
     let ws = [
         node("grid", "grid", "develop", "topic"),
         node("walk", "walk", "develop", "topic"),
-        node("app", "app", "develop", "bump"),
+        node("app", "app", "develop", "bump").replace(
+            "id = \"app\"",
+            "id = \"app\"\ncompanions = [\"Cargo.lock\"]",
+        ),
     ]
     .concat();
     let out = plan(
@@ -4654,6 +4659,8 @@ fn a_bump_brings_the_cargo_lock_along() {
     }
     let lock = fs::read_to_string(pushed.join("Cargo.lock")).unwrap();
     has(&lock, &format!("?rev={walk_tip}#{walk_tip}"));
+    let left = fs::read_to_string(pushed.join("part/Cargo.lock")).unwrap();
+    assert_eq!(left, "version = 4\n");
     assert_eq!(git(&app, &["status", "--porcelain"]), "");
 }
 
@@ -4736,6 +4743,11 @@ fn pins_of_every_cargo_section_and_pin_file_are_read() {
         &format!("example/stills {far} v5\n"),
     );
     write_file(&app, "docs/engine.pin", &format!("commit = {far}\n"));
+    write_file(
+        &app,
+        "docs/tight.pin",
+        &format!("[cell]\nurl=https://github.com/example/grid\nrevision={sha}\n"),
+    );
     write_file(&app, "docs/other.pin", "just words: here\n");
     commit_all(&app, "pins");
     branch_new(&app, "bump");
@@ -4758,9 +4770,12 @@ fn pins_of_every_cargo_section_and_pin_file_are_read() {
             "Cargo.toml:9 spec: version =1.0.0 dep: serde".to_string(),
             format!("docs/engine.pin:1 spec: commit {far} dep: engine"),
             format!("docs/stills.pin:1 spec: commit {far} dep: stills"),
+            format!("docs/tight.pin:3 spec: commit {sha} dep: cell"),
             format!("engine/orcac.h.pin:4 spec: commit {sha} dep: grid"),
         ]
     );
     has(&out.report, "edge: grid -> app cargo\n");
     has(&out.report, "edge: grid -> app vendored\n");
+    not_has(&out.report, "pin unmatched: cell");
+    not_has(&out.report, "pin unmatched: grid");
 }

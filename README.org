@@ -76,7 +76,7 @@ A tag check sits ahead of a pin bump.
 A registry publish check sits ahead of a pin bump.
 Pins come from =build.zig.zon=, Cargo manifests, meson wrap files, and the Cargo metadata keys the workspace lists.
 In a Cargo manifest they are read from each dependency table, also below =[workspace]= and =[target.CFG]=, and a git pin has a =rev=, =branch=, or =tag=.
-Where a =Cargo.lock= is tracked, a bump of a git pin runs =cargo update --workspace= and commits the lock. With several bumps, the last one brings the lock along.
+Where a =Cargo.lock= is tracked, a bump of a git pin runs =cargo update --workspace= and commits the lock of its workspace. With several bumps, the last one brings the lock along.
 Pins also come from =*.pin= files, which have =url= or =upstream=, and =revision= or =commit=, in a =[NAME]= section for each source or at the top for one source. A line =OWNER/REPO COMMIT= is read too.
 They come =third_party/NAME/PIN= files, which start with =NAME [VERSION] COMMIT= and have a =url= line.
 The script does not change these files, because the copied files have to move with them. When the pinned node has moved on, the report adds a =vendored:= line.

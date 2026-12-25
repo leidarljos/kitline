@@ -2510,17 +2510,33 @@ struct Edit {
     lock: Option<String>,
 }
 
-/// The `Cargo.lock` that cargo uses for `file`: the nearest one at or above it.
-fn lock_of(files: &[String], file: &str) -> Option<String> {
-    let mut dir = file;
-    while let Some((above, _)) = dir.rsplit_once('/') {
-        let lock = format!("{above}/Cargo.lock");
-        if files.contains(&lock) {
-            return Some(lock);
+/// The tracked `Cargo.lock` that cargo uses for the manifest `file`: the one of
+/// its workspace, else its own.
+fn lock_of(dir: &Path, tree: &str, files: &[String], file: &str) -> Option<String> {
+    let above = |path: &str| path.rsplit_once('/').map_or("", |(up, _)| up).to_string();
+    let beside = |at: &str, name: &str| {
+        let path = if at.is_empty() {
+            name.to_string()
+        } else {
+            format!("{at}/{name}")
+        };
+        files.contains(&path).then_some(path)
+    };
+    let own = above(file);
+    let mut at = own.clone();
+    loop {
+        let member = own[at.len()..].trim_start_matches('/');
+        let root = beside(&at, "Cargo.toml")
+            .and_then(|manifest| gitutil::show_text(dir, tree, &manifest))
+            .is_some_and(|text| scan::workspace_root_of(&text, member));
+        if root {
+            return beside(&at, "Cargo.lock");
         }
-        dir = above;
+        if at.is_empty() {
+            return beside(&own, "Cargo.lock");
+        }
+        at = above(&at);
     }
-    files.iter().find(|f| *f == "Cargo.lock").cloned()
 }
 
 fn cargo_update(what: &str, lock: Option<&str>) -> String {
@@ -2593,7 +2609,7 @@ fn branch_bumps(n: &Live, from: &str, files: &[String], rewrites: &[Rewrite]) ->
                 )],
                 paths: vec![file.to_string()],
                 message: format!("bump {}", rw.dep),
-                lock: lock_of(files, file),
+                lock: lock_of(&n.dir, from, files, file),
             });
         }
     }
@@ -2636,7 +2652,7 @@ fn block_lines(n: &Live, rewrites: &[Rewrite], ws: &Workspace) -> Vec<String> {
     // These write whole files, so they go before the bumps that edit in place.
     let mut edits = branch_bumps(n, &from, &files, rewrites);
     for rw in mine() {
-        let lock = lock_of(&files, &rw.file);
+        let lock = lock_of(&n.dir, &from, &files, &rw.file);
         let message = format!("bump {}", rw.dep);
         match rw.kind.as_str() {
             "cargo" if !rw.old.is_empty() && !rw.new_sha.is_empty() => {
@@ -2649,7 +2665,10 @@ fn block_lines(n: &Live, rewrites: &[Rewrite], ws: &Workspace) -> Vec<String> {
                         .push(cargo_update(&format!("-p {}", sh_quote(&rw.dep)), None));
                 }
                 edit.paths.push(rw.file.clone());
-                edit.paths.extend(rw.extra.clone());
+                // Cargo writes the lock. A short rev would also match inside the
+                // full commit there.
+                let companions = rw.extra.iter().filter(|p| Some(*p) != lock.as_ref());
+                edit.paths.extend(companions.cloned());
                 let expr = format!("s/{}/{}/g", rw.old, rw.new_sha);
                 for p in &edit.paths {
                     sh_replace(&mut edit.lines, &expr, p);
@@ -2681,7 +2700,7 @@ fn block_lines(n: &Live, rewrites: &[Rewrite], ws: &Workspace) -> Vec<String> {
             // Another node of this clone is checked out next, so an updated lock
             // has to be in this node's commit.
             "cargo" | "cargo-ver" if rw.old.is_empty() || rw.new_sha.is_empty() => {
-                let lock = lock_of(&files, &rw.file);
+                let lock = lock_of(&n.dir, &from, &files, &rw.file);
                 let what = format!("-p {}", sh_quote(&rw.dep));
                 lines.push(cargo_update(&what, lock.as_deref()));
                 let mut paths = Vec::new();

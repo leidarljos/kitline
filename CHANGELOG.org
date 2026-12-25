@@ -15,7 +15,7 @@
 - Keep a node out of the waves when it waits for a node that this plan does not land: closed, refused, held, superseded, or an unpublished crate. It was in wave 1 while the script left it out. The node gets a =waits for:= line.
 - Match =Depends-on:= against whole node ids, so =d-12= no longer names =d-1=.
 - Rewrite every branch pin of a manifest. Each bump wrote the file from the head again and dropped the bumps before it, and a branch name was replaced in every dependency that used it. After =sync = "no-ff"= the bump also keeps what the base changed in the manifest.
-- Bring a tracked =Cargo.lock= along when a bump changes a git pin, so =cargo check --locked= passes on the pushed head. A =branch= bump left the lock out, and a short =rev= was replaced inside the full commit in the lock. The last bump of a node runs =cargo update --workspace= for the lock nearest to the manifest.
+- Bring a tracked =Cargo.lock= along when a bump changes a git pin, so =cargo check --locked= passes on the pushed head. A =branch= bump left the lock out, and a short =rev= was replaced inside the full commit in the lock. The last bump of a node runs =cargo update --workspace= for the lock of the manifest's workspace.
 - Read the Cargo pins in =[workspace.dependencies]= and =[target.CFG.*]= tables, and git pins with a =tag=.
 - Do not run =zig fetch= for a meson wrap when its tag has landed.
 - Read the pins in =*.pin= files such as =schema.pin= and =orcac.h.pin=, and in =third_party/NAME/PIN= files. They order the node after the pinned one with a =vendored= edge.
