@@ -157,7 +157,10 @@ are eliminated.
 =kitline restack BASE..TIP --onto NEW [--repo DIR] [--update-ref REF] [--allow-unstamped]=
 replays each commit of the range onto the new base, oldest first.
 Each commit keeps its message and its Kitline-Change line.
-The replay and the =--update-ref= move run no repository hook.
+The replay and the =--update-ref= move run no hook, because git gets an empty =core.hooksPath=.
+A guard in front of git can refuse that. Then the run stops and names the variable =KITLINE_GIT_CONFIG=.
+With =KITLINE_GIT_CONFIG=operator= the hooks path stays as it is, and the hooks in effect run, which can be the repository's own.
+A commit whose Kitline-Change line or author a hook changed stops the run, and no ref moves.
 Any =GIT_COMMITTER_NAME= or =GIT_COMMITTER_EMAIL= the caller set wins; the operator's configured identity fills any unset field.
 The author is kept.
 With no identity at all, the run stops with git's own message.

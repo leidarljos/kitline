@@ -853,6 +853,7 @@ fn help_names_restack_and_each_flag() {
         "ancestor",
         "new tip",
         "Kitline-Change",
+        "KITLINE_GIT_CONFIG=operator",
     ] {
         assert!(help.contains(needle), "missing {needle}\n{help}");
     }
@@ -1476,4 +1477,182 @@ fn update_ref_runs_no_repository_hook() {
 #[test]
 fn update_ref_runs_no_configured_hooks_path() {
     assert_update_ref_skips_reference_hook(true);
+}
+
+/// Refuses another hooks path the way a shared git guard does.
+fn hooks_path_guard(scratch: &Scratch) -> PathBuf {
+    let path = scratch.path().join("git-guard");
+    let script = format!(
+        "#!/bin/sh\n\
+         for arg in \"$@\"; do\n\
+         \tcase \"$arg\" in\n\
+         \tcore.hooksPath=* | -ccore.hooksPath=*)\n\
+         \t\techo 'guard: another hooks path is refused' >&2\n\
+         \t\texit 1\n\
+         \t\t;;\n\
+         \tesac\n\
+         done\n\
+         exec '{}' \"$@\"\n",
+        git_bin().display()
+    );
+    write_exec(&path, &script);
+    path
+}
+
+struct Guarded {
+    scratch: Scratch,
+    repo: PathBuf,
+    base: String,
+    onto: String,
+    old: Vec<String>,
+    changes: Vec<String>,
+}
+
+const GUARDED_AUTHORS: [&str; 2] = ["Ada <ada@example.invalid>", "Ben <ben@example.invalid>"];
+
+fn guarded_series() -> Guarded {
+    let scratch = Scratch::new();
+    let repo = init_repo(&scratch);
+    commit_file(&repo, scratch.path(), "base.txt", "base\n", "chore: base\n");
+    let base = head(&repo);
+    checkout_new(&repo, "feature");
+    let mut old = Vec::new();
+    let mut changes = Vec::new();
+    for (n, who) in GUARDED_AUTHORS.iter().enumerate() {
+        let message = stamped(&format!("feat: part {n}"));
+        fs::write(repo.join(format!("part{n}.txt")), "part\n").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", &message, "--author", who]);
+        old.push(head(&repo));
+        changes.push(change_of(&message));
+    }
+    checkout(&repo, "main");
+    commit_file(
+        &repo,
+        scratch.path(),
+        "trunk.txt",
+        "trunk\n",
+        "chore: move trunk\n",
+    );
+    let onto = head(&repo);
+    Guarded {
+        scratch,
+        repo,
+        base,
+        onto,
+        old,
+        changes,
+    }
+}
+
+impl Guarded {
+    fn hook(&self, name: &str, body: &str) {
+        write_exec(&self.repo.join(".git").join("hooks").join(name), body);
+    }
+
+    fn restack(&self, mode: Option<&str>) -> Output {
+        let dirs = operator_home(&self.scratch, AUTHOR_NAME, AUTHOR_EMAIL);
+        let guard = hooks_path_guard(&self.scratch);
+        let range = format!("{}..feature", self.base);
+        let mut vars = vec![("KITLINE_GIT", guard.to_str().unwrap())];
+        vars.extend(mode.map(|mode| ("KITLINE_GIT_CONFIG", mode)));
+        restack_env(
+            &self.repo,
+            &dirs,
+            &[
+                &range,
+                "--onto",
+                &self.onto,
+                "--update-ref",
+                "refs/heads/feature",
+            ],
+            &vars,
+        )
+    }
+
+    fn feature(&self) -> String {
+        git(&self.repo, &["rev-parse", "refs/heads/feature"])
+    }
+
+    fn assert_stopped(&self, out: &Output, code: i32, needle: &str) {
+        assert_eq!(out.status.code(), Some(code), "{}", combined(out));
+        assert!(text(&out.stderr).contains(needle), "{}", combined(out));
+        assert_eq!(self.feature(), self.old[1], "{}", combined(out));
+        assert_only_main_worktree(&self.repo);
+    }
+}
+
+#[test]
+fn operator_mode_replays_behind_a_hooks_path_guard() {
+    let series = guarded_series();
+    let log = series.scratch.path().join("hook.log");
+    series.hook(
+        "prepare-commit-msg",
+        &format!("#!/bin/sh\n{}", log_append(&log, "prepare")),
+    );
+    let out = series.restack(Some("operator"));
+    assert_eq!(out.status.code(), Some(0), "{}", combined(&out));
+    let stdout = text(&out.stdout);
+    let rows = rows_of(&stdout);
+    assert_eq!(rows.len(), 2, "{stdout}");
+    for (n, row) in rows.iter().enumerate() {
+        assert_eq!(row[0], series.changes[n]);
+        assert_eq!(row[1], series.old[n]);
+        assert_ne!(row[2], series.old[n]);
+        assert_eq!(row[3], "unchanged");
+        assert_eq!(
+            commit_message(&series.repo, &row[2]),
+            commit_message(&series.repo, &series.old[n])
+        );
+        assert_eq!(
+            author_header(&series.repo, &row[2]),
+            author_header(&series.repo, &series.old[n])
+        );
+    }
+    assert_eq!(series.feature(), rows[1][2]);
+    assert_eq!(
+        git(&series.repo, &["rev-parse", "refs/heads/feature~2"]),
+        series.onto
+    );
+    assert_eq!(fs::read_to_string(&log).unwrap(), "prepare\nprepare\n");
+    assert_only_main_worktree(&series.repo);
+}
+
+#[test]
+fn refused_hooks_path_names_the_operator_mode() {
+    let series = guarded_series();
+    let out = series.restack(None);
+    series.assert_stopped(&out, 2, "guard: another hooks path is refused");
+    series.assert_stopped(&out, 2, "Set KITLINE_GIT_CONFIG=operator");
+}
+
+#[test]
+fn operator_mode_stops_when_a_hook_drops_the_change_id() {
+    let series = guarded_series();
+    series.hook(
+        "prepare-commit-msg",
+        "#!/bin/sh\nprintf '%s\\n' 'rewritten' > \"$1\"\n",
+    );
+    let out = series.restack(Some("operator"));
+    let needle = format!("a hook removed Kitline-Change {}", series.changes[0]);
+    series.assert_stopped(&out, 1, &needle);
+}
+
+#[test]
+fn operator_mode_stops_when_a_hook_changes_the_author() {
+    let series = guarded_series();
+    series.hook(
+        "post-commit",
+        "#!/bin/sh\n\
+         new=$(git cat-file commit HEAD |\n\
+         \tsed 's/^author .*/author Eve <eve@example.invalid> 1 +0000/' |\n\
+         \tgit hash-object -t commit -w --stdin)\n\
+         git update-ref HEAD \"$new\"\n",
+    );
+    let out = series.restack(Some("operator"));
+    series.assert_stopped(
+        &out,
+        1,
+        "a hook changed the author Ada <ada@example.invalid>",
+    );
 }

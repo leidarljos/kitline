@@ -105,6 +105,8 @@ For a handoff the recipient takes the full IDs from the agreed request.
 =kitline restack= replays =BASE..TIP= onto =NEW= and prints one round
 line per commit. =--update-ref= moves a ref to the new tip.
 =--allow-unstamped= replays a commit that has no Kitline-Change.
+Behind a git guard that refuses another =core.hooksPath=, set
+=KITLINE_GIT_CONFIG=operator=. The hooks in effect then run.
 
 #+begin_src sh
 kitline restack main..feature --onto origin/main --repo .
