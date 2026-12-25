@@ -233,6 +233,12 @@ fn wire_plan_report(rep: &Report) -> kitline_core::wire::WirePlanReport {
     }
 }
 
+/// Append `more` without the lines an earlier node already gave.
+fn push_new(lines: &mut Vec<String>, more: Vec<String>) {
+    let known: BTreeSet<String> = lines.iter().cloned().collect();
+    lines.extend(more.into_iter().filter(|line| !known.contains(line)));
+}
+
 fn write_text(path: &Path, text: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -279,6 +285,7 @@ fn build(cli: &Cli) -> Result<Report, String> {
 
     mark_supersede(&mut lives);
     add_ancestry(&lives, &mut edges);
+    add_stale_stacks(&lives, &mut edges);
     add_needs(&lives, &mut edges);
     if cli.tickets {
         if let Some(path) = &ws.tickets {
@@ -292,13 +299,15 @@ fn build(cli: &Cli) -> Result<Report, String> {
         if lives[i].gate == "tag" || lives[i].gate == "publish" || lives[i].head_sha.is_empty() {
             continue;
         }
-        if !seen_dirs.insert(lives[i].dir.clone()) {
-            continue;
+        // develop and main belong to the clone, the head to the node.
+        if seen_dirs.insert(lives[i].dir.clone()) {
+            notes.extend(branch_pin_notes(&lives[i].dir));
         }
-        notes.extend(branch_pin_notes(&lives[i].dir));
         let found = scan::scan_rev(&lives[i].dir, &lives[i].head_sha, &ws.metadata_rev);
         let consumer = lives[i].id.clone();
         let private = lives[i].private;
+        let mut pin_notes = Vec::new();
+        let mut pin_reasons = Vec::new();
         for pin in found {
             pins_out.push(PinRep {
                 consumer: consumer.clone(),
@@ -318,12 +327,16 @@ fn build(cli: &Cli) -> Result<Report, String> {
                 &pin,
                 &mut edges,
                 &mut rewrites,
-                &mut notes,
+                &mut pin_notes,
                 &mut exit2,
-                &mut reasons,
+                &mut pin_reasons,
                 cli.online,
             );
         }
+        // These lines do not name the consumer, and the heads of one clone
+        // mostly carry the same pins.
+        push_new(&mut notes, pin_notes);
+        push_new(&mut reasons, pin_reasons);
     }
 
     apply_claims(
@@ -515,6 +528,10 @@ fn abs_path(base: &Path, p: &str) -> PathBuf {
 /// The short name Git and the forge use to publish a local head.
 fn branch_name(branch: &str) -> &str {
     branch.strip_prefix("refs/heads/").unwrap_or(branch)
+}
+
+fn same_branch(a: &str, b: &str) -> bool {
+    !a.is_empty() && branch_name(a) == branch_name(b)
 }
 
 // The trial merges the plan asks for, run per repository in one git process
@@ -822,9 +839,9 @@ fn pass_refusals(lives: &mut [Live]) {
         if n.kind == "gate" {
             continue;
         }
-        let open_parent = open_parents
-            .iter()
-            .any(|(repo, branch, id)| repo == &n.repo && branch == &n.base_ref && id != &n.id);
+        let open_parent = open_parents.iter().any(|(repo, branch, id)| {
+            repo == &n.repo && same_branch(branch, &n.base_ref) && id != &n.id
+        });
         if !n.lease_ok {
             n.refused.push("lease mismatch".into());
         }
@@ -932,6 +949,37 @@ fn add_ancestry(lives: &[Live], edges: &mut Vec<(String, String, String)>) {
             add_edge(edges, &p, &child.id, "ancestry");
         }
     }
+}
+
+/// Order a stacked child after its parent when the parent's tip has moved past
+/// the commit the child was cut from. add_ancestry does not see that pair.
+fn add_stale_stacks(lives: &[Live], edges: &mut Vec<(String, String, String)>) {
+    for child in lives {
+        if child.kind == "gate" || child.head_sha.is_empty() || !child.superseded_by.is_empty() {
+            continue;
+        }
+        for parent in lives {
+            if parent.kind == "gate" || !parent.superseded_by.is_empty() {
+                continue;
+            }
+            // A child whose head the parent already contains has landed there.
+            if stale_stack(child, parent)
+                && !gitutil::is_ancestor(&child.dir, &child.head_sha, &parent.head_sha)
+            {
+                add_edge(edges, &parent.id, &child.id, "restack");
+            }
+        }
+    }
+}
+
+/// `child` is based on the branch of `parent` and does not contain its tip.
+fn stale_stack(child: &Live, parent: &Live) -> bool {
+    parent.id != child.id
+        && parent.repo == child.repo
+        && !child.base_ref.is_empty()
+        && !parent.head_sha.is_empty()
+        && same_branch(&parent.branch, &child.base_ref)
+        && !gitutil::is_ancestor(&child.dir, &parent.head_sha, &child.head_sha)
 }
 
 fn add_needs(lives: &[Live], edges: &mut Vec<(String, String, String)>) {
@@ -1160,6 +1208,11 @@ fn match_branch(
             {
                 continue;
             }
+            // Two heads of one repository that both follow its trunk would
+            // each wait for the other.
+            if n.repo == lives[consumer_idx].repo {
+                continue;
+            }
             add_edge(edges, &n.id, &cid, "branch");
             linked = true;
         }
@@ -1291,9 +1344,17 @@ fn match_pin(
     }
     if pin.family == "meson" && pin.section == "wrap-file" {
         let cid = lives[consumer_idx].id.clone();
-        if let Some(g) = find_slug(lives, &pin.url) {
-            let gid = lives[g].id.clone();
-            add_edge(edges, &gid, &cid, "meson");
+        let slug = scan::slug(&pin.url);
+        let ups: Vec<&Live> = lives
+            .iter()
+            .filter(|n| slug_hit(n, &slug, &pin.url))
+            .collect();
+        if !ups.is_empty() {
+            for up in ups {
+                if up.repo != lives[consumer_idx].repo {
+                    add_edge(edges, &up.id, &cid, "meson");
+                }
+            }
             if ws.hash_command.is_none() {
                 lives[consumer_idx]
                     .refused
@@ -1676,11 +1737,6 @@ fn find_tag(lives: &[Live], slug: &str, tag: &str) -> Option<usize> {
     })
 }
 
-fn find_slug(lives: &[Live], url: &str) -> Option<usize> {
-    let slug = scan::slug(url);
-    lives.iter().position(|n| slug_hit(n, &slug, url))
-}
-
 fn slug_hit(n: &Live, slug: &str, url: &str) -> bool {
     if slug.is_empty() {
         return false;
@@ -1887,30 +1943,39 @@ fn apply_records(
     let Some(rec) = &ws.records else {
         return;
     };
-    let Some(host) = lives
+    let hosts = lives
         .iter()
-        .find(|n| n.repo == rec.repo || n.id == rec.repo)
-    else {
-        return;
+        .filter(|n| n.repo == rec.repo || n.id == rec.repo);
+    // Each open head can add a record, and they fork only when read together.
+    let revs: Vec<(&Path, String)> = match &rec.rev {
+        Some(rev) => hosts
+            .take(1)
+            .map(|n| (n.dir.as_path(), rev.clone()))
+            .collect(),
+        None => hosts
+            .filter(|n| n.superseded_by.is_empty() && n.pr_state != "closed")
+            .map(|n| (n.dir.as_path(), n.head_sha.clone()))
+            .collect(),
     };
-    let rev = rec.rev.clone().unwrap_or_else(|| host.head_sha.clone());
-    let mut kids: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
-    for file in gitutil::list_files(&host.dir, &rev) {
-        if !file.starts_with(&rec.directory) || !file.ends_with(".json") {
-            continue;
+    let mut kids: BTreeMap<String, BTreeSet<(String, String)>> = BTreeMap::new();
+    for (dir, rev) in revs {
+        for file in gitutil::list_files(dir, &rev) {
+            if !file.starts_with(&rec.directory) || !file.ends_with(".json") {
+                continue;
+            }
+            let Some(text) = gitutil::show_text(dir, &rev, &file) else {
+                continue;
+            };
+            let Some(parent) = scan::json_field(&text, &rec.field) else {
+                continue;
+            };
+            let stem = Path::new(&file)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
+            kids.entry(parent).or_default().insert((stem, file));
         }
-        let Some(text) = gitutil::show_text(&host.dir, &rev, &file) else {
-            continue;
-        };
-        let Some(parent) = scan::json_field(&text, &rec.field) else {
-            continue;
-        };
-        let stem = Path::new(&file)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_string();
-        kids.entry(parent).or_default().push((stem, file));
     }
     for (parent, children) in kids {
         if children.len() > 1 {
@@ -1982,34 +2047,17 @@ fn sibling_notes(lives: &[Live], notes: &mut Vec<String>) {
 }
 
 fn restack_notes(lives: &mut [Live]) {
-    let parents: Vec<(String, String, String, String)> = lives
-        .iter()
-        .filter(|n| !n.branch.is_empty())
-        .map(|n| {
-            (
-                n.repo.clone(),
-                n.branch.clone(),
-                n.head_sha.clone(),
-                n.id.clone(),
-            )
-        })
-        .collect();
-    for n in lives.iter_mut() {
-        if n.base_ref.is_empty() || n.lease.is_empty() {
+    for i in 0..lives.len() {
+        let n = &lives[i];
+        if n.lease.is_empty() {
             continue;
         }
-        for (repo, branch, head, id) in &parents {
-            if repo == &n.repo
-                && branch == &n.base_ref
-                && id != &n.id
-                && !head.is_empty()
-                && n.lease != *head
-                && !gitutil::strict_ancestor(&n.dir, head, &n.head_sha)
-            {
-                n.notes
-                    .push(format!("restack: {} {} {head}", n.id, n.lease));
-            }
-        }
+        let found: Vec<String> = lives
+            .iter()
+            .filter(|parent| n.lease != parent.head_sha && stale_stack(n, parent))
+            .map(|parent| format!("restack: {} {} {}", n.id, n.lease, parent.head_sha))
+            .collect();
+        lives[i].notes.extend(found);
     }
 }
 
@@ -2024,7 +2072,7 @@ fn stacked_heads(lives: &mut [Live]) {
             continue;
         }
         for (repo, base, id) in &kids {
-            if repo == &n.repo && base == &n.branch && id != &n.id {
+            if repo == &n.repo && same_branch(base, &n.branch) && id != &n.id {
                 n.keep_head.push(format!(
                     "{} because stacked pull request {id} still bases on it",
                     n.branch
@@ -2330,6 +2378,10 @@ fn block_lines(n: &Live, rewrites: &[Rewrite], ws: &Workspace) -> Vec<String> {
         ));
         return lines;
     }
+    // Another node of this clone is checked out next, so an updated lock has
+    // to be in this node's commit.
+    let lock = "Cargo.lock".to_string();
+    let has_lock = gitutil::show_text(&n.dir, &n.head_sha, &lock).is_some();
     let mut moved = false;
     if n.sync == "no-ff" && !n.base_ref.is_empty() {
         lines.push(format!("git merge --no-ff {}", sh_quote(&n.base_ref)));
@@ -2347,10 +2399,20 @@ fn block_lines(n: &Live, rewrites: &[Rewrite], ws: &Workspace) -> Vec<String> {
                         sh_replace(&mut lines, &expr, p);
                     }
                 }
+                if has_lock && !paths.contains(&lock) {
+                    paths.push(lock.clone());
+                }
                 moved |= sh_commit(&mut lines, &paths, &format!("bump {}", rw.dep));
             }
             "cargo-ver" => {
                 lines.push(format!("cargo update -p {}", sh_quote(&rw.dep)));
+                if has_lock {
+                    moved |= sh_commit(
+                        &mut lines,
+                        std::slice::from_ref(&lock),
+                        &format!("bump {}", rw.dep),
+                    );
+                }
             }
             "zig" => {
                 let url = if rw.url.is_empty() {
