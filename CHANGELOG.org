@@ -17,6 +17,7 @@
 - Rewrite every branch pin of a manifest. Each bump wrote the file from the head again and dropped the bumps before it, and a branch name was replaced in every dependency that used it. After =sync = "no-ff"= the bump also keeps what the base changed in the manifest.
 - Bring a tracked =Cargo.lock= along when a bump changes a git pin, so =cargo check --locked= passes on the pushed head. A =branch= bump left the lock out, and a short =rev= was replaced inside the full commit in the lock. The last bump of a node runs =cargo update --workspace= for the lock of the manifest's workspace.
 - Read the Cargo pins in =[workspace.dependencies]= and =[target.CFG.*]= tables, git pins with a =tag=, and git dependencies without a =rev=, =branch=, or =tag=, which follow the default branch.
+- Name the crate, not its key in the manifest, in =cargo update -p= when a dependency is renamed with =package=.
 - Do not run =zig fetch= for a meson wrap when its tag has landed.
 - Read the pins in =*.pin= files such as =schema.pin= and =orcac.h.pin=, and in =third_party/NAME/PIN= files. They order the node after the pinned one with a =vendored= edge.
 - Give each Cargo pin the line of its own =rev=, =branch=, =path=, or version. The first line that held the same commit or name was reported.

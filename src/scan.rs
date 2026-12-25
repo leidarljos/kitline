@@ -10,6 +10,8 @@ pub struct Pin {
     pub line: usize,
     pub family: String,
     pub dep: String,
+    /// The crate name that cargo knows, where the manifest gives it another key.
+    pub package: String,
     pub spec: String,
     pub sha: String,
     pub version: String,
@@ -106,6 +108,7 @@ fn scan_zon(text: &str, file: &str, out: &mut Vec<Pin>) {
                     raw_hash: String::new(),
                     path_dep: false,
                     span: None,
+                    package: String::new(),
                 });
             }
         }
@@ -235,10 +238,14 @@ fn push_dep(
         file: file.to_string(),
         family: "cargo".into(),
         dep: name.get_ref().to_string(),
+        package: name.get_ref().to_string(),
         section: section.to_string(),
         root,
         ..Pin::default()
     };
+    if let Some((package, _)) = dep.get_ref().as_table().and_then(|t| field(t, "package")) {
+        pin.package = package.to_string();
+    }
     let version = match dep.get_ref() {
         DeValue::String(v) => Some((v.as_ref(), dep.span())),
         DeValue::Table(table) => {
@@ -399,6 +406,7 @@ fn scan_wrap(text: &str, file: &str, out: &mut Vec<Pin>) {
                 raw_hash: String::new(),
                 path_dep: false,
                 span: None,
+                package: String::new(),
             });
         }
         if section == "wrap-file" && !source_url.is_empty() {
@@ -418,6 +426,7 @@ fn scan_wrap(text: &str, file: &str, out: &mut Vec<Pin>) {
                 raw_hash: source_hash.to_string(),
                 path_dep: false,
                 span: None,
+                package: String::new(),
             });
         }
     };

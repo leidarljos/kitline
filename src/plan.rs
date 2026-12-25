@@ -90,6 +90,7 @@ struct Rewrite {
     consumer: String,
     kind: String,
     dep: String,
+    package: String,
     old: String,
     new_sha: String,
     file: String,
@@ -1258,6 +1259,7 @@ fn match_branch(
         consumer,
         kind: kind.into(),
         dep: pin.dep.clone(),
+        package: pin.package.clone(),
         old: String::new(),
         new_sha: String::new(),
         file: pin.file.clone(),
@@ -1321,6 +1323,7 @@ fn match_branch(
         consumer: cid,
         kind: "branch-sha".into(),
         dep: pin.dep.clone(),
+        package: pin.package.clone(),
         old: branch.to_string(),
         new_sha: landed,
         file: pin.file.clone(),
@@ -1391,6 +1394,7 @@ fn match_pin(
                     consumer: cid,
                     kind: "cargo-ver".into(),
                     dep: pin.dep.clone(),
+                    package: pin.package.clone(),
                     old: String::new(),
                     new_sha: String::new(),
                     file: pin.file.clone(),
@@ -1438,6 +1442,7 @@ fn match_pin(
                     consumer: cid,
                     kind: "hash".into(),
                     dep: pin.dep.clone(),
+                    package: pin.package.clone(),
                     old: String::new(),
                     new_sha: String::new(),
                     file: pin.file.clone(),
@@ -1492,6 +1497,7 @@ fn match_pin(
                     consumer: cid,
                     kind: kind.into(),
                     dep: pin.dep.clone(),
+                    package: pin.package.clone(),
                     old: String::new(),
                     new_sha: String::new(),
                     file: pin.file.clone(),
@@ -1664,6 +1670,7 @@ fn match_pin(
             consumer: cid,
             kind: "drop-table".into(),
             dep: pin.dep.clone(),
+            package: pin.package.clone(),
             old: String::new(),
             new_sha: String::new(),
             file: pin.file.clone(),
@@ -1741,6 +1748,7 @@ fn match_pin(
         consumer: cid.clone(),
         kind: rewrite_kind.into(),
         dep: pin.dep.clone(),
+        package: pin.package.clone(),
         old: if pin.sha.is_empty() {
             full.clone()
         } else {
@@ -1761,6 +1769,7 @@ fn match_pin(
             consumer: cid.clone(),
             kind: "drop-diff".into(),
             dep: pin.dep.clone(),
+            package: pin.package.clone(),
             old: String::new(),
             new_sha: String::new(),
             file: pin.file.clone(),
@@ -2685,7 +2694,7 @@ fn block_lines(n: &Live, rewrites: &[Rewrite], ws: &Workspace) -> Vec<String> {
                 };
                 if lock.is_none() {
                     edit.lines
-                        .push(cargo_update(&format!("-p {}", sh_quote(&rw.dep)), None));
+                        .push(cargo_update(&format!("-p {}", sh_quote(&rw.package)), None));
                 }
                 edit.paths.push(rw.file.clone());
                 // Cargo writes the lock. A short rev would also match inside the
@@ -2724,7 +2733,7 @@ fn block_lines(n: &Live, rewrites: &[Rewrite], ws: &Workspace) -> Vec<String> {
             // has to be in this node's commit.
             "cargo" | "cargo-ver" if rw.old.is_empty() || rw.new_sha.is_empty() => {
                 let lock = lock_of(&n.dir, &from, &files, &rw.file);
-                let what = format!("-p {}", sh_quote(&rw.dep));
+                let what = format!("-p {}", sh_quote(&rw.package));
                 lines.push(cargo_update(&what, lock.as_deref()));
                 let mut paths = Vec::new();
                 if rw.kind == "cargo" {
@@ -2938,6 +2947,7 @@ mod tests {
             consumer: "anneal".into(),
             kind: "branch-sha".into(),
             dep: "topic".into(),
+            package: "topic".into(),
             old: branch.trim().to_string(),
             new_sha: new_sha.into(),
             file: "Cargo.toml".into(),

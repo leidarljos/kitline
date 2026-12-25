@@ -4792,7 +4792,7 @@ fn a_git_pin_without_a_ref_follows_the_default_branch() {
     let app = init(&root, "app");
     let text = cargo_pkg(
         "app",
-        "[dependencies]\nfar = { git = \"https://github.com/example/far\", version = \"=1.0.0\" }\n\n[dependencies.grid]\npackage = \"grid\"\ngit = \"https://github.com/example/grid\"\n",
+        "[dependencies]\nfar = { git = \"https://github.com/example/far\", version = \"=1.0.0\" }\n\n[dependencies.cells]\npackage = \"grid\"\ngit = \"https://github.com/example/grid\"\n",
     );
     write_file(&app, "Cargo.toml", &text);
     write_file(&app, "Cargo.lock", "version = 4\n");
@@ -4804,11 +4804,11 @@ fn a_git_pin_without_a_ref_follows_the_default_branch() {
         assert_eq!(
             pins_of(report, "app"),
             [
-                format!("Cargo.toml:{} spec: branch HEAD dep: far", line("far =")),
                 format!(
-                    "Cargo.toml:{} spec: branch {branch} dep: grid",
+                    "Cargo.toml:{} spec: branch {branch} dep: cells",
                     line("example/grid")
                 ),
+                format!("Cargo.toml:{} spec: branch HEAD dep: far", line("far =")),
             ]
         );
     };
@@ -4819,7 +4819,7 @@ fn a_git_pin_without_a_ref_follows_the_default_branch() {
     assert_eq!(unknown.code, 0, "{}", unknown.report);
     pins(&unknown.report, "HEAD");
     has(&unknown.report, "pin unmatched: far\n");
-    has(&unknown.report, "default branch unknown: grid\n");
+    has(&unknown.report, "default branch unknown: cells\n");
     not_has(&unknown.report, "edge: grid -> app");
 
     git(
