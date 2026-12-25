@@ -10,6 +10,11 @@
   later wave than its parent.
 - Records and `wrap-file` pins are read against every node of a
   repository, and a bump commits the `Cargo.lock` it changed.
+- A node that waits for a closed, refused, or held node is in no wave.
+- `Depends-on:` matches whole node ids.
+- A manifest with several branch pins has all of them rewritten, and
+  each Cargo pin is reported on its own line.
+- Pins are also read from `schema.pin` and `third_party/NAME/PIN`.
 
 ## 0.7.0 - 2026-12-24
 

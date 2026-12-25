@@ -7,6 +7,7 @@ use crate::scan::{self, Pin};
 use clap::Parser;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -398,6 +399,10 @@ fn build(cli: &Cli) -> Result<Report, String> {
     if exit == 0 && cli.strict && lives.iter().any(|n| !n.refused.is_empty()) {
         exit = 2;
         reasons.push("strict".into());
+    }
+
+    if cyc.is_empty() {
+        waiting_notes(&mut lives, &edges);
     }
 
     let ready = ready_ids(&lives, &edges);
@@ -1118,6 +1123,41 @@ fn scan_tickets_text(text: &str, lives: &[Live], edges: &mut Vec<(String, String
     );
 }
 
+/// The node ids that `text` names whole: not `d-1` in `d-12`, and not `walk` in
+/// `feat/walk` when that is an id too.
+fn named_ids<'a>(text: &str, lives: &'a [Live]) -> Vec<&'a str> {
+    let word = |c: char| c.is_alphanumeric() || c == '-' || c == '_';
+    let mut found: Vec<(Range<usize>, &str)> = Vec::new();
+    for id in lives
+        .iter()
+        .map(|n| n.id.as_str())
+        .filter(|id| !id.is_empty())
+    {
+        for (start, _) in text.match_indices(id) {
+            let end = start + id.len();
+            let mut after = text[end..].chars();
+            let runs_on = match after.next() {
+                // `v1.2` does not name `v1`, but a sentence can end after an id.
+                Some('.') => after.next().is_some_and(word),
+                Some(c) => word(c),
+                None => false,
+            };
+            if !runs_on && !text[..start].ends_with(word) {
+                found.push((start..end, id));
+            }
+        }
+    }
+    found
+        .iter()
+        .filter(|(at, _)| {
+            !found.iter().any(|(other, _)| {
+                other.len() > at.len() && other.start <= at.start && at.end <= other.end
+            })
+        })
+        .map(|(_, id)| *id)
+        .collect()
+}
+
 fn scan_depends(lives: &[Live], edges: &mut Vec<(String, String, String)>) {
     for n in lives {
         if n.head_sha.is_empty() || n.base_sha.is_empty() {
@@ -1130,10 +1170,8 @@ fn scan_depends(lives: &[Live], edges: &mut Vec<(String, String, String)>) {
                 if !(low.starts_with("depends-on:") || low.starts_with("depends-on ")) {
                     continue;
                 }
-                for other in lives {
-                    if other.id != n.id && line.contains(&other.id) {
-                        add_edge(edges, &other.id, &n.id, "needs");
-                    }
+                for id in named_ids(&line["depends-on".len()..], lives) {
+                    add_edge(edges, id, &n.id, "needs");
                 }
             }
         }
@@ -1265,7 +1303,7 @@ fn match_branch(
         file: pin.file.clone(),
         extra: Vec::new(),
         depth: String::new(),
-        url: String::new(),
+        url: pin.url.clone(),
         recipes: Vec::new(),
     });
 }
@@ -1419,7 +1457,7 @@ fn match_pin(
             let gid = lives[g].id.clone();
             let cid = lives[consumer_idx].id.clone();
             add_edge(edges, &gid, &cid, "tag");
-            if lives[g].done {
+            if lives[g].done && pin.family != "vendored" {
                 rewrites.push(Rewrite {
                     consumer: cid,
                     kind: "zig".into(),
@@ -1569,6 +1607,8 @@ fn match_pin(
         "meson"
     } else if pin.family == "zig" {
         "zig"
+    } else if pin.family == "vendored" {
+        "vendored"
     } else {
         "cargo"
     };
@@ -1605,6 +1645,18 @@ fn match_pin(
         return;
     }
     if landed == full {
+        add_edge(edges, &gid, &cid, kind);
+        return;
+    }
+    if pin.family == "vendored" {
+        // The files beside the pin have to be copied with it.
+        // The public report prints the notes of a public node.
+        if lives[consumer_idx].private || !lives[up].private {
+            lives[consumer_idx].notes.push(format!(
+                "vendored: {} is at {full}, {gid} is at {landed}",
+                pin.file
+            ));
+        }
         add_edge(edges, &gid, &cid, kind);
         return;
     }
@@ -2225,22 +2277,98 @@ fn ready_one(n: &Live, lives: &[Live], edges: &[(String, String, String)]) -> bo
     true
 }
 
+/// A node this plan is to land, or a tag gate it waits at.
+fn schedulable(n: &Live) -> bool {
+    !n.done
+        && !n.suppress
+        && !n.fix
+        && n.superseded_by.is_empty()
+        && n.refused.is_empty()
+        && (n.gate == "tag" || (n.gate != "publish" && n.land))
+}
+
+/// Schedulable nodes that wait for a node outside the schedule, directly or
+/// through another such node, each with the ids it waits for.
+fn waiting<'a>(
+    lives: &'a [Live],
+    edges: &'a [(String, String, String)],
+) -> BTreeMap<&'a str, BTreeSet<&'a str>> {
+    let mut stuck: BTreeSet<&str> = lives
+        .iter()
+        .filter(|n| !n.done && !schedulable(n))
+        .map(|n| n.id.as_str())
+        .collect();
+    let open: BTreeSet<&str> = lives
+        .iter()
+        .filter(|n| schedulable(n))
+        .map(|n| n.id.as_str())
+        .collect();
+    let mut out: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    loop {
+        let mut grew = false;
+        for (from, to, _) in edges {
+            if stuck.contains(from.as_str()) && open.contains(to.as_str()) {
+                grew |= stuck.insert(to);
+                out.entry(to).or_default().insert(from);
+            }
+        }
+        if !grew {
+            return out;
+        }
+    }
+}
+
+fn waiting_notes(lives: &mut [Live], edges: &[(String, String, String)]) {
+    let why = |p: &Live| {
+        if let Some(reason) = p.refused.first() {
+            reason.clone()
+        } else if !p.superseded_by.is_empty() {
+            "superseded".into()
+        } else if p.gate == "publish" {
+            "not published".into()
+        } else if p.suppress {
+            "caller paths untouched".into()
+        } else if !p.land {
+            "land = false".into()
+        } else {
+            "waits too".to_string()
+        }
+    };
+    let mut notes: Vec<(usize, String)> = Vec::new();
+    for (id, parents) in waiting(lives, edges) {
+        let Some(i) = lives.iter().position(|n| n.id == id) else {
+            continue;
+        };
+        for p in parents
+            .iter()
+            .filter_map(|p| lives.iter().find(|n| n.id == *p))
+        {
+            // The public report prints the notes of a public node.
+            notes.push((
+                i,
+                if p.private && !lives[i].private {
+                    "waits for: a private node".into()
+                } else {
+                    format!("waits for: {} ({})", p.id, why(p))
+                },
+            ));
+        }
+    }
+    for (i, note) in notes {
+        lives[i].notes.push(note);
+    }
+}
+
 /// Multi-wave topological schedule over all pending, schedulable nodes plus
 /// the longest dependency chain (critical path) and maximum parallelism width.
 fn compute_wave_schedule(
     lives: &[Live],
     edges: &[(String, String, String)],
 ) -> (Vec<ScheduleWave>, Vec<String>, usize) {
+    let held = waiting(lives, edges);
     let active: Vec<&Live> = lives
         .iter()
-        .filter(|n| {
-            !n.done
-                && !n.suppress
-                && !n.fix
-                && n.superseded_by.is_empty()
-                && n.refused.is_empty()
-                && (n.gate == "tag" || (n.gate != "publish" && n.land))
-        })
+        .filter(|n| schedulable(n) && !held.contains_key(n.id.as_str()))
         .collect();
     if active.is_empty() {
         return (Vec::new(), Vec::new(), 0);
@@ -2375,6 +2503,63 @@ fn detect_cross_conflicts(lives: &[Live], waves: &[ScheduleWave]) -> Vec<Conflic
     conflicts
 }
 
+/// Turn each `branch = "NAME"` of a manifest into the landed `rev`, one commit a
+/// dependency, each written on top of the ones before it.
+fn branch_bumps(lines: &mut Vec<String>, n: &Live, rewrites: &[Rewrite]) -> bool {
+    let mut files: BTreeMap<&str, Vec<&Rewrite>> = BTreeMap::new();
+    for rw in rewrites {
+        if rw.consumer == n.id && rw.kind == "branch-sha" {
+            files.entry(&rw.file).or_default().push(rw);
+        }
+    }
+    if files.is_empty() {
+        return false;
+    }
+    // After a sync the file holds the changes of the base too.
+    let mut from = n.head_sha.clone();
+    if n.sync == "no-ff" && !n.base_ref.is_empty() {
+        let (clean, tree, _) = gitutil::merge_tree(&n.dir, &n.head_sha, &n.base_ref);
+        if clean && !tree.is_empty() {
+            from = tree;
+        }
+    }
+    let mut moved = false;
+    for (file, bumps) in files {
+        let shown = gitutil::git(&n.dir, &["show", &format!("{from}:{file}")]);
+        if shown.status != 0 {
+            continue;
+        }
+        let mut text = shown.stdout;
+        for rw in bumps {
+            let mut places: Vec<Range<usize>> = scan::cargo_pins(&text, file)
+                .into_iter()
+                .filter(|pin| pin.dep == rw.dep && pin.url == rw.url)
+                .filter(|pin| {
+                    pin.spec
+                        .strip_prefix("branch ")
+                        .is_some_and(|b| b.trim() == rw.old)
+                })
+                .filter_map(|pin| pin.span)
+                .collect();
+            if places.is_empty() {
+                continue;
+            }
+            // From the end, so that the earlier places stay where they are.
+            places.sort_by_key(|at| std::cmp::Reverse(at.start));
+            for at in places {
+                text.replace_range(at, &format!("rev = \"{}\"", rw.new_sha));
+            }
+            lines.push(format!(
+                "printf '%s' {} > {}",
+                sh_quote(&text),
+                sh_quote(file)
+            ));
+            moved |= sh_commit(lines, &[file.to_string()], &format!("bump {}", rw.dep));
+        }
+    }
+    moved
+}
+
 fn block_lines(n: &Live, rewrites: &[Rewrite], ws: &Workspace) -> Vec<String> {
     let mut lines = Vec::new();
     lines.push(format!(
@@ -2400,6 +2585,8 @@ fn block_lines(n: &Live, rewrites: &[Rewrite], ws: &Workspace) -> Vec<String> {
         lines.push(format!("git merge --no-ff {}", sh_quote(&n.base_ref)));
         moved = true;
     }
+    // These write whole files, so they go before the bumps that edit in place.
+    moved |= branch_bumps(&mut lines, n, rewrites);
     for rw in rewrites.iter().filter(|r| r.consumer == n.id) {
         match rw.kind.as_str() {
             "cargo" => {
@@ -2483,28 +2670,6 @@ fn block_lines(n: &Live, rewrites: &[Rewrite], ws: &Workspace) -> Vec<String> {
                 lines.push("git add -- Cargo.toml".into());
                 lines.push("git commit -m 'drop patch'".into());
                 moved = true;
-            }
-            "branch-sha" => {
-                let spec = format!("{}:{}", n.head_sha, rw.file);
-                let shown = gitutil::git(&n.dir, &["show", &spec]);
-                let current = if shown.status == 0 {
-                    shown.stdout
-                } else {
-                    String::new()
-                };
-                let from = format!("branch = \"{}\"", rw.old);
-                let to = format!("rev = \"{}\"", rw.new_sha);
-                let rewritten = current.replace(&from, &to);
-                lines.push(format!(
-                    "printf '%s' {} > {}",
-                    sh_quote(&rewritten),
-                    sh_quote(&rw.file)
-                ));
-                moved |= sh_commit(
-                    &mut lines,
-                    std::slice::from_ref(&rw.file),
-                    &format!("bump {}", rw.dep),
-                );
             }
             "meta" => {
                 let expr = format!("s/{}/{}/g", rw.old, rw.new_sha);
@@ -2643,7 +2808,11 @@ mod tests {
         git(&["config", "user.name", "Rohit Goswami"]);
         git(&["config", "commit.gpgsign", "false"]);
         let branch = "/&.|*[]\\\n";
-        let body = format!("branch = \"{branch}\"\n");
+        let url = "https://github.com/example/topic";
+        let body = format!(
+            "[dependencies]\ntopic = {{ git = \"{url}\", branch = {} }}\n",
+            toml::Value::String(branch.into())
+        );
         fs::write(dir.join("Cargo.toml"), &body).unwrap();
         git(&["add", "Cargo.toml"]);
         git(&["commit", "-qm", "pin"]);
@@ -2659,12 +2828,12 @@ mod tests {
             consumer: "anneal".into(),
             kind: "branch-sha".into(),
             dep: "topic".into(),
-            old: branch.to_string(),
+            old: branch.trim().to_string(),
             new_sha: new_sha.into(),
             file: "Cargo.toml".into(),
             extra: Vec::new(),
             depth: String::new(),
-            url: String::new(),
+            url: url.into(),
             recipes: Vec::new(),
         };
         let ws: Workspace = toml::from_str("").unwrap();
@@ -2680,7 +2849,10 @@ mod tests {
         let ran = Command::new("sh").arg(&script).status().unwrap();
         assert!(ran.success(), "{text}");
         let got = fs::read_to_string(dir.join("Cargo.toml")).unwrap();
-        assert_eq!(got, format!("rev = \"{new_sha}\"\n"));
+        assert_eq!(
+            got,
+            format!("[dependencies]\ntopic = {{ git = \"{url}\", rev = \"{new_sha}\" }}\n")
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
