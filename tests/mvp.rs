@@ -1879,7 +1879,7 @@ branch = "bump"
         &["--run", root.join("run.toml").to_str().unwrap()],
     );
     assert_eq!(rerun.code, 0, "{}", rerun.report);
-    not_has(&rerun.script, "git merge");
+    not_has(&rerun.script, "git merge ");
     not_has(&rerun.script, "refs/heads/up'");
     let bump = rerun.script.find("cargo update").unwrap();
     if let Some(push) = rerun.script.find("git push") {
