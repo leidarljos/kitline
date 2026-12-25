@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `kitline restack` works behind a git guard that refuses another
+  `core.hooksPath`. With `KITLINE_GIT_CONFIG=operator` it leaves the
+  hooks path alone, so the hooks in effect run. It stops when a hook
+  changes a commit's `Kitline-Change` line or author. In the default
+  mode restack still runs no hook, and the error names the variable
+  when the guard refuses.
+
 ## 0.7.1 - 2026-12-25
 
 ### Fixed

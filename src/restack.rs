@@ -7,11 +7,18 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::gitutil;
+use kitline_core::gitenv::{self, Mode};
+
+const AFTER_HELP: &str = "\
+The replay runs no hook. With KITLINE_GIT_CONFIG=operator it leaves
+core.hooksPath alone, for a git guard that refuses another one, and the hooks
+in effect run. A hook that changes a Kitline-Change or an author stops the run.";
 
 #[derive(Parser)]
 #[command(
     name = "kitline restack",
-    about = "Replay each commit of BASE..TIP onto a new base"
+    about = "Replay each commit of BASE..TIP onto a new base",
+    after_help = AFTER_HELP
 )]
 struct RestackCli {
     /// Commit range BASE..TIP. BASE must be an ancestor of TIP.
@@ -308,7 +315,7 @@ fn load_changes(
 fn replay_series(prep: &Prepared, session: &TempWt) -> Result<Outcome, String> {
     let mut rows = Vec::with_capacity(prep.commits.len());
     for (sha, change) in prep.commits.iter().zip(prep.changes.iter()) {
-        match replay_one(session, sha) {
+        match replay_one(session, sha, change) {
             Ok(new_sha) => {
                 rows.push(Row {
                     change: change.clone(),
@@ -349,7 +356,7 @@ fn replay_series(prep: &Prepared, session: &TempWt) -> Result<Outcome, String> {
     Ok(Outcome::Done { rows, tip })
 }
 
-fn replay_one(session: &TempWt, sha: &str) -> Result<String, PickError> {
+fn replay_one(session: &TempWt, sha: &str, change: &str) -> Result<String, PickError> {
     let out = git_replay(
         &session.wt,
         &session.hooks,
@@ -363,7 +370,11 @@ fn replay_one(session: &TempWt, sha: &str) -> Result<String, PickError> {
         ],
     );
     if out.status == 0 {
-        return head_of(&session.wt).map_err(PickError::Failed);
+        let new = head_of(&session.wt).map_err(PickError::Failed)?;
+        if !hooks_are_off() {
+            check_kept(&session.repo, sha, &new, change).map_err(PickError::Failed)?;
+        }
+        return Ok(new);
     }
     let paths = unmerged(&session.wt);
     if paths.is_empty() {
@@ -371,6 +382,44 @@ fn replay_one(session: &TempWt, sha: &str) -> Result<String, PickError> {
     } else {
         Err(PickError::Conflict(paths))
     }
+}
+
+/// A hook can rewrite the message, or the whole commit from `post-commit`.
+fn check_kept(repo: &Path, old: &str, new: &str, change: &str) -> Result<(), String> {
+    if change != "-" {
+        let now = load_changes(repo, &[new.to_string()], true)?.remove(0);
+        if now != change {
+            return Err(if now == "-" {
+                format!("a hook removed Kitline-Change {change}")
+            } else {
+                format!("a hook changed Kitline-Change {change} to {now}")
+            });
+        }
+    }
+    let (was, now) = (author_of(repo, old)?, author_of(repo, new)?);
+    if was != now {
+        return Err(format!("a hook changed the author {was} to {now}"));
+    }
+    Ok(())
+}
+
+fn author_of(repo: &Path, sha: &str) -> Result<String, String> {
+    let out = gitutil::git(
+        repo,
+        &[
+            "log",
+            "-1",
+            "--encoding=UTF-8",
+            "--date=raw",
+            "--format=%an <%ae> %ad",
+            "--end-of-options",
+            sha,
+        ],
+    );
+    if out.status != 0 {
+        return Err(first_line(&out.stderr, &out.stdout));
+    }
+    Ok(out.stdout.trim_end_matches('\n').to_string())
 }
 
 fn classify_rows(repo: &Path, rows: &mut [Row]) -> Result<(), String> {
@@ -655,22 +704,38 @@ fn email_rejected(email: &str) -> bool {
     email.bytes().any(|byte| byte == b'\n' || byte == b'>')
 }
 
-/// Replay git calls share one empty hooks directory so repository hooks do not run.
-/// `move_ref` uses this helper, so the `--update-ref` move skips those hooks too.
+/// In operator mode the hooks path stays as it is: a guard in front of git
+/// cannot tell an empty directory from a caller that switches its hooks off.
+fn hooks_are_off() -> bool {
+    gitenv::mode() == Mode::Hermetic
+}
+
+/// Whether git takes the empty hooks directory. `git version` reads no
+/// repository and runs no hook, so only a guard in front of git can refuse it.
+fn guard_refuses(dir: &Path, hooks: &Path) -> bool {
+    hooks_are_off()
+        && git_replay(dir, hooks, None, &["version"]).status != 0
+        && gitutil::git(dir, &["version"]).status == 0
+}
+
+/// Hermetic replay git calls share one empty hooks directory so no hook runs.
+/// `move_ref` uses this helper, so the `--update-ref` move skips hooks too.
 fn git_replay(
     dir: &Path,
     hooks: &Path,
     committer: Option<&Committer>,
     args: &[&str],
 ) -> gitutil::GitOut {
-    let hook = match hooks_config(hooks) {
-        Ok(value) => value,
-        Err(err) => return git_failed(err),
-    };
     let mut cmd = gitutil::git_cmd(dir);
     keep_identity(&mut cmd);
     apply_operator_committer(&mut cmd, committer);
-    cmd.arg("-c").arg(hook).args(args);
+    if hooks_are_off() {
+        match hooks_config(hooks) {
+            Ok(hook) => cmd.arg("-c").arg(hook),
+            Err(err) => return git_failed(err),
+        };
+    }
+    cmd.args(args);
     spawn_replay(cmd, replay_label(args))
 }
 
@@ -746,10 +811,17 @@ impl TempWt {
         );
         if added.status != 0 {
             cleanup_worktree(repo, &hooks, committer.as_ref(), &spec);
-            return Err(format!(
+            let mut message = format!(
                 "restack: worktree: {}",
                 first_line(&added.stderr, &added.stdout)
-            ));
+            );
+            if guard_refuses(repo, &hooks) {
+                message.push_str(&format!(
+                    "\nrestack: git refuses another core.hooksPath here. Set {}=operator to replay with the hooks that are in effect.",
+                    gitenv::MODE_ENV
+                ));
+            }
+            return Err(message);
         }
         Ok(Self {
             repo: repo.to_path_buf(),
