@@ -3736,18 +3736,12 @@ fn prune_non_ancestor_writes_a_thin_bundle_smaller_than_full() {
     let (full_repo, full_plan, _) = landed_side(&full_root);
     let full = full_root.join("full.bundle");
     let full_manifest = full_root.join("full.tsv");
-    kit_ok(&[
-        "triage",
-        "prune",
-        full_plan.to_str().unwrap(),
-        "--full-bundle",
-        "--bundle",
-        full.to_str().unwrap(),
-        "--manifest",
-        full_manifest.to_str().unwrap(),
-        "--no-auto-prune-backups",
-        "--apply",
-    ]);
+    let args = full_prune_args(&full_plan, &full, &full_manifest);
+    if !git_makes_whole_bundles(&full_root, &full_repo) {
+        assert_full_prune_refused(&full_repo, &full_root, &kit(&args));
+        return;
+    }
+    kit_ok(&args);
     let full_text = fs::read_to_string(&full_manifest).unwrap();
     assert!(full_text.contains("# bundle_mode: full\n"), "{full_text}");
     git(&full_repo, &["bundle", "verify", full.to_str().unwrap()]);
@@ -3756,6 +3750,89 @@ fn prune_non_ancestor_writes_a_thin_bundle_smaller_than_full() {
     if let Some(path) = std::env::var_os("KITLINE_SIZE_NOTE") {
         fs::write(path, format!("thin {thin_len}\nfull {full_len}\n")).unwrap();
     }
+}
+
+fn full_prune_args<'a>(plan: &'a Path, bundle: &'a Path, manifest: &'a Path) -> [&'a str; 10] {
+    [
+        "triage",
+        "prune",
+        plan.to_str().unwrap(),
+        "--full-bundle",
+        "--bundle",
+        bundle.to_str().unwrap(),
+        "--manifest",
+        manifest.to_str().unwrap(),
+        "--no-auto-prune-backups",
+        "--apply",
+    ]
+}
+
+/// False on a machine whose git guard refuses a bundle of a whole repository.
+fn git_makes_whole_bundles(root: &Path, repo: &Path) -> bool {
+    let probe = root.join("probe.bundle");
+    let made = Command::new("git")
+        .args(["bundle", "create", "-q", probe.to_str().unwrap(), "HEAD"])
+        .current_dir(repo)
+        .output()
+        .unwrap();
+    let _ = fs::remove_file(&probe);
+    made.status.success()
+}
+
+fn assert_full_prune_refused(repo: &Path, root: &Path, out: &std::process::Output) {
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_ne!(out.status.code(), Some(0), "{err}");
+    for want in ["nothing was deleted", "--full-bundle", "--no-bundle"] {
+        assert!(err.contains(want), "{err}");
+    }
+    assert!(
+        ref_names(repo).contains("refs/heads/topic"),
+        "topic is gone"
+    );
+    assert!(!root.join("full.bundle").exists(), "a bundle was left");
+    assert!(!root.join("full.tsv").exists(), "a manifest was left");
+}
+
+#[test]
+fn full_bundle_behind_a_guard_deletes_nothing() {
+    let root = tmp();
+    let (repo, plan, _) = landed_side(&root);
+    let guard = root.join("git-guard");
+    write_exec(
+        &guard,
+        "#!/bin/sh\n\
+         case \" $* \" in\n\
+         *' bundle create '*' ^'*) ;;\n\
+         *' bundle create '*) echo 'guard: whole bundle refused' >&2; exit 1 ;;\n\
+         esac\n\
+         exec git \"$@\"\n",
+    );
+    let prune = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_kitline"))
+            .args(args)
+            .env("KITLINE_GIT", &guard)
+            .output()
+            .unwrap()
+    };
+    let bundle = root.join("full.bundle");
+    let manifest = root.join("full.tsv");
+    let args = full_prune_args(&plan, &bundle, &manifest);
+    let refused = prune(&args);
+    assert_full_prune_refused(&repo, &root, &refused);
+    let err = String::from_utf8_lossy(&refused.stderr);
+    assert!(err.contains("guard: whole bundle refused"), "{err}");
+
+    let normal: Vec<&str> = args
+        .iter()
+        .copied()
+        .filter(|arg| *arg != "--full-bundle")
+        .collect();
+    let pruned = prune(&normal);
+    let err = String::from_utf8_lossy(&pruned.stderr);
+    assert_eq!(pruned.status.code(), Some(0), "{err}");
+    assert!(!ref_names(&repo).contains("refs/heads/topic"));
+    let text = fs::read_to_string(&manifest).unwrap();
+    assert!(text.contains("# bundle_mode: thin\n"), "{text}");
 }
 
 #[test]

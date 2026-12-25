@@ -124,7 +124,10 @@ posts.
 =recipe.toml= and exit 2 without it.
 =publish --pending --strict= exits 2 because pending runs have no
 report to check.
-=ci-run.sh= takes a relative output directory.
+=ci-run.sh= takes a relative output directory and a clone that has the
+base of the request. =repo.bundle= holds only the commits after it.
+=--base= sets the base. Without it, it is where the commit left the
+default branch of =origin=.
 =publish --json= and =--dry-run= scan output raw and across every
 decoded string literal, failing closed on unscannable bodies.
 A secret match exits 6 with empty stdout and a stderr line naming
@@ -143,7 +146,8 @@ statuses and comments to that file.
 
 This example keeps its recipe beside the repository. The file
 =owner-repo.toml= corresponds to =owner/repo=. Both recipe lookup and
-request staging use that directory. The last command prints the
+request staging use that directory. The sample has no =origin=, so
+=--base= names the commit itself. The last command prints the
 status that would be published.
 
 #+begin_src sh
@@ -161,9 +165,9 @@ status that would be published.
     printf '%s\n' 'version = 1' '[[job]]' 'name = "test"' '[[job.step]]' \
       'name = "unit"' 'run = "cat sample.txt"' > "$run/recipes/owner-repo.toml"
     kitline report recipe . --sha HEAD --repo owner/repo --override-dir "$run/recipes"
-    kitline report request . --sha HEAD --out "$run/req" --repo owner/repo \
+    kitline report request . --sha HEAD --base HEAD --out "$run/req" --repo owner/repo \
       --override-dir "$run/recipes"
-    sh "$run/req/ci-run.sh" "$run/out"
+    sh "$run/req/ci-run.sh" "$run/out" "$run/repo"
     kitline report verify "$run/out" --request "$run/req" --repo . --strict
     kitline report publish "$run/out" --repo owner/repo --request "$run/req" \
       --repo-dir . --status --dry-run

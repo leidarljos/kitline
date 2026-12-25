@@ -2,8 +2,23 @@
 
 ## Unreleased
 
+### Changed
+
+- `kitline report request` bundles only the commits after a base: where
+  the commit left the default branch of `origin`, or `--base REV`. A
+  repository with no `origin` needs `--base`.
+- `ci-run.sh` takes a clone of the repository, and `NAME=CLONE` for each
+  sibling. A clone without the base stops the run with the name of the
+  missing commit. A runner that has no clone can no longer run a
+  request.
+
 ### Fixed
 
+- `kitline report request` works behind a git guard that refuses a
+  bundle of a whole repository.
+- `kitline triage prune --full-bundle` says that nothing was deleted
+  when git refuses the bundle, and names the normal backup and
+  `--no-bundle`.
 - `kitline restack` works behind a git guard that refuses another
   `core.hooksPath`. With `KITLINE_GIT_CONFIG=operator` it leaves the
   hooks path alone, so the hooks in effect run. It stops when a hook
