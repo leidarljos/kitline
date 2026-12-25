@@ -4861,3 +4861,125 @@ fn a_git_pin_without_a_ref_follows_the_default_branch() {
     assert_eq!(cloned.code, 0, "{}", cloned.report);
     pins(&cloned.report, "develop");
 }
+
+#[test]
+fn a_branch_pin_matches_every_spelling_of_the_branch() {
+    let root = tmp();
+    let grid = init(&root, "grid");
+    let trunk = rev(&grid, "develop");
+    git(
+        &grid,
+        &["update-ref", "refs/remotes/origin/develop", &trunk],
+    );
+    git(&grid, &["update-ref", "refs/remotes/fork/develop", &trunk]);
+    branch_new(&grid, "topic");
+    ahead(&grid);
+    for (name, branch) in [("app", "develop"), ("near", "topic")] {
+        let app = init(&root, name);
+        let pin = format!(
+            "[dependencies]\ngrid = {{ git = \"https://github.com/example/grid\", branch = \"{branch}\" }}\n"
+        );
+        write_file(&app, "Cargo.toml", &cargo_pkg(name, &pin));
+        commit_all(&app, "pin");
+        branch_new(&app, "bump");
+        ahead(&app);
+    }
+    let report = |name: &str, base: &str, branch: &str| {
+        let ws = [
+            node("grid", "grid", base, branch),
+            node("app", name, "develop", "bump"),
+        ]
+        .concat();
+        let out = plan(&root, &ws, &[]);
+        assert_eq!(out.code, 0, "{}", out.report);
+        out.report
+    };
+    for base in [
+        "develop",
+        "refs/heads/develop",
+        "refs/remotes/origin/develop",
+        "refs/remotes/fork/develop",
+        "origin/develop",
+    ] {
+        let got = report("app", base, "topic");
+        has(&got, "edge: grid -> app branch\n");
+        has(&got, "wave 1: grid\nwave 2: app\n");
+    }
+    for branch in ["topic", "refs/heads/topic"] {
+        let got = report("near", "develop", branch);
+        has(&got, "edge: grid -> app cargo\n");
+    }
+
+    // The trunk against itself lands nothing, but a local trunk that is ahead of
+    // the remote one does.
+    for (base, branch) in [
+        ("develop", "refs/heads/develop"),
+        ("refs/heads/develop", "develop"),
+    ] {
+        not_has(&report("app", base, branch), "edge: grid -> app");
+    }
+    let tracking = "refs/remotes/origin/develop";
+    for base in [tracking, "develop"] {
+        let ws = [
+            node("grid", "grid", base, tracking).replace("\n\n", "\nland = false\n\n"),
+            node("app", "app", "develop", "bump"),
+        ]
+        .concat();
+        let out = plan(&root, &ws, &[]);
+        assert_eq!(out.code, 0, "{}", out.report);
+        not_has(&out.report, "edge: grid -> app");
+        has(&out.script, "git push origin");
+    }
+    checkout(&grid, "develop");
+    ahead(&grid);
+    let got = report("app", "refs/remotes/origin/develop", "develop");
+    has(&got, "edge: grid -> app cargo\n");
+}
+
+#[test]
+fn gh_gets_the_branch_name_of_the_base() {
+    let root = tmp();
+    let app = init(&root, "app");
+    branch_new(&app, "parent");
+    ahead(&app);
+    let tip = rev(&app, "HEAD");
+    git(&app, &["update-ref", "refs/remotes/origin/parent", &tip]);
+    branch_new(&app, "child");
+    write_file(&app, "child.txt", "1\n");
+    commit_all(&app, "child");
+    // The remote parent is a commit of its own, whatever the local one is at.
+    checkout(&app, "parent");
+    write_file(&app, "parent.txt", "1\n");
+    commit_all(&app, "more");
+    let parent = node("parent", "app", "develop", "parent");
+    for base in [
+        "parent",
+        "refs/heads/parent",
+        "refs/remotes/origin/parent",
+        "origin/parent",
+    ] {
+        let child = node("child", "app", base, "child");
+        let alone = plan(
+            &root,
+            &format!("{}\nopen_pr = true\n", child.trim_end()),
+            &[],
+        );
+        assert_eq!(alone.code, 0, "{}", alone.report);
+        has(
+            &alone.script,
+            "gh pr list --head 'child' --base 'parent' --state all",
+        );
+        has(
+            &alone.script,
+            "gh pr create --head 'child' --base 'parent' --title 'child'\n",
+        );
+        let both = plan(&root, &format!("{parent}{child}"), &[]);
+        assert_eq!(both.code, 0, "{}", both.report);
+        assert_eq!(
+            both.report.contains("edge: parent -> child restack\n"),
+            !base.contains("origin/"),
+            "{}",
+            both.report
+        );
+    }
+}

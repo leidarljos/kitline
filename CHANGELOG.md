@@ -8,6 +8,10 @@
   nodes share one clone.
 - A stacked node that does not contain its parent's tip is scheduled in a
   later wave than its parent.
+- A branch pin matches its upstream node also when that node writes its
+  base as `refs/heads/NAME` or `refs/remotes/origin/NAME`.
+- The script gives `gh` a branch name also when `base` is written as a
+  ref.
 - Records and `wrap-file` pins are read against every node of a
   repository, and a bump commits the `Cargo.lock` it changed.
 - A node that waits for a closed, refused, or held node is in no wave.
