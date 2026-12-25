@@ -388,7 +388,9 @@ fn replay_one(session: &TempWt, sha: &str, change: &str) -> Result<String, PickE
 fn check_kept(repo: &Path, old: &str, new: &str, change: &str) -> Result<(), String> {
     if change != "-" {
         let now = load_changes(repo, &[new.to_string()], true)?.remove(0);
-        if now != change {
+        // git drops a `change-id` header in the replay, so only a trailer can be
+        // missing because of a hook.
+        if now != change && (now != "-" || has_trailer(repo, old)?) {
             return Err(if now == "-" {
                 format!("a hook removed Kitline-Change {change}")
             } else {
@@ -403,7 +405,19 @@ fn check_kept(repo: &Path, old: &str, new: &str, change: &str) -> Result<(), Str
     Ok(())
 }
 
+fn has_trailer(repo: &Path, sha: &str) -> Result<bool, String> {
+    let message = log_format(repo, sha, "%B")?;
+    kitline_core::read(&message)
+        .map(|id| id.is_some())
+        .map_err(|err| err.to_string())
+}
+
 fn author_of(repo: &Path, sha: &str) -> Result<String, String> {
+    log_format(repo, sha, "%an <%ae> %ad")
+}
+
+fn log_format(repo: &Path, sha: &str, format: &str) -> Result<String, String> {
+    let format = format!("--format={format}");
     let out = gitutil::git(
         repo,
         &[
@@ -411,7 +425,7 @@ fn author_of(repo: &Path, sha: &str) -> Result<String, String> {
             "-1",
             "--encoding=UTF-8",
             "--date=raw",
-            "--format=%an <%ae> %ad",
+            &format,
             "--end-of-options",
             sha,
         ],

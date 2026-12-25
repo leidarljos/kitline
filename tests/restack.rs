@@ -1656,3 +1656,43 @@ fn operator_mode_stops_when_a_hook_changes_the_author() {
         "a hook changed the author Ada <ada@example.invalid>",
     );
 }
+
+#[test]
+fn operator_mode_replays_a_commit_with_the_change_id_in_its_header_only() {
+    let mut series = guarded_series();
+    let id = series.changes[1].clone();
+    let old = git(&series.repo, &["cat-file", "commit", &series.old[0]]);
+    let headers = old.split_once("\n\n").unwrap().0;
+    let object = series.scratch.path().join("object");
+    fs::write(&object, format!("{headers}\nchange-id {id}\n\nfeat: jj\n")).unwrap();
+    let jj = git(
+        &series.repo,
+        &[
+            "hash-object",
+            "-t",
+            "commit",
+            "-w",
+            object.to_str().unwrap(),
+        ],
+    );
+    git(&series.repo, &["update-ref", "refs/heads/feature", &jj]);
+    series.old[1] = jj.clone();
+
+    let out = series.restack(Some("operator"));
+    assert_eq!(out.status.code(), Some(0), "{}", combined(&out));
+    let stdout = text(&out.stdout);
+    let rows = rows_of(&stdout);
+    assert_eq!(rows.len(), 1, "{stdout}");
+    assert_eq!(rows[0][..2], [id.as_str(), jj.as_str()]);
+    assert_eq!(series.feature(), rows[0][2]);
+
+    git(&series.repo, &["update-ref", "refs/heads/feature", &jj]);
+    let other = &series.changes[0];
+    series.hook(
+        "prepare-commit-msg",
+        &format!("#!/bin/sh\nprintf '\\nKitline-Change: %s\\n' {other} >> \"$1\"\n"),
+    );
+    let out = series.restack(Some("operator"));
+    let needle = format!("a hook changed Kitline-Change {id} to {other}");
+    series.assert_stopped(&out, 1, &needle);
+}
