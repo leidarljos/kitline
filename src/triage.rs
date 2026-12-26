@@ -1247,12 +1247,7 @@ fn remote_branch_for_delete(full_ref: &[u8], remote: &str) -> Result<String, Str
 
 fn sha256_file(path: &Path) -> Result<String, String> {
     let bytes = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    let digest = Sha256::digest(&bytes);
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        hex.push_str(&format!("{byte:02x}"));
-    }
-    Ok(hex)
+    Ok(hex(&Sha256::digest(&bytes)))
 }
 
 struct PrunePick<'a> {
