@@ -2320,17 +2320,6 @@ fn unrelated_history_grades_tree_equal_rewritten_root_and_partial() {
         &repo,
         &["checkout", "-q", "-b", "old-rewritten-root", &rw_root],
     );
-    fs::write(repo.join("b.txt"), "feature one\n").unwrap();
-    git(&repo, &["add", "b.txt"]);
-    git(&repo, &["commit", "-qm", "short msg"]);
-    // Also add a commit whose tree does not equal trunk_mid_tree? No, b.txt matches trunk_mid_tree,
-    // so change a harmless second commit? Wait: if tip tree == trunk_mid_tree, tree-equal fires first!
-    // To specifically test rewritten-root (where tip tree differs from any trunk commit),
-    // apply feature two directly on top of rw_root (skipping b.txt): root matches tree, second matches patch-id!
-    git(
-        &repo,
-        &["checkout", "-q", "-B", "old-rewritten-root", &rw_root],
-    );
     fs::write(repo.join("c.txt"), "feature two\n").unwrap();
     git(&repo, &["add", "c.txt"]);
     git(&repo, &["commit", "-qm", "short msg"]);
