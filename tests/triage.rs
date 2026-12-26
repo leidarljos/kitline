@@ -1,3 +1,4 @@
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
@@ -3718,7 +3719,12 @@ fn prune_non_ancestor_writes_a_thin_bundle_smaller_than_full() {
         "{text}"
     );
     assert!(text.contains("# bundle_bytes: "), "{text}");
-    assert!(text.contains("# bundle_sha256: "), "{text}");
+    let digest = Sha256::digest(fs::read(&thin).unwrap());
+    let expected: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    assert!(
+        text.contains(&format!("# bundle_sha256: {expected}\n")),
+        "{text}"
+    );
     git(&repo, &["bundle", "verify", thin.to_str().unwrap()]);
     git(
         &repo,
