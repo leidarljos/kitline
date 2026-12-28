@@ -154,6 +154,7 @@ An annotated tag given to =--merge= stands for the commit it names.
 A forge then marks the pull request of that head as merged.
 A branch that another one contains goes first, so each branch of a stack gets its own merge commit.
 A =--merge= run stops at the first branch that does not land. Give the resolution in =--answers=, or merge that branch by hand, and run the same command again. It skips what the target contains and goes on with the rest. With =--push= it first pushes a merge made by hand that the remote does not have.
+It fetches the tip of the remote when this clone does not have it, so a commit that someone else pushed on top of that merge is seen.
 The report is Cap'n Proto or JSON.
 The verdict is =LANDED=, =NOT-USEFUL=, =UNRESOLVED=, =TEST-FAILED=,
 =COMMIT-FAILED=, or =PUSH-FAILED=.

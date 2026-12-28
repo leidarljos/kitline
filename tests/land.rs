@@ -1676,6 +1676,33 @@ fn merge_by_hand_is_pushed_by_the_next_run() {
     assert!(!stdout(&out).contains("pushed now"), "{}", combined(&out));
     assert_eq!(git(&bare, &["rev-parse", "joined"]), ahead);
 
+    // Someone else pushed on top of it, and this clone has not fetched that.
+    let other = scratch.path().join("other");
+    git(
+        &repo,
+        &[
+            "clone",
+            "-q",
+            "-b",
+            "joined",
+            bare.to_str().unwrap(),
+            other.to_str().unwrap(),
+        ],
+    );
+    commit_file(
+        &other,
+        scratch.path(),
+        "theirs.txt",
+        "1\n",
+        "feat: theirs\n",
+    );
+    let theirs = head(&other);
+    git(&other, &["push", "-q", "origin", "joined"]);
+    let out = land(&repo, &args);
+    assert_code(&out, 0);
+    assert!(!stdout(&out).contains("pushed now"), "{}", combined(&out));
+    assert_eq!(git(&bare, &["rev-parse", "joined"]), theirs);
+
     // A push that the remote refuses is no success.
     git(&bare, &["update-ref", "-d", "refs/heads/joined"]);
     fs::write(bare.join("hooks/pre-receive"), "#!/bin/sh\nexit 1\n").unwrap();

@@ -16,6 +16,8 @@
 
 ** Fixed
 
+- =kitline land --merge --push= fetches the tip of the remote when this clone does not have it.
+  When someone else had pushed on top of a merge made by hand, the next run pushed the older tip and reported a failed push.
 - The plan drops a cover that a pin or a contract holds, and takes the next open node that contains the head.
   A trunk with a pull request of its own can be a cover.
   A head inside a cover that lands on another branch waits for that cover when it needs something the cover brings in, and the cover of such a waiting head comes in with a larger cover.

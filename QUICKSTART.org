@@ -79,6 +79,7 @@ To join open pull requests in one branch, with a merge commit for each,
 use =--merge= and =--into=. The run stops at the first conflict. Merge that
 branch by hand, or answer the conflict, and run the same command again.
 With =--push=, that next run pushes a merge made by hand that the remote does not have.
+It fetches the tip of the remote first when this clone does not have it.
 
 #+begin_src sh
 kitline land --trunk origin/main --into joined --merge --branch feat/one --branch feat/two
