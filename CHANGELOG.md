@@ -18,6 +18,15 @@
   report says `covered by: ID` in place of a refusal, and what waited for
   the covered node waits for `ID`.
 
+### Changed
+
+- The `capnp` crate is 0.28.7. `crates/kitline-core/src/kitline_capnp.rs` is
+  regenerated from `schema/kitline.capnp` with capnpc 0.28.5 and capnp 1.5.0.
+  The schema is unchanged, so the wire format is unchanged. capnp 0.28 passes
+  the capability table into `imbue` directly and has no `CapTableReader` or
+  `CapTableBuilder`, which the capnpc 0.27 bindings named. `claimdag` and
+  `deedar` still link capnp 0.27.3.
+
 ### Fixed
 
 - The encoded log upload stays within 8 MiB. Large steps retain excerpts
