@@ -72,6 +72,7 @@ struct Live {
     needs: Vec<String>,
     supersedes: String,
     superseded_by: String,
+    covered_by: String,
     companions: Vec<String>,
     generated: Vec<String>,
     gate: String,
@@ -286,6 +287,7 @@ fn build(cli: &Cli) -> Result<Report, String> {
     }
 
     mark_supersede(&mut lives);
+    mark_covered(&mut lives);
     add_ancestry(&lives, &mut edges);
     add_stale_stacks(&lives, &mut edges);
     add_needs(&lives, &mut edges);
@@ -325,6 +327,10 @@ fn build(cli: &Cli) -> Result<Report, String> {
                 note: String::new(),
                 private,
             });
+            // The node that brings this head in has pins of its own.
+            if !lives[i].covered_by.is_empty() {
+                continue;
+            }
             match_pin(
                 &ws,
                 &run,
@@ -367,6 +373,8 @@ fn build(cli: &Cli) -> Result<Report, String> {
     sibling_notes(&lives, &mut notes);
     stacked_heads(&mut lives);
     restack_notes(&mut lives);
+
+    order_after_cover(&lives, &mut edges);
 
     let ids: Vec<String> = lives.iter().map(|n| n.id.clone()).collect();
     let graph: Vec<(String, String)> = edges
@@ -777,6 +785,7 @@ fn inspect(node: &crate::model::Node, ws: &Workspace, ws_dir: &Path) -> Result<L
         needs: node.needs.clone(),
         supersedes: node.supersedes.clone().unwrap_or_default(),
         superseded_by: String::new(),
+        covered_by: String::new(),
         companions,
         generated: node.generated.clone(),
         gate,
@@ -923,6 +932,105 @@ fn mark_supersede(lives: &mut [Live]) {
         if let Some(old) = lives.iter_mut().find(|n| n.id == old_id) {
             old.superseded_by = new_id;
         }
+    }
+}
+
+/// A node that cannot land by itself, but whose head is contained in one that
+/// can, comes in with it. It gets no wave of its own.
+fn mark_covered(lives: &mut [Live]) {
+    let mut found: Vec<(usize, String)> = Vec::new();
+    for (i, n) in lives.iter().enumerate() {
+        if n.kind == "gate" || n.done || !n.land || !n.superseded_by.is_empty() {
+            continue;
+        }
+        if n.refused.is_empty() || !n.refused.iter().all(|r| about_own_base(r)) {
+            continue;
+        }
+        let cover = lives
+            .iter()
+            .filter(|c| {
+                c.repo == n.repo
+                    && c.kind != "gate"
+                    && schedulable(c)
+                    && !on_open_branch(c, lives)
+                    && gitutil::strict_ancestor(&c.dir, &n.head_sha, &c.head_sha)
+                    && lands_on_trunk_of(c, n, lives)
+            })
+            .min_by(|a, b| a.ahead.cmp(&b.ahead).then(a.id.cmp(&b.id)));
+        if let Some(cover) = cover {
+            found.push((i, cover.id.clone()));
+        }
+    }
+    for (i, cover) in found {
+        let why = lives[i].refused.join(", ");
+        lives[i].refused.clear();
+        // The public report prints the notes of a public node.
+        let secret = !lives[i].private && lives.iter().any(|n| n.id == cover && n.private);
+        let name = if secret { "a private node" } else { &cover };
+        let note = format!("covered by: {name} contains this head ({why})");
+        lives[i].notes.push(note);
+        lives[i].covered_by = cover;
+    }
+}
+
+/// The refusals that say how a head stands to its own base. They do not
+/// matter when the head lands through another branch.
+fn about_own_base(reason: &str) -> bool {
+    [
+        "merge-tree conflict",
+        "unresolved base ",
+        "ancestor failure",
+        "base pull request ",
+    ]
+    .iter()
+    .any(|r| reason.starts_with(r))
+}
+
+fn base_node<'a>(n: &Live, lives: &'a [Live]) -> Option<&'a Live> {
+    lives.iter().find(|p| {
+        p.id != n.id
+            && p.repo == n.repo
+            && p.kind != "gate"
+            && p.pr_state != "closed"
+            && p.superseded_by.is_empty()
+            && !p.branch.is_empty()
+            && same_branch(&p.branch, &n.base_ref)
+    })
+}
+
+fn on_open_branch(n: &Live, lives: &[Live]) -> bool {
+    base_node(n, lives).is_some()
+}
+
+/// Whether landing `cover` brings `n` to where `n` was to go. They share the
+/// trunk, or the workspace says that the pull request of the base has ended. A
+/// base that merely differs may be a release branch that still wants `n`.
+fn lands_on_trunk_of(cover: &Live, n: &Live, lives: &[Live]) -> bool {
+    let mut at = n;
+    for _ in 0..lives.len() {
+        match base_node(at, lives) {
+            Some(parent) => at = parent,
+            None => break,
+        }
+    }
+    same_branch(&at.base_ref, &cover.base_ref)
+        || matches!(at.base_pr_state.as_str(), "closed" | "merged")
+}
+
+/// The node that brings a covered one in takes over its place in the order.
+fn order_after_cover(lives: &[Live], edges: &mut Vec<(String, String, String)>) {
+    let cover: BTreeMap<&str, &str> = lives
+        .iter()
+        .filter(|n| !n.covered_by.is_empty())
+        .map(|n| (n.id.as_str(), n.covered_by.as_str()))
+        .collect();
+    if cover.is_empty() {
+        return;
+    }
+    let old = std::mem::take(edges);
+    for (from, to, kind) in old {
+        let at = |id: &str| cover.get(id).map_or(id.to_string(), |c| c.to_string());
+        add_edge(edges, &at(&from), &at(&to), &kind);
     }
 }
 
@@ -1573,7 +1681,7 @@ fn match_pin(
     let mut contained = Vec::new();
     for i in &ups {
         let n = &lives[*i];
-        if n.head_sha.is_empty() || n.kind == "gate" {
+        if n.head_sha.is_empty() || n.kind == "gate" || !n.covered_by.is_empty() {
             continue;
         }
         let on_head = gitutil::is_ancestor(&dir, &full, &n.head_sha);
@@ -2304,7 +2412,12 @@ fn ready_ids(lives: &[Live], edges: &[(String, String, String)]) -> Vec<String> 
 }
 
 fn ready_one(n: &Live, lives: &[Live], edges: &[(String, String, String)]) -> bool {
-    if n.suppress || n.fix || !n.superseded_by.is_empty() || !n.refused.is_empty() {
+    if n.suppress
+        || n.fix
+        || !n.superseded_by.is_empty()
+        || !n.covered_by.is_empty()
+        || !n.refused.is_empty()
+    {
         return false;
     }
     let preds_done = edges
@@ -2338,6 +2451,7 @@ fn schedulable(n: &Live) -> bool {
         && !n.suppress
         && !n.fix
         && n.superseded_by.is_empty()
+        && n.covered_by.is_empty()
         && n.refused.is_empty()
         && (n.gate == "tag" || (n.gate != "publish" && n.land))
 }
@@ -2931,6 +3045,7 @@ mod tests {
             needs: Vec::new(),
             supersedes: String::new(),
             superseded_by: String::new(),
+            covered_by: String::new(),
             companions: Vec::new(),
             generated: Vec::new(),
             gate: String::new(),
