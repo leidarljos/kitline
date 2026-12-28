@@ -6,6 +6,11 @@
 
 - `kitline report verify` and `publish` take a relative `--request DIR`
   when the request has a sibling bundle.
+- The planner accepts a pin on `origin/develop` or `origin/main` in a
+  clone that has no local branch of that name. It refused such a pin as
+  absent.
+- A pin on a commit that is in the clone, but on no trunk and in no
+  planned branch, is refused with that reason instead of `pin sha absent`.
 
 ## 0.8.0 - 2026-12-25
 

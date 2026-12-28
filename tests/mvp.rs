@@ -2343,6 +2343,72 @@ branch = "bump"
 }
 
 #[test]
+fn a_pin_on_a_remote_trunk_needs_no_local_branch() {
+    let root = tmp();
+    let source = init(&root, "source");
+    write_file(&source, "src/lib.rs", "pub fn a() {}\n");
+    commit_all(&source, "a");
+    let on_develop = rev(&source, "HEAD");
+    git(&source, &["checkout", "-q", "--orphan", "main"]);
+    commit_all(&source, "main");
+    let on_main = rev(&source, "HEAD");
+    git(&source, &["checkout", "-q", "-b", "side"]);
+    write_file(&source, "src/side.rs", "pub fn side() {}\n");
+    commit_all(&source, "side");
+    let on_side = rev(&source, "HEAD");
+    git(&source, &["checkout", "-q", "develop"]);
+
+    git(&root, &["clone", "-q", "source", "lammpc"]);
+    let up = root.join("lammpc");
+    git(&up, &["checkout", "-q", "--detach"]);
+    git(&up, &["branch", "-q", "-D", "develop"]);
+    assert_eq!(git(&up, &["for-each-ref", "refs/heads"]), "");
+
+    let cons = init(&root, "desk");
+    branch_new(&cons, "bump");
+    for (sha, refused) in [(&on_develop, false), (&on_main, false), (&on_side, true)] {
+        write_file(
+            &cons,
+            "Cargo.toml",
+            &cargo_pkg(
+                "desk",
+                &format!(
+                    "[dependencies]\nlammpc = {{ git = \"https://github.com/example/lammpc\", rev = \"{sha}\" }}\n"
+                ),
+            ),
+        );
+        commit_all(&cons, "pin");
+        let out = plan(
+            &root,
+            r#"
+[[node]]
+id = "lammpc"
+repo = "lammpc"
+path = "lammpc"
+gate = "tag"
+tag = "v1.0.0"
+
+[[node]]
+id = "desk"
+repo = "desk"
+path = "desk"
+base = "develop"
+branch = "bump"
+"#,
+            &[],
+        );
+        assert_eq!(out.code, 0, "{}", out.report);
+        not_has(&out.report, "pin sha absent");
+        let line = format!("refused: pin on no trunk or planned branch {sha}");
+        if refused {
+            has(&out.report, &line);
+        } else {
+            not_has(&out.report, "refused:");
+        }
+    }
+}
+
+#[test]
 fn metadata_rev_resolves_unique_short_sha() {
     let root = tmp();
     let up = init(&root, "lammpc");
