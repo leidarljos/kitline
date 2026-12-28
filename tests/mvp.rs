@@ -4548,6 +4548,53 @@ fn stack_whose_cover_contains_the_follow_up_has_no_cycle() {
 }
 
 #[test]
+fn cover_inside_a_larger_cover_passes_its_place_on() {
+    let root = tmp();
+    let app = joined_pull_request(&root);
+    // `join` covers `old`, and `all` brings in `join` with the `other` it needs.
+    checkout(&app, "develop");
+    let first = git(&app, &["rev-list", "--max-parents=0", "HEAD"]);
+    git(&app, &["checkout", "-qb", "other", first.trim()]);
+    write_file(&app, "shared.txt", "other\n");
+    commit_all(&app, "other");
+    checkout(&app, "develop");
+    branch_new(&app, "side");
+    write_file(&app, "side.txt", "side\n");
+    commit_all(&app, "side");
+    checkout(&app, "join");
+    git(&app, &["checkout", "-qb", "all"]);
+    git(&app, &["merge", "-q", "-s", "ours", "other", "side"]);
+    write_file(&app, "all.txt", "all\n");
+    commit_all(&app, "all");
+    checkout(&app, "develop");
+    branch_new(&app, "later");
+    write_file(&app, "later.txt", "later\n");
+    commit_all(&app, "later");
+
+    let needs = |id: &str, on: &str| {
+        let text = node(id, "app", "develop", id);
+        format!("{}\nneeds = [\"{on}\"]\n\n", text.trim_end())
+    };
+    let ws = [
+        node("old", "app", "develop", "old"),
+        node("other", "app", "develop", "other"),
+        needs("join", "other"),
+        node("all", "app", "develop", "all"),
+        needs("later", "old"),
+        // Inside `all`, but not inside `join`.
+        node("side", "app", "develop", "side")
+            .trim_end()
+            .to_string()
+            + "\nneeds = [\"old\"]\n",
+    ]
+    .concat();
+    let out = plan(&root, &ws, &[]);
+    assert_eq!(out.code, 0, "{}", out.report);
+    has(&out.report, "wave 1: all\nwave 2: later\n");
+    not_has(&out.report, "waits for: ");
+}
+
+#[test]
 fn trunk_of_origin_is_the_trunk_for_a_covered_node() {
     let root = tmp();
     let app = joined_pull_request(&root);

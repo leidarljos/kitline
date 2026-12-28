@@ -17,6 +17,9 @@
 
 ### Fixed
 
+- What waited for a covered plan node now waits for the outermost cover.
+  A cover inside a larger one has no wave of its own, so those nodes had
+  waited for the inner cover.
 - `kitline report verify` and `publish` take a relative `--request DIR`
   when the request has a sibling bundle.
 - The planner accepts a pin on `origin/develop` or `origin/main` in a

@@ -11,6 +11,7 @@
 
 ** Fixed
 
+- What waited for a covered plan node now waits for the outermost cover. A cover inside a larger one has no wave of its own, so those nodes had waited for the inner cover.
 - =kitline report verify= and =publish= take a relative =--request DIR= when the request has a sibling bundle. They looked for the bundle below =DIR= twice and exited 2.
 - The planner accepts a pin on =origin/develop= or =origin/main= in a clone that has no local branch of that name. It refused such a pin as absent.
 - A pin on a commit that is in the clone, but on no trunk and in no planned branch, is refused with that reason instead of =pin sha absent=.
