@@ -4499,6 +4499,55 @@ fn head_inside_a_pull_request_that_lands_is_covered_by_it() {
 }
 
 #[test]
+fn stack_whose_cover_contains_the_follow_up_has_no_cycle() {
+    let root = tmp();
+    let app = joined_pull_request(&root);
+    // `all` holds `old`, `next` on top of it, and `tip` on top of that.
+    checkout(&app, "next");
+    branch_new(&app, "tip");
+    write_file(&app, "tip.txt", "tip\n");
+    commit_all(&app, "tip");
+    git(&app, &["checkout", "-qb", "all"]);
+    git(&app, &["merge", "-q", "-s", "ours", "develop"]);
+    write_file(&app, "all.txt", "all\n");
+    commit_all(&app, "all");
+    checkout(&app, "develop");
+
+    let old = node("old", "app", "develop", "old");
+    let next = node("next", "app", "old", "next");
+    let tip = node("tip", "app", "next", "tip");
+    let all = node("all", "app", "develop", "all");
+    let out = plan(&root, &format!("{old}{next}{tip}{all}"), &["--strict"]);
+    assert_eq!(out.code, 0, "{}", out.report);
+    not_has(&out.report, "cycle");
+    has(&out.report, "wave 1: all\n");
+    has(&out.report, "waves: 1 ");
+    has(
+        &out.report,
+        "covered by: all contains this head (and one that it waits for)\n",
+    );
+
+    // A held follow-up holds the cover up, and makes no cycle either.
+    for held in ["land = false", "lease = \"HEAD~1\"", "fix = true"] {
+        let next = format!("{}\n{held}\n\n", next.trim_end());
+        let out = plan(&root, &format!("{old}{next}{tip}{all}"), &[]);
+        assert_ne!(out.code, 3, "{held}: {}", out.report);
+        not_has(&out.report, "cycle");
+        has(&out.report, "waits for: next (");
+    }
+
+    // Based on the trunk, but declared to come after `old`.
+    let next = format!(
+        "{}\nneeds = [\"old\"]\n\n",
+        node("next", "app", "develop", "tip").trim_end()
+    );
+    let out = plan(&root, &format!("{old}{next}{all}"), &[]);
+    assert_eq!(out.code, 0, "{}", out.report);
+    has(&out.report, "wave 1: all\n");
+    has(&out.report, "waves: 1 ");
+}
+
+#[test]
 fn head_for_another_trunk_is_not_covered() {
     let root = tmp();
     let app = joined_pull_request(&root);

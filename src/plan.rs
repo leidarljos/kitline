@@ -305,6 +305,7 @@ fn build(cli: &Cli) -> Result<Report, String> {
         }
     }
     scan_depends(&lives, &mut edges);
+    cover_followers(&mut lives, &edges);
 
     let mut seen_dirs = BTreeSet::new();
     for i in 0..lives.len() {
@@ -957,11 +958,10 @@ fn mark_covered(lives: &mut [Live]) {
         let cover = lives
             .iter()
             .filter(|c| {
-                c.repo == n.repo
-                    && c.kind != "gate"
+                c.kind != "gate"
                     && schedulable(c)
                     && !on_open_branch(c, lives)
-                    && gitutil::strict_ancestor(&c.dir, &n.head_sha, &c.head_sha)
+                    && inside(n, c)
                     && lands_on_trunk_of(c, n, lives)
             })
             .min_by(|a, b| a.ahead.cmp(&b.ahead).then(a.id.cmp(&b.id)));
@@ -972,13 +972,41 @@ fn mark_covered(lives: &mut [Live]) {
     for (i, cover) in found {
         let why = lives[i].refused.join(", ");
         lives[i].refused.clear();
-        // The public report prints the notes of a public node.
-        let secret = !lives[i].private && lives.iter().any(|n| n.id == cover && n.private);
-        let name = if secret { "a private node" } else { &cover };
-        let note = format!("covered by: {name} contains this head ({why})");
-        lives[i].notes.push(note);
-        lives[i].covered_by = cover;
+        cover_with(lives, i, cover, &why);
     }
+}
+
+fn cover_with(lives: &mut [Live], i: usize, cover: String, why: &str) {
+    // The public report prints the notes of a public node.
+    let secret = !lives[i].private && lives.iter().any(|n| n.id == cover && n.private);
+    let name = if secret { "a private node" } else { &cover };
+    let note = format!("covered by: {name} contains this head ({why})");
+    lives[i].notes.push(note);
+    lives[i].covered_by = cover;
+}
+
+/// A node that waits for a covered one can be inside the same cover. The cover
+/// then brings it in too: neither of the two can land before the other.
+fn cover_followers(lives: &mut [Live], edges: &[(String, String, String)]) {
+    loop {
+        let found = edges.iter().find_map(|(from, to, _)| {
+            let first = lives.iter().find(|n| n.id == *from)?;
+            let cover = lives.iter().find(|n| n.id == first.covered_by)?;
+            let i = lives.iter().position(|n| n.id == *to)?;
+            let n = &lives[i];
+            (n.kind != "gate"
+                && schedulable(n)
+                && inside(n, cover)
+                && lands_on_trunk_of(cover, n, lives))
+            .then(|| (i, cover.id.clone()))
+        });
+        let Some((i, cover)) = found else { return };
+        cover_with(lives, i, cover, "and one that it waits for");
+    }
+}
+
+fn inside(n: &Live, cover: &Live) -> bool {
+    n.repo == cover.repo && gitutil::strict_ancestor(&cover.dir, &n.head_sha, &cover.head_sha)
 }
 
 /// The refusals that say how a head stands to its own base. They do not
@@ -1038,7 +1066,17 @@ fn order_after_cover(lives: &[Live], edges: &mut Vec<(String, String, String)>) 
     let old = std::mem::take(edges);
     for (from, to, kind) in old {
         let at = |id: &str| cover.get(id).map_or(id.to_string(), |c| c.to_string());
-        add_edge(edges, &at(&from), &at(&to), &kind);
+        let (first, then) = (at(&from), at(&to));
+        // What the cover contains cannot wait for it.
+        let node = |id: &str| lives.iter().find(|n| n.id == id);
+        if first != from
+            && node(&then)
+                .zip(node(&first))
+                .is_some_and(|(n, cover)| inside(n, cover))
+        {
+            continue;
+        }
+        add_edge(edges, &first, &then, &kind);
     }
 }
 
