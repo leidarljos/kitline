@@ -4,16 +4,16 @@
 
 ### Added
 
-- A plan node that cannot land on its own base, but whose head is inside
-  another open node for the same trunk, is covered by that node. The
-  report says `covered by: ID` in place of a refusal, and what waited for
-  the covered node waits for `ID`.
 - `kitline land --merge` makes a merge commit for each branch in place of
   a squash, so that a forge marks each pull request as merged. It stops at
   the first conflict. After the conflict is resolved, the same command
   goes on with the rest.
 - `kitline land --into BRANCH` lands on a side branch and leaves the trunk
   where it is.
+- A plan node that cannot land on its own base, but whose head is inside
+  another open node for the same trunk, is covered by that node. The
+  report says `covered by: ID` in place of a refusal, and what waited for
+  the covered node waits for `ID`.
 
 ### Fixed
 
