@@ -568,6 +568,11 @@ fn base_name(base: &str) -> &str {
         .unwrap_or_else(|| branch_name(base))
 }
 
+/// Whether a pull request into `base` lands on `branch`.
+fn is_base(base: &str, branch: &str) -> bool {
+    !branch.is_empty() && base_name(base) == branch_name(branch)
+}
+
 fn same_branch(a: &str, b: &str) -> bool {
     !a.is_empty() && branch_name(a) == branch_name(b)
 }
@@ -1029,8 +1034,9 @@ fn base_node<'a>(n: &Live, lives: &'a [Live]) -> Option<&'a Live> {
             && p.kind != "gate"
             && p.pr_state != "closed"
             && p.superseded_by.is_empty()
-            && !p.branch.is_empty()
-            && same_branch(&p.branch, &n.base_ref)
+            && is_base(&n.base_ref, &p.branch)
+            // A node that brings a local trunk to its remote is no stack.
+            && !is_base(&p.base_ref, &p.branch)
     })
 }
 
@@ -1049,7 +1055,7 @@ fn lands_on_trunk_of(cover: &Live, n: &Live, lives: &[Live]) -> bool {
             None => break,
         }
     }
-    same_branch(&at.base_ref, &cover.base_ref)
+    is_base(&at.base_ref, base_name(&cover.base_ref))
         || matches!(at.base_pr_state.as_str(), "closed" | "merged")
 }
 

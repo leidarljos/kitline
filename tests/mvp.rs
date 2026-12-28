@@ -4548,6 +4548,49 @@ fn stack_whose_cover_contains_the_follow_up_has_no_cycle() {
 }
 
 #[test]
+fn trunk_of_origin_is_the_trunk_for_a_covered_node() {
+    let root = tmp();
+    let app = joined_pull_request(&root);
+    git(
+        &app,
+        &["update-ref", "refs/remotes/origin/develop", "develop"],
+    );
+    git(&app, &["update-ref", "refs/remotes/origin/join", "join"]);
+    for (old, join) in [
+        ("origin/develop", "develop"),
+        ("develop", "origin/develop"),
+        ("refs/remotes/origin/develop", "refs/heads/develop"),
+    ] {
+        let ws = node("old", "app", old, "old") + &node("join", "app", join, "join");
+        let out = plan(&root, &ws, &[]);
+        has(&out.report, "covered by: join contains this head");
+        has(&out.report, "wave 1: join\n");
+    }
+
+    // A node that brings the trunk itself to origin is no stack below `join`.
+    let trunk = node("trunk", "app", "origin/develop", "develop");
+    let ws = node("old", "app", "origin/develop", "old")
+        + &node("join", "app", "origin/develop", "join")
+        + &trunk;
+    has(
+        &plan(&root, &ws, &[]).report,
+        "covered by: join contains this head",
+    );
+
+    // `join` lands on the branch of an open node, also when origin names it.
+    let mid = node("mid", "app", "develop", "develop-2");
+    git(&app, &["branch", "develop-2", "develop"]);
+    git(
+        &app,
+        &["update-ref", "refs/remotes/origin/develop-2", "develop"],
+    );
+    let ws = node("old", "app", "develop-2", "old")
+        + &node("join", "app", "origin/develop-2", "join")
+        + &mid;
+    not_has(&plan(&root, &ws, &[]).report, "covered by: ");
+}
+
+#[test]
 fn head_for_another_trunk_is_not_covered() {
     let root = tmp();
     let app = joined_pull_request(&root);
