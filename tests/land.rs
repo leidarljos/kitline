@@ -1459,6 +1459,26 @@ fn merge_joins_a_stack_with_one_merge_commit_per_branch() {
 }
 
 #[test]
+fn into_makes_no_branch_when_the_setup_fails() {
+    let (scratch, repo) = stacked();
+    let bad = scratch.path().join("bad.toml");
+    fs::write(&bad, "not toml [").unwrap();
+    let bad = bad.to_str().unwrap();
+    for args in [
+        ["--answers", bad],
+        ["--answers", "missing.toml"],
+        ["--hook", "missing-hook"],
+        ["--hooks-dir", "missing-hooks"],
+    ] {
+        let mut all = vec!["--into", "joined", "--branch", "one"];
+        all.extend(args);
+        assert_code(&land(&repo, &all), 2);
+        assert_eq!(git(&repo, &["branch", "--list", "joined"]), "", "{args:?}");
+    }
+    assert_code(&land(&repo, &["--into", "joined", "--branch", "one"]), 0);
+}
+
+#[test]
 fn merge_stops_at_a_conflict_and_goes_on_once_it_is_resolved() {
     for by_hand in [true, false] {
         let (scratch, repo) = diverged("merge");
