@@ -17,6 +17,9 @@
 
 ### Fixed
 
+- `kitline triage` keeps a landed branch in DROP when a later trunk commit
+  changes the same lines, and moves it to REST when the trunk took the
+  work back.
 - What waited for a covered plan node now waits for the outermost cover.
   A cover inside a larger one has no wave of its own, so those nodes had
   waited for the inner cover.

@@ -504,7 +504,7 @@ fn p21_fixture_grades_match_labels() {
     assert_eq!(reverted.get("check").map(String::as_str), Some(""));
     assert_eq!(
         reverted.get("reason").map(String::as_str),
-        Some("merged then reverted or modified upstream")
+        Some("landed, then reverted")
     );
 
     let partial = plan.rows.get("refs/heads/grade/partial/rebase").unwrap();

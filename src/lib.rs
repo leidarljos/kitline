@@ -3,6 +3,7 @@ mod gitutil;
 mod gixview;
 mod kit_cmd;
 mod land;
+mod landed;
 mod model;
 mod plan;
 mod report_cmd;

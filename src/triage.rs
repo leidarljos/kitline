@@ -27,6 +27,7 @@
 //! and `#+exclude`. Empty lists select every head.
 
 use crate::gitutil;
+use crate::landed::{self, Reverts};
 use clap::Parser;
 use kitline_core::{ChangeId, LenientTrailers};
 use sha2::{Digest, Sha256};
@@ -641,12 +642,14 @@ struct Ctx<'a> {
     check_timeout: Duration,
 }
 
-/// Change ids, subjects, and tree OIDs reachable from the trunk. Built once per run.
+/// Change ids, subjects, and tree OIDs reachable from the trunk, each with the
+/// trunk commits that have it, and what the trunk took back. Built once per run.
 struct TrunkMarks {
-    ids: HashSet<ChangeId>,
-    subjects: HashSet<String>,
+    ids: HashMap<ChangeId, Vec<String>>,
+    subjects: HashMap<String, Vec<String>>,
     /// Tree OID -> commit SHA on trunk (first seen in trunk log order).
     trees: HashMap<String, String>,
+    reverts: Reverts,
     warned: Mutex<HashSet<(String, String)>>,
     /// Memoized lenient trailer parses by commit message so stacked branches do not
     /// re-invoke `git interpret-trailers` for shared commits.
@@ -2961,7 +2964,13 @@ fn check_holds(
         "ancestor" => return Ok(gitutil::is_ancestor(ctx.repo, sha, ctx.trunk_sha)),
         "tree-equal" => {
             let tree = commit_tree(ctx.repo, sha)?;
-            return Ok(ctx.marks.trees.contains_key(&tree));
+            let Some(trunk_commit) = ctx.marks.trees.get(&tree) else {
+                return Ok(false);
+            };
+            return match merge_base(ctx.repo, ctx.trunk_sha, sha)? {
+                Some(base) => Ok(!tree_taken_back(ctx, &base, trunk_commit)?),
+                None => Ok(true),
+            };
         }
         "rewritten-root" => {
             return match unrelated_rewritten_for(ctx, sha, patches)? {
@@ -2969,7 +2978,7 @@ fn check_holds(
                 _ => Ok(false),
             };
         }
-        "change-id" | "subject" => return rewritten_holds(ctx, sha, check),
+        "change-id" | "subject" if !rewritten_holds(ctx, sha, check)? => return Ok(false),
         _ => {}
     }
     let merge = merge_outcome(
@@ -2984,14 +2993,34 @@ fn check_holds(
         "patch-equal" => {
             let cherries = cherry(ctx.repo, ctx.trunk_sha, sha, patches)?;
             let all = !cherries.is_empty() && cherries.iter().all(|c| c.upstream);
-            Ok(all && noop)
+            Ok(all
+                && (noop
+                    || matches!(
+                        patches_landed(ctx, sha, &cherries, patches)?,
+                        Landing::InForce(_)
+                    )))
         }
         "squash-equal" => {
             let Some(base) = merge_base(ctx.repo, ctx.trunk_sha, sha)? else {
                 return Ok(false);
             };
-            let hit = squash_hit(ctx.repo, &base, ctx.trunk_sha, sha, patches)?;
-            Ok(hit.is_some() && noop)
+            let Some((pid, _)) = squash_hit(ctx.repo, &base, ctx.trunk_sha, sha, patches)? else {
+                return Ok(false);
+            };
+            Ok(noop
+                || matches!(
+                    squash_landed(ctx, &base, sha, &pid, patches)?,
+                    Landing::InForce(_)
+                ))
+        }
+        "change-id" | "subject" => {
+            if noop {
+                return Ok(true);
+            }
+            let Some(base) = merge_base(ctx.repo, ctx.trunk_sha, sha)? else {
+                return Ok(false);
+            };
+            rewrite_in_force(ctx, &base, sha)
         }
         "no-op" => Ok(noop),
         _ => Ok(false),
@@ -3439,11 +3468,15 @@ fn decide(
         ));
     }
     if all_up {
-        return Ok(plain(
-            "patch-equal",
-            Bucket::Rest,
-            "merged then reverted or modified upstream",
-        ));
+        return Ok(match patches_landed(ctx, &head.sha, &cherries, patches)? {
+            Landing::InForce(commits) => drop_of(
+                "patch-equal",
+                format!("landed {}", bound_list(&commits, ctx.max_list)),
+                "patch-equal, changed on trunk later",
+            ),
+            Landing::TakenBack => plain("patch-equal", Bucket::Rest, "landed, then reverted"),
+            Landing::Differs => plain("patch-equal", Bucket::Rest, "patch-equal without no-op"),
+        });
     }
     if let Some((pid, commit)) = squash_hit(ctx.repo, base, ctx.trunk_sha, &head.sha, patches)? {
         if noop {
@@ -3453,20 +3486,35 @@ fn decide(
                 "squash-equal and no-op",
             ));
         }
-        return Ok(plain(
-            "squash-equal",
-            Bucket::Rest,
-            "squash-equal without no-op",
-        ));
+        return Ok(match squash_landed(ctx, base, &head.sha, &pid, patches)? {
+            Landing::InForce(commits) => drop_of(
+                "squash-equal",
+                format!("landed {}", bound_list(&commits, ctx.max_list)),
+                "squash-equal, changed on trunk later",
+            ),
+            Landing::TakenBack => plain("squash-equal", Bucket::Rest, "landed, then reverted"),
+            Landing::Differs => plain("squash-equal", Bucket::Rest, "squash-equal without no-op"),
+        });
     }
     let note = match rewritten_for(ctx, base, &head.sha)? {
-        Rewritten::Drop(decision) => return Ok(decision),
+        Rewritten::Drop(decision) => {
+            if !noop && !rewrite_in_force(ctx, base, &head.sha)? {
+                return Ok(Decision {
+                    grade: decision.grade,
+                    ..plain("", Bucket::Rest, "landed, then reverted")
+                });
+            }
+            return Ok(decision);
+        }
         Rewritten::Partial(text) => Some(text),
         Rewritten::None => None,
     };
     if !noop {
         let head_tree = commit_tree(ctx.repo, &head.sha)?;
         if let Some(trunk_commit) = ctx.marks.trees.get(&head_tree) {
+            if tree_taken_back(ctx, base, trunk_commit)? {
+                return Ok(plain("tree-equal", Bucket::Rest, "landed, then reverted"));
+            }
             return Ok(drop_of(
                 "tree-equal",
                 format!("tree {head_tree} == {trunk_commit}"),
@@ -3478,6 +3526,150 @@ fn decide(
         open_decision(noop, merge, some_up, some_new, &cherries, ctx.max_list),
         note,
     ))
+}
+
+/// What became of work whose patch id is on the trunk when merging the branch
+/// again would still change something.
+enum Landing {
+    /// On the trunk line for line, and no later trunk commit takes it back.
+    InForce(Vec<String>),
+    TakenBack,
+    /// The patch ids match, but the content does not.
+    Differs,
+}
+
+/// Judge the trunk commits `landed` that have the patch id of `range`.
+fn judge_landing(ctx: &Ctx<'_>, range: (&str, &str), landed: &[String]) -> Result<Landing, String> {
+    let mut taken_back = false;
+    for commit in landed {
+        let parent = landed::before(ctx.repo, commit)?;
+        if !landed::same_change(ctx.repo, range, (&parent, commit))? {
+            continue;
+        }
+        if ctx
+            .marks
+            .reverts
+            .in_force(ctx.repo, ctx.trunk_sha, commit)?
+        {
+            return Ok(Landing::InForce(vec![commit.clone()]));
+        }
+        taken_back = true;
+    }
+    Ok(if taken_back {
+        Landing::TakenBack
+    } else {
+        Landing::Differs
+    })
+}
+
+/// Trunk commits outside `branch` for each wanted patch id.
+fn commits_with_patches(
+    ctx: &Ctx<'_>,
+    branch: &str,
+    wanted: &HashSet<String>,
+    patches: &PatchStore,
+) -> Result<HashMap<String, Vec<String>>, String> {
+    let range = format!("{branch}..{}", ctx.trunk_sha);
+    let commits = rev_list(ctx.repo, &["--no-merges"], &range)?;
+    patches.bulk_patches_for_commits(ctx.repo, &commits)?;
+    let mut found: HashMap<String, Vec<String>> = HashMap::new();
+    for commit in commits {
+        if let Some(id) = patches
+            .get(&commit)
+            .flatten()
+            .filter(|id| wanted.contains(id))
+        {
+            found.entry(id).or_default().push(commit);
+        }
+    }
+    Ok(found)
+}
+
+/// Every commit of the branch landed on its own.
+fn patches_landed(
+    ctx: &Ctx<'_>,
+    sha: &str,
+    cherries: &[Cherry],
+    patches: &PatchStore,
+) -> Result<Landing, String> {
+    if landed::merges_add_content(ctx.repo, ctx.trunk_sha, sha)? {
+        return Ok(Landing::Differs);
+    }
+    let mut ids = Vec::with_capacity(cherries.len());
+    for cherry in cherries {
+        let Some(id) = patches.commit_patch(ctx.repo, &cherry.sha)? else {
+            return Ok(Landing::Differs);
+        };
+        ids.push(id);
+    }
+    let on_trunk = commits_with_patches(ctx, sha, &ids.iter().cloned().collect(), patches)?;
+    let mut commits = Vec::with_capacity(ids.len());
+    for (cherry, id) in cherries.iter().zip(&ids) {
+        let parent = landed::before(ctx.repo, &cherry.sha)?;
+        let candidates = on_trunk.get(id).map_or(&[][..], Vec::as_slice);
+        match judge_landing(ctx, (&parent, &cherry.sha), candidates)? {
+            Landing::InForce(landed) => commits.extend(landed),
+            other => return Ok(other),
+        }
+    }
+    Ok(Landing::InForce(commits))
+}
+
+/// The branch landed as one commit.
+fn squash_landed(
+    ctx: &Ctx<'_>,
+    base: &str,
+    sha: &str,
+    pid: &str,
+    patches: &PatchStore,
+) -> Result<Landing, String> {
+    let wanted = HashSet::from([pid.to_string()]);
+    let on_trunk = commits_with_patches(ctx, sha, &wanted, patches)?;
+    let candidates = on_trunk.get(pid).map_or(&[][..], Vec::as_slice);
+    judge_landing(ctx, (base, sha), candidates)
+}
+
+/// Whether the trunk took back the work that gave it the tree of the branch.
+fn tree_taken_back(ctx: &Ctx<'_>, base: &str, trunk_commit: &str) -> Result<bool, String> {
+    ctx.marks
+        .reverts
+        .taken_back_after(ctx.repo, ctx.trunk_sha, base, trunk_commit)
+}
+
+/// Whether each commit of a rewritten branch still has a trunk commit in force
+/// with its change ids, or else with its subject.
+fn rewrite_in_force(ctx: &Ctx<'_>, base: &str, sha: &str) -> Result<bool, String> {
+    let shas = rev_list(ctx.repo, &["--no-merges"], &format!("{base}..{sha}"))?;
+    for commit in log_commits(ctx.repo, &shas)? {
+        let ids = ctx.marks.trailers_for(&commit.message)?.ids;
+        let landings: Vec<&Vec<String>> = match commit_upstream(&commit, ctx.marks)? {
+            Upstream::Change => ids.iter().filter_map(|id| ctx.marks.ids.get(id)).collect(),
+            Upstream::Subject => ctx
+                .marks
+                .subjects
+                .get(&commit.subject)
+                .into_iter()
+                .collect(),
+            Upstream::None => return Ok(false),
+        };
+        for on_trunk in landings {
+            let mut any = false;
+            for landed in on_trunk {
+                if ctx
+                    .marks
+                    .reverts
+                    .in_force(ctx.repo, ctx.trunk_sha, landed)?
+                {
+                    any = true;
+                    break;
+                }
+            }
+            if !any {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 fn open_decision(
@@ -6532,8 +6724,8 @@ fn commit_upstream(commit: &Logged, marks: &TrunkMarks) -> Result<Upstream, Stri
     }
     let on_id = found.invalid.is_empty()
         && !found.ids.is_empty()
-        && found.ids.iter().all(|id| marks.ids.contains(id));
-    let on_subject = marks.subjects.contains(&commit.subject);
+        && found.ids.iter().all(|id| marks.ids.contains_key(id));
+    let on_subject = marks.subjects.contains_key(&commit.subject);
     Ok(kind_of(on_id, &commit.subject, on_subject))
 }
 
@@ -6558,16 +6750,18 @@ fn message_changes(message: &str) -> Result<LenientTrailers, String> {
 fn trunk_marks(repo: &Path, trunk: &str) -> Result<TrunkMarks, String> {
     let logged = git_log(repo, false, trunk)?;
     let marks = TrunkMarks {
-        ids: HashSet::new(),
-        subjects: HashSet::new(),
+        ids: HashMap::new(),
+        subjects: HashMap::new(),
         trees: HashMap::new(),
+        reverts: Reverts::default(),
         warned: Mutex::new(HashSet::new()),
         parsed: Mutex::new(HashMap::new()),
         verdicts: Mutex::new(HashMap::new()),
     };
-    let mut ids = HashSet::new();
-    let mut subjects = HashSet::new();
+    let mut ids: HashMap<ChangeId, Vec<String>> = HashMap::new();
+    let mut subjects: HashMap<String, Vec<String>> = HashMap::new();
     let mut trees = HashMap::new();
+    let mut reverts = Reverts::default();
     for commit in logged {
         if commit.broken {
             continue;
@@ -6577,19 +6771,26 @@ fn trunk_marks(repo: &Path, trunk: &str) -> Result<TrunkMarks, String> {
                 .entry(commit.tree)
                 .or_insert_with(|| commit.sha.clone());
         }
+        reverts.note(&commit.sha, &commit.subject, &commit.message);
         if !commit.subject.is_empty() {
-            subjects.insert(commit.subject);
+            subjects
+                .entry(commit.subject)
+                .or_default()
+                .push(commit.sha.clone());
         }
         let found = marks.trailers_for(&commit.message)?;
         for bad in &found.invalid {
             marks.warn_invalid(&commit.sha, bad);
         }
-        ids.extend(found.ids);
+        for id in found.ids {
+            ids.entry(id).or_default().push(commit.sha.clone());
+        }
     }
     Ok(TrunkMarks {
         ids,
         subjects,
         trees,
+        reverts,
         warned: marks.warned,
         parsed: marks.parsed,
         verdicts: marks.verdicts,
@@ -7661,9 +7862,10 @@ mod rule_tests {
 
     fn empty_marks() -> TrunkMarks {
         TrunkMarks {
-            ids: HashSet::new(),
-            subjects: HashSet::new(),
+            ids: HashMap::new(),
+            subjects: HashMap::new(),
             trees: HashMap::new(),
+            reverts: Reverts::default(),
             warned: Mutex::new(HashSet::new()),
             parsed: Mutex::new(HashMap::new()),
             verdicts: Mutex::new(HashMap::new()),
@@ -7719,7 +7921,7 @@ mod rule_tests {
         assert_eq!(found.ids, vec![id]);
         assert!(found.invalid.is_empty());
         let mut marks = empty_marks();
-        marks.ids.insert(id);
+        marks.ids.insert(id, vec!["c".repeat(40)]);
         let commit = logged("record the parser change on the trunk", &message);
         assert_eq!(commit_upstream(&commit, &marks).unwrap(), Upstream::Change);
         match verdict(2, 0, 2) {
@@ -7746,7 +7948,9 @@ mod rule_tests {
             commit_upstream(&legacy_commit, &marks).unwrap(),
             Upstream::None
         );
-        marks.subjects.insert(subject.to_string());
+        marks
+            .subjects
+            .insert(subject.to_string(), vec!["c".repeat(40)]);
         assert_eq!(
             commit_upstream(&legacy_commit, &marks).unwrap(),
             Upstream::Subject
@@ -7756,13 +7960,13 @@ mod rule_tests {
             "squash two changes together\n\nfirst\n\nKitline-Change: {id_a}\n\nsecond\n\nKitline-Change: {id_b}\n"
         );
         let squash_commit = logged("squash two changes together", &squash_msg);
-        marks.ids.insert(id_a);
+        marks.ids.insert(id_a, vec!["c".repeat(40)]);
         // Only one of two ids is on trunk: must not drop.
         assert_eq!(
             commit_upstream(&squash_commit, &marks).unwrap(),
             Upstream::None
         );
-        marks.ids.insert(id_b);
+        marks.ids.insert(id_b, vec!["c".repeat(40)]);
         // Both ids are on trunk: safe to drop.
         assert_eq!(
             commit_upstream(&squash_commit, &marks).unwrap(),
@@ -7775,7 +7979,9 @@ mod rule_tests {
         let subject = "adjust landing order after formatting pass";
         assert_eq!(subject_words(subject), 6);
         let mut marks = empty_marks();
-        marks.subjects.insert(subject.to_string());
+        marks
+            .subjects
+            .insert(subject.to_string(), vec!["c".repeat(40)]);
         let commit = logged(subject, &format!("{subject}\n"));
         assert_eq!(commit_upstream(&commit, &marks).unwrap(), Upstream::Subject);
         let dotted = logged(
