@@ -10,7 +10,8 @@
 - `kitline land --merge` makes a merge commit for each branch in place of
   a squash, so that a forge marks each pull request as merged. It stops at
   the first conflict. After the conflict is resolved, the same command
-  goes on with the rest.
+  goes on with the rest. With `--push` it also pushes a merge made by
+  hand.
 - `kitline land --into BRANCH` lands on a side branch and leaves the trunk
   where it is.
 - A plan node that cannot land on its own base, but whose head is inside

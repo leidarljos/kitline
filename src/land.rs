@@ -444,6 +444,12 @@ fn contained_first(repo: &Path, branches: Vec<String>) -> Vec<String> {
 /// The tip of `into`, or the tip of `trunk` and true when `into` does not exist.
 fn side_branch(repo: &Path, into: &str, trunk: &str) -> Result<(String, bool), String> {
     validate_trunk(into).map_err(|e| format!("--into: {e}"))?;
+    // `update-ref` would move the branch that a symbolic one points to.
+    let link = plain_git(repo, &["symbolic-ref", "-q", "--", &trunk_ref(into)]);
+    if link.status == 0 {
+        let target = link.stdout.trim();
+        return Err(format!("--into: {into} stands for {target}"));
+    }
     if let Ok(sha) = resolve_trunk(repo, into) {
         return Ok((sha, false));
     }
@@ -645,7 +651,15 @@ fn land_one(ctx: &mut Ctx<'_>, wt: &Path, branch: &str) -> Row {
         );
     };
     if ctx.merge && crate::gitutil::is_ancestor(&ctx.repo, &sha, &ctx.trunk_sha) {
-        let detail = format!("already on {}", trunk_short(&ctx.trunk));
+        let mut detail = format!("already on {}", trunk_short(&ctx.trunk));
+        // A merge by hand is on the local branch only.
+        if ctx.push && !on_remote(ctx, &sha) {
+            let tip = ctx.trunk_sha.clone();
+            if let Some(stopped) = push_verified(ctx, wt, branch, &tip, &tip) {
+                return stopped;
+            }
+            detail.push_str(", pushed now");
+        }
         return row(branch, Verdict::NotUseful, "", detail);
     }
     if let Some(stopped) = stage_branch(ctx, wt, branch, &sha) {
@@ -1520,6 +1534,12 @@ fn push_verified(ctx: &Ctx<'_>, wt: &Path, branch: &str, before: &str, after: &s
             ))
         }
     }
+}
+
+/// Whether the remote branch contains `sha`, as far as this clone can tell.
+fn on_remote(ctx: &Ctx<'_>, sha: &str) -> bool {
+    remote_tip(&ctx.repo, &ctx.remote, &ctx.trunk)
+        .is_some_and(|tip| crate::gitutil::is_ancestor(&ctx.repo, sha, &tip))
 }
 
 fn advance_trunk(ctx: &Ctx<'_>, before: &str, after: &str) -> Result<(), String> {
@@ -2450,21 +2470,15 @@ fn resolve_trunk(repo: &Path, trunk: &str) -> Result<String, String> {
     Err(format!("trunk {trunk} is not a local branch ({spec})"))
 }
 
+/// The commit that `spec` names. An annotated tag stands for its commit.
 fn resolve_rev(repo: &Path, spec: &str) -> Option<String> {
-    if let Some(sha) = crate::gitutil::rev(repo, spec) {
-        if is_oid(&sha) {
-            return Some(sha);
-        }
-    }
-    let full = format!("refs/heads/{spec}");
-    if full != spec {
-        if let Some(sha) = crate::gitutil::rev(repo, &full) {
-            if is_oid(&sha) {
-                return Some(sha);
-            }
-        }
-    }
-    None
+    let commit = |name: &str| {
+        crate::gitutil::rev(repo, &format!("{name}^{{commit}}")).filter(|sha| is_oid(sha))
+    };
+    commit(spec).or_else(|| {
+        let full = format!("refs/heads/{spec}");
+        (full != spec).then(|| commit(&full)).flatten()
+    })
 }
 
 fn head_oid(dir: &Path) -> Option<String> {
