@@ -996,10 +996,11 @@ fn cover_followers(lives: &mut [Live], edges: &[(String, String, String)]) {
     loop {
         let found = edges.iter().find_map(|(from, to, _)| {
             let first = lives.iter().find(|n| n.id == *from)?;
-            let cover = lives.iter().find(|n| n.id == first.covered_by)?;
+            let cover = last_cover(first, lives);
             let i = lives.iter().position(|n| n.id == *to)?;
             let n = &lives[i];
-            (n.kind != "gate"
+            (cover.id != first.id
+                && n.kind != "gate"
                 && schedulable(n)
                 && inside(n, cover)
                 && lands_on_trunk_of(cover, n, lives))
@@ -1061,29 +1062,31 @@ fn lands_on_trunk_of(cover: &Live, n: &Live, lives: &[Live]) -> bool {
 
 /// The node that brings a covered one in takes over its place in the order.
 fn order_after_cover(lives: &[Live], edges: &mut Vec<(String, String, String)>) {
-    let cover: BTreeMap<&str, &str> = lives
-        .iter()
-        .filter(|n| !n.covered_by.is_empty())
-        .map(|n| (n.id.as_str(), n.covered_by.as_str()))
-        .collect();
-    if cover.is_empty() {
+    if lives.iter().all(|n| n.covered_by.is_empty()) {
         return;
     }
-    let old = std::mem::take(edges);
-    for (from, to, kind) in old {
-        let at = |id: &str| cover.get(id).map_or(id.to_string(), |c| c.to_string());
-        let (first, then) = (at(&from), at(&to));
+    let node = |id: &str| lives.iter().find(|n| n.id == id);
+    for (from, to, kind) in std::mem::take(edges) {
+        let (Some(old), Some(then)) = (node(&from), node(&to)) else {
+            add_edge(edges, &from, &to, &kind);
+            continue;
+        };
+        let (first, then) = (last_cover(old, lives), last_cover(then, lives));
         // What the cover contains cannot wait for it.
-        let node = |id: &str| lives.iter().find(|n| n.id == id);
-        if first != from
-            && node(&then)
-                .zip(node(&first))
-                .is_some_and(|(n, cover)| inside(n, cover))
-        {
+        if first.id != old.id && inside(then, first) {
             continue;
         }
-        add_edge(edges, &first, &then, &kind);
+        add_edge(edges, &first.id, &then.id, &kind);
     }
+}
+
+/// The node that `n` lands with. A cover can itself be inside a larger one.
+fn last_cover<'a>(n: &'a Live, lives: &'a [Live]) -> &'a Live {
+    let mut at = n;
+    while let Some(cover) = lives.iter().find(|c| c.id == at.covered_by) {
+        at = cover;
+    }
+    at
 }
 
 fn add_ancestry(lives: &[Live], edges: &mut Vec<(String, String, String)>) {
