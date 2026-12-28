@@ -152,14 +152,25 @@ impl Reverts {
         for sha in commits {
             found.extend(self.named_by_subject(repo, sha)?.1);
         }
-        let mut paths = changed_paths(repo, from, to)?;
         let renames = renames_after(repo, to, trunk)?;
-        for rename in &renames {
-            if paths.contains(&rename.from) {
-                paths.insert(rename.to.clone());
-            }
-        }
         let inverse = file_diffs(&diff(repo, to, from, &[])?);
+        let mut paths = BTreeSet::new();
+        // What takes back the change of each file, under every name that the
+        // file has later.
+        let mut taking_back: HashMap<Vec<u8>, Vec<&[u8]>> = HashMap::new();
+        for path in changed_paths(repo, from, to)? {
+            let ours = inverse.get(&header(&path)).map(|file| file.body.as_slice());
+            let mut names = BTreeSet::from([path]);
+            for rename in &renames {
+                if names.contains(&rename.from) {
+                    names.insert(rename.to.clone());
+                }
+            }
+            for name in &names {
+                taking_back.entry(header(name)).or_default().extend(ours);
+            }
+            paths.extend(names);
+        }
         for (by, diffs) in later_diffs(repo, to, trunk, &paths)? {
             // Without rename detection the old path of a renamed file looks
             // deleted.
@@ -171,7 +182,11 @@ impl Reverts {
             if diffs
                 .iter()
                 .filter(|(file, _)| !moved.contains(*file))
-                .any(|(_, theirs)| inverse.values().any(|ours| ours.body == theirs.body))
+                .any(|(file, theirs)| {
+                    taking_back
+                        .get(file)
+                        .is_some_and(|ours| ours.contains(&theirs.body.as_slice()))
+                })
             {
                 found.push(by);
             }
@@ -585,10 +600,44 @@ fn later_diffs(
         .collect())
 }
 
-/// The `diff --git` line of a path that git does not quote.
+/// The `diff --git` line of a path that keeps its name.
 fn header(path: &OsStr) -> Vec<u8> {
-    let path = path.as_bytes();
-    [b"diff --git a/", path, b" b/", path, b"\n"].concat()
+    let old = quoted(b"a/", path.as_bytes());
+    let new = quoted(b"b/", path.as_bytes());
+    [b"diff --git ", old.as_slice(), b" ", &new, b"\n"].concat()
+}
+
+/// `path` as git prints it with `core.quotePath`: a name with a control
+/// character, a quote, a backslash or a byte past ASCII is a C string.
+fn quoted(prefix: &[u8], path: &[u8]) -> Vec<u8> {
+    let plain = |b: &u8| matches!(b, b' '..=b'~') && !matches!(b, b'"' | b'\\');
+    if path.iter().all(plain) {
+        return [prefix, path].concat();
+    }
+    let mut out = [b"\"", prefix].concat();
+    for byte in path {
+        let letter = match byte {
+            0x07 => b'a',
+            0x08 => b'b',
+            b'\t' => b't',
+            b'\n' => b'n',
+            0x0b => b'v',
+            0x0c => b'f',
+            b'\r' => b'r',
+            b'"' | b'\\' => *byte,
+            b' '..=b'~' => {
+                out.push(*byte);
+                continue;
+            }
+            _ => {
+                out.extend(format!("\\{byte:03o}").bytes());
+                continue;
+            }
+        };
+        out.extend([b'\\', letter]);
+    }
+    out.push(b'"');
+    out
 }
 
 fn file_diffs(diff: &[u8]) -> FileDiffs {
@@ -702,6 +751,23 @@ mod tests {
         let body = |diff: &[u8]| file_diffs(diff).into_values().next().unwrap().body;
         assert_eq!(body(one), body(two));
         assert_ne!(body(one), body(space));
+    }
+
+    #[test]
+    fn a_header_is_quoted_as_git_does() {
+        let line = |path: &[u8]| {
+            let line = header(OsStr::from_bytes(path));
+            String::from_utf8(line).unwrap()
+        };
+        assert_eq!(line(b"a b.txt"), "diff --git a/a b.txt b/a b.txt\n");
+        assert_eq!(
+            line("ö\".txt".as_bytes()),
+            "diff --git \"a/\\303\\266\\\".txt\" \"b/\\303\\266\\\".txt\"\n"
+        );
+        assert_eq!(
+            line(b"\\\x07\x08\t\n\x0b\x0c\r\x01\x7f"),
+            "diff --git \"a/\\\\\\a\\b\\t\\n\\v\\f\\r\\001\\177\" \"b/\\\\\\a\\b\\t\\n\\v\\f\\r\\001\\177\"\n"
+        );
     }
 
     #[test]

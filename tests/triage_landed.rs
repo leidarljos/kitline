@@ -481,19 +481,46 @@ fn a_revert_under_a_new_name_ends_it() {
 
 #[test]
 fn a_renamed_file_stays_landed() {
+    // git quotes the last three names in a diff, each for another reason.
+    for old in ["new.txt", "größe.txt", "tab\there.txt", "a \"b\" \\ c.txt"] {
+        let repo = Repo::new();
+        stem(&repo);
+        repo.write(old, "a\nb\nc\n");
+        let topic = repo.commit("add a file");
+        repo.git(&["checkout", "-q", "main"]);
+        repo.write("other.txt", "trunk moves\n");
+        repo.commit("move the trunk");
+        repo.git(&["cherry-pick", &topic]);
+        repo.git(&["mv", old, "näme.txt"]);
+        repo.commit("a better name");
+        assert_contained(&repo, "patch-equal");
+        repo.git(&["rm", "-q", "näme.txt"]);
+        repo.commit("drop it");
+        assert_reverted(&repo);
+    }
+}
+
+#[test]
+fn the_opposite_change_of_another_file_does_not_end_it() {
+    // The branch changes two files. A later commit changes one of them the way
+    // that would take back the change of the other one.
     let repo = Repo::new();
+    repo.write("switch.txt", "off\n");
+    repo.write("lamp.txt", "red\n");
+    repo.commit("add a switch and a lamp");
     stem(&repo);
-    repo.write("new.txt", "a\nb\nc\n");
-    let topic = repo.commit("add a file");
+    repo.write("switch.txt", "on\n");
+    repo.write("lamp.txt", "red\non\n");
+    let topic = repo.commit("turn it on");
     repo.git(&["checkout", "-q", "main"]);
     repo.write("other.txt", "trunk moves\n");
     repo.commit("move the trunk");
     repo.git(&["cherry-pick", &topic]);
-    repo.git(&["mv", "new.txt", "name.txt"]);
-    repo.commit("a better name");
+    repo.write("lamp.txt", "red\noff\n");
+    repo.commit("the lamp is broken");
     assert_contained(&repo, "patch-equal");
-    repo.git(&["rm", "-q", "name.txt"]);
-    repo.commit("drop it");
+    repo.write("switch.txt", "off\n");
+    repo.commit("turn it off");
     assert_reverted(&repo);
 }
 
