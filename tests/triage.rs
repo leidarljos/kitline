@@ -1,3 +1,4 @@
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
@@ -503,7 +504,7 @@ fn p21_fixture_grades_match_labels() {
     assert_eq!(reverted.get("check").map(String::as_str), Some(""));
     assert_eq!(
         reverted.get("reason").map(String::as_str),
-        Some("merged then reverted or modified upstream")
+        Some("landed, then reverted")
     );
 
     let partial = plan.rows.get("refs/heads/grade/partial/rebase").unwrap();
@@ -2319,17 +2320,6 @@ fn unrelated_history_grades_tree_equal_rewritten_root_and_partial() {
         &repo,
         &["checkout", "-q", "-b", "old-rewritten-root", &rw_root],
     );
-    fs::write(repo.join("b.txt"), "feature one\n").unwrap();
-    git(&repo, &["add", "b.txt"]);
-    git(&repo, &["commit", "-qm", "short msg"]);
-    // Also add a commit whose tree does not equal trunk_mid_tree? No, b.txt matches trunk_mid_tree,
-    // so change a harmless second commit? Wait: if tip tree == trunk_mid_tree, tree-equal fires first!
-    // To specifically test rewritten-root (where tip tree differs from any trunk commit),
-    // apply feature two directly on top of rw_root (skipping b.txt): root matches tree, second matches patch-id!
-    git(
-        &repo,
-        &["checkout", "-q", "-B", "old-rewritten-root", &rw_root],
-    );
     fs::write(repo.join("c.txt"), "feature two\n").unwrap();
     git(&repo, &["add", "c.txt"]);
     git(&repo, &["commit", "-qm", "short msg"]);
@@ -3718,7 +3708,12 @@ fn prune_non_ancestor_writes_a_thin_bundle_smaller_than_full() {
         "{text}"
     );
     assert!(text.contains("# bundle_bytes: "), "{text}");
-    assert!(text.contains("# bundle_sha256: "), "{text}");
+    let digest = Sha256::digest(fs::read(&thin).unwrap());
+    let expected: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    assert!(
+        text.contains(&format!("# bundle_sha256: {expected}\n")),
+        "{text}"
+    );
     git(&repo, &["bundle", "verify", thin.to_str().unwrap()]);
     git(
         &repo,

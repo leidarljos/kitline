@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### Added
+
+- `kitline report request` accepts `[[tag]]` entries for the project and
+  its siblings. Release checks see the selected tags, including their
+  original annotations, even when the supplied clones have no tags.
+- `kitline land --merge` makes a merge commit for each branch in place of
+  a squash, so that a forge marks each pull request as merged. It stops at
+  the first conflict. After the conflict is resolved, the same command
+  goes on with the rest. With `--push` it also pushes a merge made by
+  hand.
+- `kitline land --into BRANCH` lands on a side branch and leaves the trunk
+  where it is.
+- A plan node that cannot land on its own base, but whose head is inside
+  another open node for the same trunk, is covered by that node. The
+  report says `covered by: ID` in place of a refusal, and what waited for
+  the covered node waits for `ID`.
+
 ### Changed
 
 - The `capnp` crate is 0.28.7. `crates/kitline-core/src/kitline_capnp.rs` is
@@ -10,6 +27,32 @@
   the capability table into `imbue` directly and has no `CapTableReader` or
   `CapTableBuilder`, which the capnpc 0.27 bindings named. `claimdag` and
   `deedar` still link capnp 0.27.3.
+
+### Fixed
+
+- `kitline land --merge --push` fetches the tip of the remote when this clone does not have it.
+  When someone else had pushed on top of a merge made by hand, the next run pushed the older tip and reported a failed push.
+- The plan drops a cover that a pin or a contract holds, and takes the next open node that contains the head.
+  A trunk with a pull request of its own can be a cover.
+  A head inside a cover that lands on another branch waits for that cover when it needs something the cover brings in, and the cover of such a waiting head comes in with a larger cover.
+- `kitline land --merge` takes an annotated tag as the commit it names, and `--into` refuses a symbolic branch.
+- `kitline triage` keeps a landed branch in DROP when a later trunk commit
+  changes the same lines, and moves it to REST when the trunk took the
+  work back.
+- The encoded log upload stays within 8 MiB. Large steps retain excerpts
+  and the digest of the full log in the report archive.
+- What waited for a covered plan node now waits for the outermost cover.
+  A cover inside a larger one has no wave of its own, so those nodes had
+  waited for the inner cover.
+- `kitline report verify` and `publish` take a relative `--request DIR`
+  when the request has a sibling bundle.
+- The planner accepts a pin on `origin/develop` or `origin/main` in a
+  clone that has no local branch of that name. It refused such a pin as
+  absent.
+- A pin on a commit that is in the clone, but on no trunk and in no
+  planned branch, is refused with that reason instead of `pin sha absent`.
+- The report of `--public` no longer names private nodes and their
+  repositories in the batch list, notes, reasons and manual steps.
 
 ## 0.8.0 - 2026-12-25
 

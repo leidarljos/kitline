@@ -77,7 +77,8 @@ pub struct Report {
     pub edges: Vec<EdgeRep>,
     pub pins: Vec<PinRep>,
     pub notes: Vec<String>,
-    pub batches: Vec<String>,
+    /// The ids of the ready nodes, one list per batch.
+    pub batches: Vec<Vec<String>>,
     pub waves: Vec<ScheduleWave>,
     pub critical_path: Vec<String>,
     pub max_parallelism: usize,
@@ -89,7 +90,59 @@ pub struct Report {
     pub write_script: bool,
 }
 
+/// The text of the report. The public one leaves out what belongs to private
+/// nodes. Lines that also stand for public nodes keep their text, with the
+/// names of private nodes and repositories replaced.
 pub fn render(rep: &Report, public: bool) -> String {
+    let text = render_lines(rep, public);
+    if !public {
+        return text;
+    }
+    private_names(rep)
+        .iter()
+        .fold(text, |text, name| hide_name(&text, name))
+}
+
+pub fn batch_line(index: usize, ids: &[&str]) -> String {
+    format!("batch {} unordered: {}", index + 1, ids.join(", "))
+}
+
+/// Ids and repositories of private nodes that no public node uses, the longest
+/// first.
+fn private_names(rep: &Report) -> Vec<&str> {
+    let names = |private: bool| {
+        rep.nodes
+            .iter()
+            .filter(move |n| n.private == private)
+            .flat_map(|n| [n.id.as_str(), n.repo.as_str()])
+    };
+    let mut hidden: Vec<&str> = names(true)
+        .filter(|name| !name.is_empty() && !names(false).any(|public| public == *name))
+        .collect();
+    hidden.sort_by_key(|name| (std::cmp::Reverse(name.len()), *name));
+    hidden.dedup();
+    hidden
+}
+
+/// `text` with each whole `name` replaced. `app` is not a part of `app-docs`,
+/// but it is a part of `org/app.git`.
+fn hide_name(text: &str, name: &str) -> String {
+    let inside = |c: char| c.is_alphanumeric() || c == '-' || c == '_';
+    let mut out = String::with_capacity(text.len());
+    let mut done = 0;
+    for (at, _) in text.match_indices(name) {
+        let end = at + name.len();
+        out.push_str(&text[done..at]);
+        let whole = !text[..at].ends_with(inside) && !text[end..].starts_with(inside);
+        out.push_str(if whole { "(private)" } else { name });
+        done = end;
+    }
+    out.push_str(&text[done..]);
+    out
+}
+
+fn render_lines(rep: &Report, public: bool) -> String {
+    let shown = |id: &str| !public || !rep.nodes.iter().any(|n| n.id == id && n.private);
     let mut s = String::new();
     s.push_str("#+title: kitline report\n#+options: toc:nil num:nil ^:{}\n\n");
     s.push_str(&format!("* Summary\n\nexit: {}\n", rep.exit));
@@ -187,10 +240,22 @@ pub fn render(rep: &Report, public: bool) -> String {
         }
     }
     s.push('\n');
-    if !rep.batches.is_empty() {
+    let visible_batches: Vec<(usize, Vec<&str>)> = rep
+        .batches
+        .iter()
+        .map(|ids| {
+            ids.iter()
+                .map(String::as_str)
+                .filter(|id| shown(id))
+                .collect()
+        })
+        .enumerate()
+        .filter(|(_, ids): &(usize, Vec<&str>)| !ids.is_empty())
+        .collect();
+    if !visible_batches.is_empty() {
         s.push_str("* Batches\n\n");
-        for b in &rep.batches {
-            s.push_str(&format!("{b}\n"));
+        for (i, ids) in &visible_batches {
+            s.push_str(&format!("{}\n", batch_line(*i, ids)));
         }
         s.push('\n');
     }
@@ -202,8 +267,8 @@ pub fn render(rep: &Report, public: bool) -> String {
                 let ids: Vec<&str> = w
                     .nodes
                     .iter()
-                    .filter(|id| !public || !rep.nodes.iter().any(|n| &n.id == *id && n.private))
                     .map(String::as_str)
+                    .filter(|id| shown(id))
                     .collect();
                 (w.wave, ids)
             })

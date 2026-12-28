@@ -974,6 +974,162 @@ fn request_for_a_published_commit_has_no_bundle() {
     assert_code(&run_request("sh", &req, &out, &t.clone), 0, "runner");
 }
 
+fn tag_recipe(dir: &Path, pins: &str, check: &str) -> PathBuf {
+    let path = dir.join("selected.toml");
+    fs::write(
+        &path,
+        format!(
+            "version = 1\n{pins}\n[[job]]\nname = 'release'\n\
+             [[job.step]]\nname = 'inspect'\nrun = '''\nset -eu\n{check}\n'''\n"
+        ),
+    )
+    .unwrap();
+    path
+}
+
+#[test]
+fn report_restores_only_pinned_tags_in_their_own_checkouts() {
+    let t = tracked();
+    let lib = tracked();
+    let (lib_sha, _) = commit_file(&lib.repo, "lib", "lib\n", "feat: add library");
+    git(
+        &t.repo,
+        &["tag", "-a", "v1.0", "-m", "first release", &t.base],
+    );
+    git(&t.repo, &["tag", "tip", &t.sha]);
+    git(&t.repo, &["tag", "local-only", &t.sha]);
+    git(&lib.repo, &["tag", "v1.0", &lib_sha]);
+    let object = git(&t.repo, &["rev-parse", "refs/tags/v1.0"]);
+    let pins = "[[tag]]\nname = 'v1.0'\n[[tag]]\nname = 'tip'\n\
+                [[tag]]\nname = 'v1.0'\nsibling = 'lib'";
+    let checks = format!(
+        r#"test "$(git rev-parse refs/tags/v1.0)" = "{object}"
+test "$(git cat-file -t v1.0)" = tag
+test "$(git describe --abbrev=0)" = v1.0
+test "$(git rev-parse refs/tags/tip)" = "{}"
+test "$(git tag --list | wc -l)" -eq 2
+test "$(git -C ../sibling-lib rev-parse refs/tags/v1.0)" = "{lib_sha}"
+test "$(git -C ../sibling-lib tag --list)" = v1.0"#,
+        t.sha
+    );
+    let recipe = tag_recipe(t.scratch.path(), pins, &checks);
+    let req = t.scratch.path().join("req");
+    let pair = format!("lib={}", lib.repo.display());
+    let staged = request_from(
+        &t.repo,
+        &t.sha,
+        &req,
+        &["--recipe", recipe.to_str().unwrap(), "--sibling", &pair],
+    )
+    .output()
+    .unwrap();
+    assert_code(&staged, 0, "tag request");
+    git(&t.repo, &["tag", "after-request", &t.sha]);
+    let file = format!("tag-{object}.txt");
+    let json = fs::read_to_string(req.join("request.json")).unwrap();
+    for value in [&object, &t.base, &lib_sha, &file] {
+        assert!(json.contains(value));
+    }
+    assert!(!json.contains("local-only"));
+    assert!(fs::read_to_string(req.join("SHA256SUMS"))
+        .unwrap()
+        .contains(&file));
+    let run = |out: &str| {
+        Command::new("sh")
+            .arg(req.join("ci-run.sh"))
+            .arg(t.scratch.path().join(out))
+            .arg(&t.clone)
+            .arg(format!("lib={}", lib.clone.display()))
+            .output()
+            .unwrap()
+    };
+    assert_code(&run("out"), 0, "checkout tags");
+    let out = t.scratch.path().join("out");
+    let verified = kitline(&[
+        "report",
+        "verify",
+        out.to_str().unwrap(),
+        "--request",
+        req.to_str().unwrap(),
+        "--strict",
+    ]);
+    assert_code(&verified, 0, "verify with selected tags");
+    for repo in [&t.clone, &lib.clone] {
+        assert!(git(repo, &["tag", "--list"]).is_empty());
+    }
+
+    let path = req.join(file);
+    let edited = fs::read_to_string(&path)
+        .unwrap()
+        .replace("first release", "other release");
+    fs::write(path, edited).unwrap();
+    assert_code(&run("tampered"), 2, "changed annotation");
+}
+
+#[test]
+fn tags_on_the_base_need_no_bundle_or_tags_in_the_receiving_clone() {
+    let t = tracked();
+    git(&t.repo, &["tag", "release/one", &t.base]);
+    let recipe = tag_recipe(
+        t.scratch.path(),
+        "[[tag]]\nname = 'release/one'",
+        "test \"$(git tag --list)\" = release/one",
+    );
+    let req = t.scratch.path().join("req");
+    let staged = request_from(
+        &t.repo,
+        &t.base,
+        &req,
+        &["--base", &t.base, "--recipe", recipe.to_str().unwrap()],
+    )
+    .output()
+    .unwrap();
+    assert_code(&staged, 0, "tag on base");
+    assert!(!req.join("repo.bundle").exists());
+    let out = t.scratch.path().join("out");
+    assert_code(
+        &run_request("sh", &req, &out, &t.clone),
+        0,
+        "tag without bundle",
+    );
+    assert!(git(&t.clone, &["tag", "--list"]).is_empty());
+}
+
+#[test]
+fn report_rejects_tags_outside_the_selected_history_or_scope() {
+    let t = tracked();
+    git(&t.repo, &["tag", "later", &t.sha]);
+    git(&t.repo, &["tag", "base", &t.base]);
+    git(&t.repo, &["tag", "-a", "direct", "-m", "release", &t.base]);
+    git(&t.repo, &["tag", "-a", "nested", "-m", "alias", "direct"]);
+    let sample = ["gh", "p_", "1234567890abcdef1234"].concat();
+    git(&t.repo, &["tag", "-a", "private", "-m", &sample, &t.base]);
+    for (pins, code) in [
+        ("name = 'later'", 1),
+        ("name = 'missing'", 1),
+        ("name = 'nested'", 1),
+        ("name = 'refs/tags/base'", 1),
+        ("name = '../base'", 1),
+        ("name = 'base'\nsibling = 'absent'", 1),
+        ("name = 'base'\n[[tag]]\nname = 'base'", 1),
+        ("name = 'private'", 6),
+    ] {
+        let recipe = tag_recipe(t.scratch.path(), &format!("[[tag]]\n{pins}"), "true");
+        let req = t.scratch.path().join("refused");
+        let staged = request_from(
+            &t.repo,
+            &t.base,
+            &req,
+            &["--base", &t.base, "--recipe", recipe.to_str().unwrap()],
+        )
+        .output()
+        .unwrap();
+        assert_code(&staged, code, pins);
+        assert!(!combined(&staged).contains(&sample));
+        assert!(!req.exists());
+    }
+}
+
 #[test]
 fn request_names_the_flag_when_it_finds_no_base() {
     let t = tracked();
@@ -1083,6 +1239,15 @@ fn runner_takes_a_clone_for_each_sibling() {
         ])
     };
     assert_code(&verify(), 0, "sibling verify");
+    for (dir, request) in [(t.scratch.path(), "req"), (req.as_path(), ".")] {
+        let relative = Command::new(env!("CARGO_BIN_EXE_kitline"))
+            .current_dir(dir)
+            .args(["report", "verify", out.to_str().unwrap()])
+            .args(["--request", request])
+            .output()
+            .unwrap();
+        assert_code(&relative, 0, &format!("verify --request {request}"));
+    }
     let (_, _) = commit_file(&t.repo, "more.txt", "more\n", "chore: more");
     git(
         &t.repo,
@@ -3764,6 +3929,101 @@ fn publish_pending_rejects_strict_with_exit_two() {
         help_text.contains("[--strict] [--dry-run] [--json]"),
         "{help_text}"
     );
+}
+
+#[test]
+fn oversized_log_keeps_the_verified_archive_and_fits_the_encoded_update() {
+    let scratch = Scratch::new();
+    let dir = scratch.path();
+    let repo = dir.join("repo");
+    let (sha, tree) = init_repo_with_recipe(&repo);
+    let req = dir.join("req");
+    assert_code(&stage_request(&repo, &sha, &req), 0, "request");
+    let out = dir.join("out");
+    let mut log = banner(&tree, &sha);
+    let ending = "end of step\n".repeat(41);
+    log.push_str(&"a".repeat(22_701_750 - log.len() - ending.len()));
+    log.push_str(&ending);
+    write_report(&ReportSpec {
+        out: &out,
+        req: &req,
+        repo: "HaoZeke/demo",
+        sha: &sha,
+        tree: &tree,
+        nonce: &nonce_of(&req),
+        overall: "PASS",
+        infra: false,
+        log_body: &log,
+        tamper_log_sha: false,
+        tail_lines: None,
+    });
+    let sums = fs::read(out.join("SHA256SUMS")).unwrap();
+    let stub = dir.join("capture.sh");
+    let blob = "a".repeat(64);
+    write_exec(
+        &stub,
+        &format!(
+            "#!/bin/sh\nset -eu\ncase \"$3\" in\n\
+             GET) echo '{{\"sha\":\"{blob}\"}}'\n             exit 0 ;;\n\
+             PUT) cat > \"$(dirname \"$0\")/put.json\" ;;\n\
+             POST) cat >/dev/null ;;\n\
+             *) exit 9 ;;\nesac\necho '{{}}'\n"
+        ),
+    );
+    let args = [
+        "report",
+        "publish",
+        out.to_str().unwrap(),
+        "--repo",
+        "HaoZeke/demo",
+        "--request",
+        req.to_str().unwrap(),
+        "--logs-repo",
+        "owner/logs",
+        "--gh-bin",
+        stub.to_str().unwrap(),
+        "--status",
+    ];
+    let dry = kitline(&[&args[..], &["--dry-run"]].concat());
+    assert_code(&dry, 0, "preview oversized report");
+    assert!(!dir.join("put.json").exists());
+    let preview = String::from_utf8(dry.stdout).unwrap();
+    let size = preview
+        .split_once("\"content_bytes\":")
+        .unwrap()
+        .1
+        .split(|c: char| !c.is_ascii_digit())
+        .next()
+        .unwrap()
+        .parse::<usize>()
+        .unwrap();
+    assert!(size > 0 && size < log.len());
+    assert_code(&kitline(&args), 0, "capture encoded update");
+    let body = fs::read_to_string(dir.join("put.json")).unwrap();
+    assert!(body.len() <= 8 * 1024 * 1024);
+    assert!(body.contains(&format!("\"sha\":\"{blob}\"")));
+    let encoded = body
+        .split_once("\"content\":\"")
+        .unwrap()
+        .1
+        .split('"')
+        .next()
+        .unwrap();
+    assert_eq!(encoded.len(), size.div_ceil(3) * 4);
+    assert_eq!(fs::read(out.join("SHA256SUMS")).unwrap(), sums);
+    assert_eq!(
+        fs::read(out.join("logs/test-unit.log")).unwrap(),
+        log.as_bytes()
+    );
+    let verify = kitline(&[
+        "report",
+        "verify",
+        out.to_str().unwrap(),
+        "--request",
+        req.to_str().unwrap(),
+        "--strict",
+    ]);
+    assert_code(&verify, 0, "full archive after upload");
 }
 
 #[test]

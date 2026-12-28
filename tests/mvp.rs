@@ -2343,6 +2343,72 @@ branch = "bump"
 }
 
 #[test]
+fn a_pin_on_a_remote_trunk_needs_no_local_branch() {
+    let root = tmp();
+    let source = init(&root, "source");
+    write_file(&source, "src/lib.rs", "pub fn a() {}\n");
+    commit_all(&source, "a");
+    let on_develop = rev(&source, "HEAD");
+    git(&source, &["checkout", "-q", "--orphan", "main"]);
+    commit_all(&source, "main");
+    let on_main = rev(&source, "HEAD");
+    git(&source, &["checkout", "-q", "-b", "side"]);
+    write_file(&source, "src/side.rs", "pub fn side() {}\n");
+    commit_all(&source, "side");
+    let on_side = rev(&source, "HEAD");
+    git(&source, &["checkout", "-q", "develop"]);
+
+    git(&root, &["clone", "-q", "source", "lammpc"]);
+    let up = root.join("lammpc");
+    git(&up, &["checkout", "-q", "--detach"]);
+    git(&up, &["branch", "-q", "-D", "develop"]);
+    assert_eq!(git(&up, &["for-each-ref", "refs/heads"]), "");
+
+    let cons = init(&root, "desk");
+    branch_new(&cons, "bump");
+    for (sha, refused) in [(&on_develop, false), (&on_main, false), (&on_side, true)] {
+        write_file(
+            &cons,
+            "Cargo.toml",
+            &cargo_pkg(
+                "desk",
+                &format!(
+                    "[dependencies]\nlammpc = {{ git = \"https://github.com/example/lammpc\", rev = \"{sha}\" }}\n"
+                ),
+            ),
+        );
+        commit_all(&cons, "pin");
+        let out = plan(
+            &root,
+            r#"
+[[node]]
+id = "lammpc"
+repo = "lammpc"
+path = "lammpc"
+gate = "tag"
+tag = "v1.0.0"
+
+[[node]]
+id = "desk"
+repo = "desk"
+path = "desk"
+base = "develop"
+branch = "bump"
+"#,
+            &[],
+        );
+        assert_eq!(out.code, 0, "{}", out.report);
+        not_has(&out.report, "pin sha absent");
+        let line = format!("refused: pin on no trunk or planned branch {sha}");
+        if refused {
+            has(&out.report, &line);
+        } else {
+            not_has(&out.report, "refused:");
+        }
+    }
+}
+
+#[test]
 fn metadata_rev_resolves_unique_short_sha() {
     let root = tmp();
     let up = init(&root, "lammpc");
@@ -4363,6 +4429,352 @@ fn child_of_a_parent_that_cannot_land_is_in_no_wave() {
     not_has(&landed.report, "waits for: ");
 }
 
+/// `old` conflicts with develop, and `join` holds it merged with develop.
+fn joined_pull_request(root: &Path) -> PathBuf {
+    let app = init(root, "app");
+    write_file(&app, "shared.txt", "one\n");
+    commit_all(&app, "shared");
+    branch_new(&app, "old");
+    write_file(&app, "shared.txt", "old\n");
+    commit_all(&app, "old");
+    branch_new(&app, "next");
+    write_file(&app, "next.txt", "next\n");
+    commit_all(&app, "next");
+    checkout(&app, "develop");
+    write_file(&app, "shared.txt", "trunk\n");
+    commit_all(&app, "trunk moves");
+    checkout(&app, "old");
+    git(&app, &["checkout", "-qb", "join"]);
+    git(&app, &["merge", "-q", "-s", "ours", "develop"]);
+    write_file(&app, "join.txt", "join\n");
+    commit_all(&app, "join");
+    app
+}
+
+#[test]
+fn head_inside_a_pull_request_that_lands_is_covered_by_it() {
+    let root = tmp();
+    let app = joined_pull_request(&root);
+    let tag = "[[node]]\nid = \"cut\"\nrepo = \"app\"\ngate = \"tag\"\ntag = \"v9\"\n\n";
+    let old = node("old", "app", "develop", "old");
+    let join = node("join", "app", "develop", "join");
+    let next = node("next", "app", "old", "next");
+    let ws = format!("{}\nneeds = [\"cut\"]\n\n{join}{next}{tag}", old.trim_end());
+    let out = plan(&root, &ws, &["--strict"]);
+    assert_eq!(out.code, 0, "{}", out.report);
+    has(
+        &out.report,
+        "covered by: join contains this head (merge-tree conflict)\n",
+    );
+    not_has(&out.report, "refused: ");
+    not_has(&out.report, "waits for: ");
+    // The gate that `old` needs holds up the node that brings `old` in, and
+    // the pull request on top of `old` comes after it.
+    has(&out.report, "wave 1: cut\nwave 2: join\nwave 3: next\n");
+    not_has(&out.script, "refs/heads/old'");
+
+    // Alone, or with a join that cannot land either, it stays refused.
+    has(
+        &plan(&root, &old, &[]).report,
+        "refused: merge-tree conflict\n",
+    );
+    let held = format!("{old}{}\nland = false\n", join.trim_end());
+    has(
+        &plan(&root, &held, &[]).report,
+        "refused: merge-tree conflict\n",
+    );
+
+    let secret = join.replace("\"join\"\nrepo", "\"secret\"\nrepo");
+    let secret = format!("{old}{}\nprivate = true\n", secret.trim_end());
+    plan(&root, &secret, &["--public"]);
+    let public = fs::read_to_string(root.join("out.public.org")).unwrap();
+    has(&public, "covered by: a private node contains this head");
+    not_has(&public, "covered by: secret");
+
+    // A stack is no cover: its tip lands on the branch that conflicts.
+    checkout(&app, "develop");
+    let stack = plan(&root, &format!("{old}{next}"), &[]);
+    has(&stack.report, "waits for: old (merge-tree conflict)\n");
+    not_has(&stack.report, "covered by: ");
+}
+
+#[test]
+fn stack_whose_cover_contains_the_follow_up_has_no_cycle() {
+    let root = tmp();
+    let app = joined_pull_request(&root);
+    // `all` holds `old`, `next` on top of it, and `tip` on top of that.
+    checkout(&app, "next");
+    branch_new(&app, "tip");
+    write_file(&app, "tip.txt", "tip\n");
+    commit_all(&app, "tip");
+    git(&app, &["checkout", "-qb", "all"]);
+    git(&app, &["merge", "-q", "-s", "ours", "develop"]);
+    write_file(&app, "all.txt", "all\n");
+    commit_all(&app, "all");
+    checkout(&app, "develop");
+
+    let old = node("old", "app", "develop", "old");
+    let next = node("next", "app", "old", "next");
+    let tip = node("tip", "app", "next", "tip");
+    let all = node("all", "app", "develop", "all");
+    let out = plan(&root, &format!("{old}{next}{tip}{all}"), &["--strict"]);
+    assert_eq!(out.code, 0, "{}", out.report);
+    not_has(&out.report, "cycle");
+    has(&out.report, "wave 1: all\n");
+    has(&out.report, "waves: 1 ");
+    has(
+        &out.report,
+        "covered by: all contains this head (and one that it waits for)\n",
+    );
+
+    // A held follow-up holds the cover up, and makes no cycle either.
+    for held in ["land = false", "lease = \"HEAD~1\"", "fix = true"] {
+        let next = format!("{}\n{held}\n\n", next.trim_end());
+        let out = plan(&root, &format!("{old}{next}{tip}{all}"), &[]);
+        assert_ne!(out.code, 3, "{held}: {}", out.report);
+        not_has(&out.report, "cycle");
+        has(&out.report, "waits for: next (");
+    }
+
+    // Based on the trunk, but declared to come after `old`.
+    let next = format!(
+        "{}\nneeds = [\"old\"]\n\n",
+        node("next", "app", "develop", "tip").trim_end()
+    );
+    let out = plan(&root, &format!("{old}{next}{all}"), &[]);
+    assert_eq!(out.code, 0, "{}", out.report);
+    has(&out.report, "wave 1: all\n");
+    has(&out.report, "waves: 1 ");
+}
+
+#[test]
+fn cover_inside_a_larger_cover_passes_its_place_on() {
+    let root = tmp();
+    let app = joined_pull_request(&root);
+    // `join` covers `old`, and `all` brings in `join` with the `other` it needs.
+    checkout(&app, "develop");
+    let first = git(&app, &["rev-list", "--max-parents=0", "HEAD"]);
+    git(&app, &["checkout", "-qb", "other", first.trim()]);
+    write_file(&app, "shared.txt", "other\n");
+    commit_all(&app, "other");
+    checkout(&app, "develop");
+    branch_new(&app, "side");
+    write_file(&app, "side.txt", "side\n");
+    commit_all(&app, "side");
+    checkout(&app, "join");
+    git(&app, &["checkout", "-qb", "all"]);
+    git(&app, &["merge", "-q", "-s", "ours", "other", "side"]);
+    write_file(&app, "all.txt", "all\n");
+    commit_all(&app, "all");
+    checkout(&app, "develop");
+    branch_new(&app, "later");
+    write_file(&app, "later.txt", "later\n");
+    commit_all(&app, "later");
+
+    let needs = |id: &str, on: &str| {
+        let text = node(id, "app", "develop", id);
+        format!("{}\nneeds = [\"{on}\"]\n\n", text.trim_end())
+    };
+    let ws = [
+        node("old", "app", "develop", "old"),
+        node("other", "app", "develop", "other"),
+        needs("join", "other"),
+        node("all", "app", "develop", "all"),
+        needs("later", "old"),
+        // Inside `all`, but not inside `join`.
+        node("side", "app", "develop", "side")
+            .trim_end()
+            .to_string()
+            + "\nneeds = [\"old\"]\n",
+    ]
+    .concat();
+    let out = plan(&root, &ws, &[]);
+    assert_eq!(out.code, 0, "{}", out.report);
+    has(&out.report, "wave 1: all\nwave 2: later\n");
+    not_has(&out.report, "waits for: ");
+}
+
+#[test]
+fn cover_that_is_held_later_gives_way_to_one_that_lands() {
+    let root = tmp();
+    let app = joined_pull_request(&root);
+    checkout(&app, "old");
+    git(&app, &["checkout", "-qb", "large"]);
+    git(&app, &["merge", "-q", "-s", "ours", "develop"]);
+    for name in ["large", "larger"] {
+        write_file(&app, &format!("{name}.txt"), name);
+        commit_all(&app, name);
+    }
+    checkout(&app, "develop");
+    let old = node("old", "app", "develop", "old");
+    let join = node("join", "app", "develop", "join");
+    let large = node("large", "app", "develop", "large");
+    // A contract holds `join`, which is known only after the pins were read.
+    let held = "[[contract]]\nproducer = \"old\"\nconsumer = \"join\"\ncompare = \"callers\"\npaths = [\"none.h\"]\n";
+    let out = plan(&root, &format!("{old}{join}{large}{held}"), &[]);
+    assert_eq!(out.code, 0, "{}", out.report);
+    has(&out.report, "covered by: large contains this head");
+    not_has(&out.report, "covered by: join");
+    has(&out.report, "wave 1: large\n");
+    assert_eq!(out.report.matches("caller paths untouched").count(), 1);
+
+    let out = plan(&root, &format!("{old}{join}{held}"), &[]);
+    has(&out.report, "refused: merge-tree conflict\n");
+    not_has(&out.report, "covered by: ");
+}
+
+#[test]
+fn trunk_with_a_pull_request_of_its_own_is_no_stack() {
+    let root = tmp();
+    let app = joined_pull_request(&root);
+    git(&app, &["branch", "main", "develop~1"]);
+    let ws = [
+        node("release", "app", "main", "develop"),
+        node("old", "app", "develop", "old"),
+        node("join", "app", "develop", "join"),
+    ]
+    .concat();
+    let out = plan(&root, &ws, &[]);
+    assert_eq!(out.code, 0, "{}", out.report);
+    has(&out.report, "covered by: join contains this head");
+    not_has(&out.report, "refused: ");
+}
+
+#[test]
+fn head_inside_a_cover_keeps_its_wait_when_it_lands_elsewhere() {
+    let root = tmp();
+    let app = joined_pull_request(&root);
+    git(&app, &["branch", "release", "develop"]);
+    checkout(&app, "develop");
+    branch_new(&app, "side");
+    write_file(&app, "side.txt", "side\n");
+    commit_all(&app, "side");
+    checkout(&app, "join");
+    git(&app, &["merge", "-q", "side", "-m", "side"]);
+    checkout(&app, "develop");
+    let side = node("side", "app", "release", "side");
+    let ws = [
+        node("old", "app", "develop", "old"),
+        format!("{}\nneeds = [\"old\"]\n\n", side.trim_end()),
+        node("join", "app", "develop", "join"),
+    ]
+    .concat();
+    let out = plan(&root, &ws, &[]);
+    assert_eq!(out.code, 0, "{}", out.report);
+    has(&out.report, "wave 1: join\nwave 2: side\n");
+}
+
+#[test]
+fn cover_of_a_waiting_head_comes_in_with_the_larger_cover() {
+    let root = tmp();
+    let app = joined_pull_request(&root);
+    // `mid` covers `other`, which needs `old`. `all` holds all three.
+    let first = git(&app, &["rev-list", "--max-parents=0", "HEAD"]);
+    git(&app, &["checkout", "-qb", "other", first.trim()]);
+    write_file(&app, "shared.txt", "other\n");
+    commit_all(&app, "other");
+    git(&app, &["checkout", "-qb", "mid"]);
+    git(&app, &["merge", "-q", "-s", "ours", "develop"]);
+    write_file(&app, "mid.txt", "mid\n");
+    commit_all(&app, "mid");
+    checkout(&app, "join");
+    git(&app, &["checkout", "-qb", "all"]);
+    git(&app, &["merge", "-q", "-s", "ours", "mid"]);
+    write_file(&app, "all.txt", "all\n");
+    commit_all(&app, "all");
+    checkout(&app, "develop");
+    let other = node("other", "app", "develop", "other");
+    let ws = [
+        node("old", "app", "develop", "old"),
+        format!("{}\nneeds = [\"old\"]\n\n", other.trim_end()),
+        node("mid", "app", "develop", "mid"),
+        node("all", "app", "develop", "all"),
+    ]
+    .concat();
+    let out = plan(&root, &ws, &[]);
+    assert_eq!(out.code, 0, "{}", out.report);
+    has(&out.report, "wave 1: all\n");
+    has(&out.report, "waves: 1 ");
+}
+
+#[test]
+fn trunk_of_origin_is_the_trunk_for_a_covered_node() {
+    let root = tmp();
+    let app = joined_pull_request(&root);
+    git(
+        &app,
+        &["update-ref", "refs/remotes/origin/develop", "develop"],
+    );
+    git(&app, &["update-ref", "refs/remotes/origin/join", "join"]);
+    for (old, join) in [
+        ("origin/develop", "develop"),
+        ("develop", "origin/develop"),
+        ("refs/remotes/origin/develop", "refs/heads/develop"),
+    ] {
+        let ws = node("old", "app", old, "old") + &node("join", "app", join, "join");
+        let out = plan(&root, &ws, &[]);
+        has(&out.report, "covered by: join contains this head");
+        has(&out.report, "wave 1: join\n");
+    }
+
+    // A node that brings the trunk itself to origin is no stack below `join`.
+    let trunk = node("trunk", "app", "origin/develop", "develop");
+    let ws = node("old", "app", "origin/develop", "old")
+        + &node("join", "app", "origin/develop", "join")
+        + &trunk;
+    has(
+        &plan(&root, &ws, &[]).report,
+        "covered by: join contains this head",
+    );
+
+    // Both land on the branch of an open node, also when origin names it.
+    let mid = node("mid", "app", "develop", "develop-2");
+    git(&app, &["branch", "develop-2", "develop"]);
+    git(
+        &app,
+        &["update-ref", "refs/remotes/origin/develop-2", "develop"],
+    );
+    let join = node("join", "app", "origin/develop-2", "join");
+    let old = node("old", "app", "develop-2", "old");
+    let same = plan(&root, &format!("{old}{join}{mid}"), &[]);
+    has(&same.report, "covered by: join contains this head");
+
+    // `old` was to go to a branch that has ended, and `join` goes on a stack.
+    git(&app, &["branch", "ended", "develop"]);
+    let old = node("old", "app", "ended", "old");
+    let old = format!(
+        "{}\nbase_pr = 7\nbase_pr_state = \"closed\"\n\n",
+        old.trim_end()
+    );
+    let stack = plan(&root, &format!("{old}{join}{mid}"), &[]);
+    not_has(&stack.report, "covered by: ");
+    let trunk = plan(&root, &format!("{old}{join}"), &[]);
+    has(&trunk.report, "covered by: join contains this head");
+}
+
+#[test]
+fn head_for_another_trunk_is_not_covered() {
+    let root = tmp();
+    let app = joined_pull_request(&root);
+    git(&app, &["branch", "release", "develop"]);
+    let join = node("join", "app", "develop", "join");
+    let old = node("old", "app", "release", "old");
+    let out = plan(&root, &format!("{old}{join}"), &[]);
+    has(&out.report, "refused: merge-tree conflict\n");
+    not_has(&out.report, "covered by: ");
+
+    let ended = format!(
+        "{}\nbase_pr = 7\nbase_pr_state = \"closed\"\n\n{join}",
+        old.trim_end()
+    );
+    let out = plan(&root, &ended, &[]);
+    has(
+        &out.report,
+        "covered by: join contains this head (base pull request 7 is closed, merge-tree conflict)\n",
+    );
+    has(&out.report, "wave 1: join\n");
+}
+
 #[test]
 fn public_report_does_not_name_the_private_node_waited_for() {
     let root = tmp();
@@ -4378,6 +4790,40 @@ fn public_report_does_not_name_the_private_node_waited_for() {
     let public = fs::read_to_string(root.join("out.public.org")).unwrap();
     has(&public, "waits for: a private node\n");
     not_has(&public, "secret");
+}
+
+#[test]
+fn public_report_names_no_private_repository() {
+    let root = tmp();
+    for repo in ["shop", "vault"] {
+        let dir = init(&root, repo);
+        branch_new(&dir, "fix/a");
+        git(&dir, &["commit", "--allow-empty", "-qm", "a"]);
+    }
+    let ws = format!(
+        "manual = [\"tell the owners of vault and vault-docs\"]\n\n{}\n{}\nprivate = true\n",
+        node("shop-1", "shop", "develop", "fix/a"),
+        node("vault-1", "vault", "develop", "fix/a").trim_end(),
+    );
+    let out = plan(&root, &ws, &["--public"]);
+    assert_eq!(out.code, 0, "{}", out.report);
+    has(&out.report, "batch 1 unordered: shop-1, vault-1\n");
+    has(
+        &out.report,
+        "manual: tell the owners of vault and vault-docs\n",
+    );
+    let public = fs::read_to_string(root.join("out.public.org")).unwrap();
+    has(&public, "batch 1 unordered: shop-1\n");
+    has(
+        &public,
+        "manual: tell the owners of (private) and vault-docs\n",
+    );
+    not_has(&public, "vault-1");
+
+    let ws = ws.replace("id = \"shop-1\"", "id = \"shop-1\"\nprivate = true");
+    plan(&root, &ws, &["--public"]);
+    let public = fs::read_to_string(root.join("out.public.org")).unwrap();
+    not_has(&public, "* Batches");
 }
 
 #[test]

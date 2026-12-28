@@ -1393,3 +1393,351 @@ fn json_number(bytes: &[u8], idx: &mut usize) {
         *idx += 1;
     }
 }
+
+/// `one`, `two` and `three`, each on top of the last, with main moved on.
+fn stacked() -> (Scratch, PathBuf) {
+    let (scratch, repo) = seeded();
+    for name in ["one", "two", "three"] {
+        checkout_new(&repo, name);
+        let file = format!("{name}.txt");
+        commit_file(
+            &repo,
+            scratch.path(),
+            &file,
+            "1\n",
+            &format!("feat: {name}\n"),
+        );
+    }
+    checkout(&repo, "main");
+    commit_file(&repo, scratch.path(), "trunk.txt", "1\n", "feat: trunk\n");
+    (scratch, repo)
+}
+
+fn first_parent_log(repo: &Path, range: &str) -> String {
+    git(
+        repo,
+        &[
+            "log",
+            "--first-parent",
+            "--reverse",
+            "--format=%s %P",
+            range,
+        ],
+    )
+}
+
+#[test]
+fn merge_joins_a_stack_with_one_merge_commit_per_branch() {
+    let (_scratch, repo) = stacked();
+    let main = head(&repo);
+    // Out of order, a branch would be on the target before its turn.
+    let args = [
+        "--merge", "--into", "joined", "--branch", "three", "--branch", "one", "--branch", "two",
+    ];
+    let out = land(&repo, &args);
+    assert_code(&out, 0);
+    assert_eq!(head(&repo), main);
+
+    let mut want = Vec::new();
+    let mut before = main.clone();
+    let commits = git(
+        &repo,
+        &["rev-list", "--first-parent", "--reverse", "main..joined"],
+    );
+    for (name, commit) in ["one", "two", "three"].iter().zip(commits.lines()) {
+        let tip = git(&repo, &["rev-parse", name]);
+        want.push(format!("merge: {name} {before} {tip}"));
+        before = commit.to_string();
+    }
+    assert_eq!(first_parent_log(&repo, "main..joined"), want.join("\n"));
+
+    let again = land(&repo, &args);
+    assert_code(&again, 0);
+    let text = stdout(&again);
+    assert_eq!(text.matches("already on joined").count(), 3, "{text}");
+    assert_eq!(git(&repo, &["rev-parse", "joined"]), before);
+}
+
+#[test]
+fn into_makes_no_branch_when_the_setup_fails() {
+    let (scratch, repo) = stacked();
+    let bad = scratch.path().join("bad.toml");
+    fs::write(&bad, "not toml [").unwrap();
+    let bad = bad.to_str().unwrap();
+    for args in [
+        ["--answers", bad],
+        ["--answers", "missing.toml"],
+        ["--hook", "missing-hook"],
+        ["--hooks-dir", "missing-hooks"],
+    ] {
+        let mut all = vec!["--into", "joined", "--branch", "one"];
+        all.extend(args);
+        assert_code(&land(&repo, &all), 2);
+        assert_eq!(git(&repo, &["branch", "--list", "joined"]), "", "{args:?}");
+    }
+    assert_code(&land(&repo, &["--into", "joined", "--branch", "one"]), 0);
+}
+
+#[test]
+fn merge_stops_at_a_conflict_and_goes_on_once_it_is_resolved() {
+    for by_hand in [true, false] {
+        let (scratch, repo) = diverged("merge");
+        add_branch(&repo, scratch.path(), "early", "early.txt", "1\n");
+        add_branch(&repo, scratch.path(), "late", "late.txt", "1\n");
+        let args = [
+            "--merge", "--into", "joined", "--branch", "early", "--branch", "feat", "--branch",
+            "late",
+        ];
+        let out = land(&repo, &args);
+        assert_code(&out, 1);
+        let text = combined(&out);
+        assert!(text.contains("stopped at feat, 1 more to go"), "{text}");
+        assert!(!stdout(&out).contains("late"), "{text}");
+        assert_eq!(
+            git(&repo, &["log", "-1", "--format=%s", "joined"]),
+            "merge: early"
+        );
+
+        let answers = scratch.path().join("answers.toml");
+        let mut args = args.to_vec();
+        if by_hand {
+            checkout(&repo, "joined");
+            let merged = Command::new("git")
+                .args(["merge", "--no-ff", "feat"])
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            assert!(!merged.status.success());
+            commit_file(
+                &repo,
+                scratch.path(),
+                "f.txt",
+                "resolved\n",
+                "merge: feat\n",
+            );
+        } else {
+            answer_file(&answers, &sha256_hex(b"ours\n"), &sha256_hex(b"theirs\n"));
+            args.extend(["--answers", answers.to_str().unwrap()]);
+        }
+        assert_code(&land(&repo, &args), 0);
+        assert_eq!(show_file(&repo, "joined:f.txt"), "resolved\n");
+        let subjects = git(
+            &repo,
+            &[
+                "log",
+                "--first-parent",
+                "--reverse",
+                "--format=%s",
+                "main..joined",
+            ],
+        );
+        assert_eq!(subjects, "merge: early\nmerge: feat\nmerge: late");
+        for name in ["early", "feat", "late"] {
+            git(&repo, &["merge-base", "--is-ancestor", name, "joined"]);
+        }
+    }
+}
+
+#[test]
+fn merge_records_a_branch_whose_change_is_there_already() {
+    let (scratch, repo) = seeded();
+    add_branch(&repo, scratch.path(), "feat", "same.txt", "1\n");
+    commit_file(
+        &repo,
+        scratch.path(),
+        "same.txt",
+        "1\n",
+        "feat: by another way\n",
+    );
+    let before = head(&repo);
+    let feat = git(&repo, &["rev-parse", "feat"]);
+    assert_code(&land(&repo, &["--merge", "--branch", "feat"]), 0);
+    assert_eq!(
+        first_parent_log(&repo, &format!("{before}..main")),
+        format!("merge: feat {before} {feat}")
+    );
+    assert_eq!(git(&repo, &["diff", &before, "HEAD"]), "");
+}
+
+#[test]
+fn merge_that_loses_the_second_parent_does_not_land() {
+    let (scratch, repo) = seeded();
+    add_branch(&repo, scratch.path(), "feat", "feat.txt", "1\n");
+    let before = head(&repo);
+    let hook = scratch.path().join("hook.sh");
+    fs::write(
+        &hook,
+        "#!/bin/sh\nrm -f \"$(git rev-parse --git-path MERGE_HEAD)\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    let hook = hook.to_str().unwrap();
+    let out = land(&repo, &["--merge", "--branch", "feat", "--hook", hook]);
+    assert_code(&out, 1);
+    assert!(
+        stdout(&out).contains("is not a merge of"),
+        "{}",
+        combined(&out)
+    );
+    assert_eq!(head(&repo), before);
+}
+
+#[test]
+fn into_starts_at_a_remote_trunk_and_pushes_the_side_branch() {
+    let (scratch, repo) = stacked();
+    let bare = scratch.path().join("bare.git");
+    git(
+        &repo,
+        &["clone", "-q", "--bare", ".", bare.to_str().unwrap()],
+    );
+    git(&repo, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    git(&repo, &["fetch", "-q", "origin"]);
+    checkout(&repo, "one");
+    git(&repo, &["branch", "-q", "-D", "main"]);
+    let main = git(&bare, &["rev-parse", "main"]);
+
+    let refused = land(&repo, &["--trunk", "origin/main", "--branch", "one"]);
+    assert_code(&refused, 2);
+    let args = [
+        "--trunk",
+        "origin/main",
+        "--into",
+        "joined",
+        "--push",
+        "--branch",
+        "one",
+    ];
+    assert_code(&land(&repo, &args), 0);
+    assert_eq!(git(&bare, &["rev-parse", "main"]), main);
+    assert_eq!(
+        first_parent_log(&bare, "main..joined"),
+        format!("feat: one {main}")
+    );
+
+    let missing = land(
+        &repo,
+        &["--trunk", "nope", "--into", "other", "--branch", "one"],
+    );
+    assert_code(&missing, 2);
+    let bad = land(
+        &repo,
+        &[
+            "--trunk",
+            "one",
+            "--into",
+            "refs/tags/v1",
+            "--branch",
+            "two",
+        ],
+    );
+    assert_code(&bad, 2);
+}
+
+#[test]
+fn merge_by_hand_is_pushed_by_the_next_run() {
+    let (scratch, repo) = diverged("merge");
+    let bare = bare_remote(scratch.path(), "accept.git", "#!/bin/sh\nexit 0\n");
+    git(&repo, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    git(&repo, &["push", "-q", "origin", "main"]);
+    let args = ["--merge", "--into", "joined", "--push", "--branch", "feat"];
+    assert_code(&land(&repo, &args), 1);
+    checkout(&repo, "joined");
+    let merged = Command::new("git")
+        .args(["merge", "--no-ff", "feat"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(!merged.status.success());
+    commit_file(
+        &repo,
+        scratch.path(),
+        "f.txt",
+        "resolved\n",
+        "merge: feat\n",
+    );
+    let tip = head(&repo);
+
+    let out = land(&repo, &args);
+    assert_code(&out, 0);
+    assert!(
+        stdout(&out).contains("already on joined, pushed now"),
+        "{}",
+        combined(&out)
+    );
+    assert_eq!(git(&bare, &["rev-parse", "joined"]), tip);
+
+    // The remote has it now, also when it is ahead of the local branch.
+    commit_file(&repo, scratch.path(), "more.txt", "1\n", "feat: more\n");
+    let ahead = head(&repo);
+    git(&repo, &["push", "-q", "origin", "joined"]);
+    git(&repo, &["reset", "-q", "--hard", &tip]);
+    let out = land(&repo, &args);
+    assert_code(&out, 0);
+    assert!(!stdout(&out).contains("pushed now"), "{}", combined(&out));
+    assert_eq!(git(&bare, &["rev-parse", "joined"]), ahead);
+
+    // Someone else pushed on top of it, and this clone has not fetched that.
+    let other = scratch.path().join("other");
+    git(
+        &repo,
+        &[
+            "clone",
+            "-q",
+            "-b",
+            "joined",
+            bare.to_str().unwrap(),
+            other.to_str().unwrap(),
+        ],
+    );
+    commit_file(
+        &other,
+        scratch.path(),
+        "theirs.txt",
+        "1\n",
+        "feat: theirs\n",
+    );
+    let theirs = head(&other);
+    git(&other, &["push", "-q", "origin", "joined"]);
+    let out = land(&repo, &args);
+    assert_code(&out, 0);
+    assert!(!stdout(&out).contains("pushed now"), "{}", combined(&out));
+    assert_eq!(git(&bare, &["rev-parse", "joined"]), theirs);
+
+    // A push that the remote refuses is no success.
+    git(&bare, &["update-ref", "-d", "refs/heads/joined"]);
+    fs::write(bare.join("hooks/pre-receive"), "#!/bin/sh\nexit 1\n").unwrap();
+    let out = land(&repo, &args);
+    assert_code(&out, 1);
+    assert!(stdout(&out).contains("PUSH-FAILED"), "{}", combined(&out));
+}
+
+#[test]
+fn merge_takes_an_annotated_tag() {
+    let (scratch, repo) = seeded();
+    add_branch(&repo, scratch.path(), "feat", "feat.txt", "1\n");
+    let before = head(&repo);
+    let feat = git(&repo, &["rev-parse", "feat"]);
+    git(&repo, &["tag", "-a", "--no-sign", "-m", "v1", "v1", "feat"]);
+    let out = land(&repo, &["--merge", "--branch", "v1"]);
+    assert_code(&out, 0);
+    let parents = git(&repo, &["log", "-1", "--format=%P", "main"]);
+    assert_eq!(parents, format!("{before} {feat}"));
+}
+
+#[test]
+fn into_refuses_a_name_that_stands_for_another_branch() {
+    let (_scratch, repo) = stacked();
+    let main = head(&repo);
+    git(
+        &repo,
+        &["symbolic-ref", "refs/heads/joined", "refs/heads/main"],
+    );
+    let out = land(&repo, &["--into", "joined", "--branch", "one"]);
+    assert_code(&out, 2);
+    assert!(
+        combined(&out).contains("joined stands for refs/heads/main"),
+        "{}",
+        combined(&out)
+    );
+    assert_eq!(head(&repo), main);
+}

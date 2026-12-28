@@ -1,6 +1,11 @@
-//! Squash branches onto a trunk in a disposable worktree.
+//! Land branches on a trunk in a disposable worktree.
 //!
-//! Each branch is applied with `git merge --squash`. Conflict hunks are
+//! Each branch is applied with `git merge --squash`, or with `--merge` as a
+//! commit whose second parent is the head of the branch, which is what a forge
+//! looks for when it marks a pull request as merged. `--into` lands on a side
+//! branch and leaves the trunk where it is. With `--merge` the run stops at the
+//! first branch that does not land. The same command goes on from there,
+//! because a branch that the target already contains is skipped. Conflict hunks are
 //! replaced only when a `--answers` entry matches that hunk's
 //! `(ours_sha256, theirs_sha256)`. A hash that no longer matches, or a
 //! branch-pinned answer whose file no longer conflicts, is `STALE-ANSWER`
@@ -30,7 +35,7 @@ use std::time::Duration;
 const HEX: &[u8; 16] = b"0123456789abcdef";
 
 #[derive(Parser)]
-#[command(name = "kitline land", about = "Squash branches onto a trunk")]
+#[command(name = "kitline land", about = "Squash or merge branches onto a trunk")]
 struct LandCli {
     /// Repository path.
     #[arg(long, default_value = ".")]
@@ -38,6 +43,15 @@ struct LandCli {
     /// Trunk branch name.
     #[arg(long, default_value = "main")]
     trunk: String,
+    /// Land on this branch and leave the trunk alone. It is made at the trunk
+    /// when it does not exist. The trunk can then be a remote one, such as
+    /// origin/main.
+    #[arg(long, value_name = "BRANCH")]
+    into: Option<String>,
+    /// Make a merge commit for each branch in place of a squash. A branch that
+    /// another one contains goes first. Stops at the first that does not land.
+    #[arg(long)]
+    merge: bool,
     /// Remote name for --push verification.
     #[arg(long, default_value = "origin")]
     remote: String,
@@ -235,6 +249,7 @@ struct Ctx<'a> {
     trunk: String,
     remote: String,
     trunk_sha: String,
+    merge: bool,
     answers: Vec<AnswerEntry>,
     dump: Option<PathBuf>,
     check_cmd: Option<String>,
@@ -304,8 +319,17 @@ fn run(cli: &LandCli) -> Result<i32, String> {
     }
     validate_trunk(&cli.trunk)?;
     let repo = fs::canonicalize(&cli.repo).map_err(|e| format!("repo: {e}"))?;
-    let trunk_sha = resolve_trunk(&repo, &cli.trunk)?;
-    let branches = selected_branches(cli)?;
+    let mut branches = selected_branches(cli)?;
+    if cli.merge {
+        branches = contained_first(&repo, branches);
+    }
+    let (trunk, trunk_sha, missing) = match &cli.into {
+        Some(into) => {
+            let (sha, missing) = side_branch(&repo, into, &cli.trunk)?;
+            (into.clone(), sha, missing)
+        }
+        None => (cli.trunk.clone(), resolve_trunk(&repo, &cli.trunk)?, false),
+    };
     let answers = match &cli.answers {
         Some(path) => load_answers(path)?,
         None => Vec::new(),
@@ -323,11 +347,15 @@ fn run(cli: &LandCli) -> Result<i32, String> {
     )?;
     let timeout = Duration::from_secs(cli.check_timeout);
     let baseline = capture_baseline(cli, &session.wt, timeout)?;
+    if missing {
+        make_side_branch(&repo, &trunk, &trunk_sha)?;
+    }
     let mut ctx = Ctx {
         repo: repo.clone(),
-        trunk: cli.trunk.clone(),
+        trunk: trunk.clone(),
         remote: cli.remote.clone(),
         trunk_sha: trunk_sha.clone(),
+        merge: cli.merge,
         answers,
         dump: cli.dump_conflicts.clone(),
         check_cmd: cli.check_cmd.clone(),
@@ -339,9 +367,9 @@ fn run(cli: &LandCli) -> Result<i32, String> {
         scratch: session.tmp.path().to_path_buf(),
     };
     let mut rows = Vec::new();
-    for branch in &branches {
+    for (at, branch) in branches.iter().enumerate() {
         let row = land_one(&mut ctx, &session.wt, branch);
-        let stop = ctx.halt || (cli.stop_on_error && !row.verdict.ok());
+        let stop = ctx.halt || ((cli.stop_on_error || cli.merge) && !row.verdict.ok());
         if !row.verdict.ok() {
             eprintln!(
                 "land: {}: {} {}",
@@ -350,14 +378,18 @@ fn run(cli: &LandCli) -> Result<i32, String> {
                 one_line(&row.detail)
             );
         }
+        let unresolved = row.verdict == Verdict::Unresolved;
         rows.push(row);
         if stop {
+            if cli.merge && unresolved && !ctx.halt {
+                eprintln!("{}", how_to_go_on(&trunk, branch, branches.len() - at - 1));
+            }
             break;
         }
     }
     let report = Report {
         repo: repo.display().to_string(),
-        trunk: cli.trunk.clone(),
+        trunk,
         remote: cli.remote.clone(),
         trunk_before: trunk_sha,
         trunk_after: ctx.trunk_sha,
@@ -370,6 +402,75 @@ fn run(cli: &LandCli) -> Result<i32, String> {
     };
     emit(cli, &report)?;
     Ok(code)
+}
+
+fn how_to_go_on(target: &str, branch: &str, left: usize) -> String {
+    let target = trunk_short(target);
+    format!(
+        "land: stopped at {branch}, {left} more to go. Give the resolution in --answers \
+         (--dump-conflicts DIR writes the template), or merge {branch} into {target} by hand. \
+         Then run the same command again: it skips what {target} contains."
+    )
+}
+
+/// The branches in the given order, except that one whose head another one
+/// contains goes before it. The other way round it would get no commit.
+fn contained_first(repo: &Path, branches: Vec<String>) -> Vec<String> {
+    let mut left: Vec<(String, Option<String>)> = branches
+        .into_iter()
+        .map(|name| {
+            let sha = resolve_rev(repo, &name);
+            (name, sha)
+        })
+        .collect();
+    let mut out = Vec::with_capacity(left.len());
+    while !left.is_empty() {
+        let next = left
+            .iter()
+            .position(|(_, sha)| {
+                let Some(sha) = sha else { return true };
+                !left.iter().any(|(_, other)| {
+                    other
+                        .as_ref()
+                        .is_some_and(|other| crate::gitutil::strict_ancestor(repo, other, sha))
+                })
+            })
+            .unwrap_or(0);
+        out.push(left.remove(next).0);
+    }
+    out
+}
+
+/// The tip of `into`, or the tip of `trunk` and true when `into` does not exist.
+fn side_branch(repo: &Path, into: &str, trunk: &str) -> Result<(String, bool), String> {
+    validate_trunk(into).map_err(|e| format!("--into: {e}"))?;
+    // `update-ref` would move the branch that a symbolic one points to.
+    let link = plain_git(repo, &["symbolic-ref", "-q", "--", &trunk_ref(into)]);
+    if link.status == 0 {
+        let target = link.stdout.trim();
+        return Err(format!("--into: {into} stands for {target}"));
+    }
+    if let Ok(sha) = resolve_trunk(repo, into) {
+        return Ok((sha, false));
+    }
+    let start = resolve_trunk(repo, trunk).or_else(|err| {
+        crate::gitutil::rev(repo, &format!("refs/remotes/{trunk}"))
+            .filter(|sha| is_oid(sha))
+            .ok_or(err)
+    })?;
+    Ok((start, true))
+}
+
+fn make_side_branch(repo: &Path, into: &str, start: &str) -> Result<(), String> {
+    // An empty old value makes git refuse a branch that appeared meanwhile.
+    let made = plain_git(repo, &["update-ref", &trunk_ref(into), start, ""]);
+    if made.status != 0 {
+        return Err(format!(
+            "--into: {}",
+            first_line(&made.stderr, &made.stdout)
+        ));
+    }
+    Ok(())
 }
 
 fn selected_branches(cli: &LandCli) -> Result<Vec<String>, String> {
@@ -549,6 +650,18 @@ fn land_one(ctx: &mut Ctx<'_>, wt: &Path, branch: &str) -> Row {
             format!("unknown revision {branch}"),
         );
     };
+    if ctx.merge && crate::gitutil::is_ancestor(&ctx.repo, &sha, &ctx.trunk_sha) {
+        let mut detail = format!("already on {}", trunk_short(&ctx.trunk));
+        // A merge by hand is on the local branch only.
+        if ctx.push && !on_remote(ctx, wt, &sha) {
+            let tip = ctx.trunk_sha.clone();
+            if let Some(stopped) = push_verified(ctx, wt, branch, &tip, &tip) {
+                return stopped;
+            }
+            detail.push_str(", pushed now");
+        }
+        return row(branch, Verdict::NotUseful, "", detail);
+    }
     if let Some(stopped) = stage_branch(ctx, wt, branch, &sha) {
         let _ = reset_worktree(wt, &ctx.trunk_sha);
         return stopped;
@@ -567,7 +680,7 @@ fn land_one(ctx: &mut Ctx<'_>, wt: &Path, branch: &str) -> Row {
             format!("git add: {}", first_line(&added.stderr, &added.stdout)),
         );
     }
-    if staged_empty(wt) {
+    if !ctx.merge && staged_empty(wt) {
         let _ = reset_worktree(wt, &ctx.trunk_sha);
         return row(branch, Verdict::NotUseful, "", "empty diff");
     }
@@ -585,7 +698,7 @@ fn stage_branch(ctx: &Ctx<'_>, wt: &Path, branch: &str, sha: &str) -> Option<Row
             "-c",
             "rerere.enabled=false",
             "merge",
-            "--squash",
+            if ctx.merge { "--no-ff" } else { "--squash" },
             "--no-commit",
             "--no-edit",
             "--end-of-options",
@@ -605,7 +718,8 @@ fn stage_branch(ctx: &Ctx<'_>, wt: &Path, branch: &str, sha: &str) -> Option<Row
         Ok(()) => {}
         Err(fail) => return Some(stop_unresolved(ctx, branch, fail.detail, &fail.lives)),
     }
-    if staged_empty(wt) {
+    // A merge that changes no file still records the head as merged.
+    if !ctx.merge && staged_empty(wt) {
         return Some(row(branch, Verdict::NotUseful, "", "empty diff"));
     }
     None
@@ -1298,7 +1412,11 @@ fn publish(ctx: &mut Ctx<'_>, wt: &Path, branch: &str, branch_sha: &str) -> Row 
         let _ = reset_worktree(wt, &before);
         return stopped;
     }
-    let message = commit_message(&ctx.repo, &ctx.trunk_sha, branch_sha, branch);
+    let message = if ctx.merge {
+        format!("merge: {}\n", short_ref(branch))
+    } else {
+        commit_message(&ctx.repo, &ctx.trunk_sha, branch_sha, branch)
+    };
     let msg_path = ctx.scratch.join("land-commit-msg");
     if let Err(err) = fs::write(&msg_path, &message) {
         return row(
@@ -1319,6 +1437,12 @@ fn publish(ctx: &mut Ctx<'_>, wt: &Path, branch: &str, branch_sha: &str) -> Row 
             "",
             first_line(&committed.stderr, &committed.stdout),
         );
+    }
+    // A hook can commit or reset by itself and drop the second parent.
+    if ctx.merge && !joins(wt, &before, branch_sha) {
+        let _ = plain_git(wt, &["reset", "--hard", &before]);
+        let detail = format!("{after} is not a merge of {branch_sha} into {before}");
+        return row(branch, Verdict::CommitFailed, "", detail);
     }
     if ctx.push {
         if let Some(stopped) = push_verified(ctx, wt, branch, &before, &after) {
@@ -1345,6 +1469,11 @@ fn publish(ctx: &mut Ctx<'_>, wt: &Path, branch: &str, branch_sha: &str) -> Row 
     }
     ctx.trunk_sha = after.clone();
     row(branch, Verdict::Landed, &after, "")
+}
+
+fn joins(wt: &Path, first: &str, second: &str) -> bool {
+    let out = plain_git(wt, &["rev-list", "--parents", "--max-count=1", "HEAD"]);
+    out.status == 0 && out.stdout.split_whitespace().skip(1).eq([first, second])
 }
 
 fn dirty_trunk(ctx: &Ctx<'_>, branch: &str) -> Option<Row> {
@@ -1405,6 +1534,23 @@ fn push_verified(ctx: &Ctx<'_>, wt: &Path, branch: &str, before: &str, after: &s
             ))
         }
     }
+}
+
+/// Whether the remote branch contains `sha`. Its tip is fetched when this clone
+/// does not have it, because someone else can have pushed on top of `sha`.
+fn on_remote(ctx: &Ctx<'_>, wt: &Path, sha: &str) -> bool {
+    let Some(tip) = remote_tip(&ctx.repo, &ctx.remote, &ctx.trunk) else {
+        return false;
+    };
+    let commit = format!("{tip}^{{commit}}");
+    if plain_git(wt, &["cat-file", "-e", &commit]).status != 0 {
+        let from = trunk_ref(&ctx.trunk);
+        let args = ["fetch", "-q", "--no-tags", "--", &ctx.remote, &from];
+        if writing_git(wt, &args).status != 0 {
+            return false;
+        }
+    }
+    plain_git(wt, &["merge-base", "--is-ancestor", sha, &tip]).status == 0
 }
 
 fn advance_trunk(ctx: &Ctx<'_>, before: &str, after: &str) -> Result<(), String> {
@@ -2335,21 +2481,15 @@ fn resolve_trunk(repo: &Path, trunk: &str) -> Result<String, String> {
     Err(format!("trunk {trunk} is not a local branch ({spec})"))
 }
 
+/// The commit that `spec` names. An annotated tag stands for its commit.
 fn resolve_rev(repo: &Path, spec: &str) -> Option<String> {
-    if let Some(sha) = crate::gitutil::rev(repo, spec) {
-        if is_oid(&sha) {
-            return Some(sha);
-        }
-    }
-    let full = format!("refs/heads/{spec}");
-    if full != spec {
-        if let Some(sha) = crate::gitutil::rev(repo, &full) {
-            if is_oid(&sha) {
-                return Some(sha);
-            }
-        }
-    }
-    None
+    let commit = |name: &str| {
+        crate::gitutil::rev(repo, &format!("{name}^{{commit}}")).filter(|sha| is_oid(sha))
+    };
+    commit(spec).or_else(|| {
+        let full = format!("refs/heads/{spec}");
+        (full != spec).then(|| commit(&full)).flatten()
+    })
 }
 
 fn head_oid(dir: &Path) -> Option<String> {

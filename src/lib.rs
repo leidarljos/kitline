@@ -3,6 +3,7 @@ mod gitutil;
 mod gixview;
 mod kit_cmd;
 mod land;
+mod landed;
 mod model;
 mod plan;
 mod report_cmd;
@@ -20,7 +21,7 @@ kitline grades a pile of branches, lands them safely, stamps a change, and packs
   kitline triage check <repo> [--trunk main] [--keep GLOB]...
   kitline triage prune <plan.org> [--remote NAME] [--chunk N] [--local-only] [--skip-checked-out] [--bundle FILE] [--manifest FILE] [--backup-dir DIR] [--full-bundle | --no-bundle] [--apply]
   kitline triage backups [--dir DIR] [--prune] [--apply] [--max-age DAYS] [--max-mb N] [--keep N] [--all] [--include-scratch]
-  kitline land [--repo PATH] [--trunk main] [--remote origin] [--plan plan.org | --branch REF]... [--answers FILE] [--hook FILE] [--hooks-dir DIR] [--check-cmd CMD] [--check-timeout SECS] [--baseline FILE] [--push] [--stop-on-error] [--dump-conflicts DIR] [--out FILE] [--json | --capnp | --capnp-out FILE]
+  kitline land [--repo PATH] [--trunk main] [--into BRANCH] [--merge] [--remote origin] [--plan plan.org | --branch REF]... [--answers FILE] [--hook FILE] [--hooks-dir DIR] [--check-cmd CMD] [--check-timeout SECS] [--baseline FILE] [--push] [--stop-on-error] [--dump-conflicts DIR] [--out FILE] [--json | --capnp | --capnp-out FILE]
   kitline kit preflight BASE..TIP [--repo PATH]
   kitline kit make <base..tip> --out <dir> [--repo PATH] [--store PATH | --no-deed] [--capnp]
   kitline kit verify <kit-dir> [--repo PATH] [--expect BASE..TIP] [--store PATH | --no-deed] [--freeze] [--capnp]
@@ -49,7 +50,10 @@ from <out>.partial for matching (branch, sha) rows when the trunk ref still matc
 land squash-applies branches in a disposable worktree with hash-keyed conflict
 splicing (STALE-ANSWER on hash mismatch), snapshotted hooks, baseline-compared
 checks, and verified commit/push. Verdicts: LANDED, NOT-USEFUL, UNRESOLVED,
-TEST-FAILED, COMMIT-FAILED, PUSH-FAILED.
+TEST-FAILED, COMMIT-FAILED, PUSH-FAILED. --into lands on a side branch that starts
+at the trunk. --merge makes a merge commit per branch, so a forge marks each pull
+request as merged. It stops at the first branch that does not land, and the same
+command goes on from there.
 prune writes a manifest of the heads it deletes. A head already on the trunk
 adds no bundle. Any other head is stored as a thin bundle against that trunk.
 `--full-bundle` writes the old self-contained bundle; when git refuses it,
