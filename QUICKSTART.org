@@ -75,6 +75,14 @@ pushes the verified commit.
 kitline land --plan plan.org --check-cmd "make test" --push
 #+end_src
 
+To join open pull requests in one branch, with a merge commit for each,
+use =--merge= and =--into=. The run stops at the first conflict. Merge that
+branch by hand, or answer the conflict, and run the same command again.
+
+#+begin_src sh
+kitline land --trunk origin/main --into joined --merge --branch feat/one --branch feat/two
+#+end_src
+
 Use =kitline stamp= when preparing each new commit message.
 =kitline track --strict REV= checks an existing commit.
 =kitline kit preflight BASE..TIP= prints the resolved endpoints and

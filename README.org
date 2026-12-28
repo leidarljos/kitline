@@ -131,6 +131,10 @@ the splice.
 =--check-cmd CMD= runs after the splice and is compared with a
 baseline of the same command.
 The commit is verified before a push. =--push= is what pushes.
+=--into BRANCH= lands on a side branch and leaves the trunk alone. The branch is made at the trunk when it does not exist, and the trunk can then be a remote one, such as =origin/main=.
+=--merge= makes a merge commit for each branch in place of a squash, with the head of the branch as its second parent. A forge then marks the pull request of that head as merged.
+A branch that another one contains goes first, so each branch of a stack gets its own merge commit.
+A =--merge= run stops at the first branch that does not land. Give the resolution in =--answers=, or merge that branch by hand, and run the same command again. It skips what the target contains and goes on with the rest.
 The report is Cap'n Proto or JSON.
 The verdict is =LANDED=, =NOT-USEFUL=, =UNRESOLVED=, =TEST-FAILED=,
 =COMMIT-FAILED=, or =PUSH-FAILED=.
