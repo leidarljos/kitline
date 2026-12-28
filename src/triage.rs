@@ -3004,12 +3004,13 @@ fn check_holds(
             let Some(base) = merge_base(ctx.repo, ctx.trunk_sha, sha)? else {
                 return Ok(false);
             };
-            let Some((pid, _)) = squash_hit(ctx.repo, &base, ctx.trunk_sha, sha, patches)? else {
+            let Some((pid, commit)) = squash_hit(ctx.repo, &base, ctx.trunk_sha, sha, patches)?
+            else {
                 return Ok(false);
             };
             Ok(noop
                 || matches!(
-                    squash_landed(ctx, &base, sha, &pid, patches)?,
+                    squash_landed(ctx, &base, sha, (&pid, &commit), patches)?,
                     Landing::InForce(_)
                 ))
         }
@@ -3486,15 +3487,19 @@ fn decide(
                 "squash-equal and no-op",
             ));
         }
-        return Ok(match squash_landed(ctx, base, &head.sha, &pid, patches)? {
-            Landing::InForce(commits) => drop_of(
-                "squash-equal",
-                format!("landed {}", bound_list(&commits, ctx.max_list)),
-                "squash-equal, changed on trunk later",
-            ),
-            Landing::TakenBack => plain("squash-equal", Bucket::Rest, "landed, then reverted"),
-            Landing::Differs => plain("squash-equal", Bucket::Rest, "squash-equal without no-op"),
-        });
+        return Ok(
+            match squash_landed(ctx, base, &head.sha, (&pid, &commit), patches)? {
+                Landing::InForce(commits) => drop_of(
+                    "squash-equal",
+                    format!("landed {}", bound_list(&commits, ctx.max_list)),
+                    "squash-equal, changed on trunk later",
+                ),
+                Landing::TakenBack => plain("squash-equal", Bucket::Rest, "landed, then reverted"),
+                Landing::Differs => {
+                    plain("squash-equal", Bucket::Rest, "squash-equal without no-op")
+                }
+            },
+        );
     }
     let note = match rewritten_for(ctx, base, &head.sha)? {
         Rewritten::Drop(decision) => {
@@ -3531,7 +3536,8 @@ fn decide(
 /// What became of work whose patch id is on the trunk when merging the branch
 /// again would still change something.
 enum Landing {
-    /// On the trunk line for line, and no later trunk commit takes it back.
+    /// On the trunk line for line at the same places, and no later trunk
+    /// commit takes it back.
     InForce(Vec<String>),
     TakenBack,
     /// The patch ids match, but the content does not.
@@ -3615,18 +3621,22 @@ fn patches_landed(
     Ok(Landing::InForce(commits))
 }
 
-/// The branch landed as one commit.
+/// The branch landed as one commit. `hit` is a trunk commit with its patch id,
+/// which may be a merge.
 fn squash_landed(
     ctx: &Ctx<'_>,
     base: &str,
     sha: &str,
-    pid: &str,
+    (pid, hit): (&str, &str),
     patches: &PatchStore,
 ) -> Result<Landing, String> {
     let wanted = HashSet::from([pid.to_string()]);
-    let on_trunk = commits_with_patches(ctx, sha, &wanted, patches)?;
-    let candidates = on_trunk.get(pid).map_or(&[][..], Vec::as_slice);
-    judge_landing(ctx, (base, sha), candidates)
+    let mut on_trunk = commits_with_patches(ctx, sha, &wanted, patches)?;
+    let mut candidates = on_trunk.remove(pid).unwrap_or_default();
+    if !candidates.iter().any(|commit| commit == hit) {
+        candidates.push(hit.to_string());
+    }
+    judge_landing(ctx, (base, sha), &candidates)
 }
 
 /// Whether the trunk took back the work that gave it the tree of the branch.
@@ -3637,12 +3647,14 @@ fn tree_taken_back(ctx: &Ctx<'_>, base: &str, trunk_commit: &str) -> Result<bool
 }
 
 /// Whether each commit of a rewritten branch still has a trunk commit in force
-/// with its change ids, or else with its subject.
+/// with its change ids, or else with its subject. A subject does not tell which
+/// of several trunk commits carried the work, so all of them must be in force.
 fn rewrite_in_force(ctx: &Ctx<'_>, base: &str, sha: &str) -> Result<bool, String> {
     let shas = rev_list(ctx.repo, &["--no-merges"], &format!("{base}..{sha}"))?;
     for commit in log_commits(ctx.repo, &shas)? {
         let ids = ctx.marks.trailers_for(&commit.message)?.ids;
-        let landings: Vec<&Vec<String>> = match commit_upstream(&commit, ctx.marks)? {
+        let upstream = commit_upstream(&commit, ctx.marks)?;
+        let landings: Vec<&Vec<String>> = match upstream {
             Upstream::Change => ids.iter().filter_map(|id| ctx.marks.ids.get(id)).collect(),
             Upstream::Subject => ctx
                 .marks
@@ -3653,18 +3665,18 @@ fn rewrite_in_force(ctx: &Ctx<'_>, base: &str, sha: &str) -> Result<bool, String
             Upstream::None => return Ok(false),
         };
         for on_trunk in landings {
-            let mut any = false;
+            let by_id = matches!(upstream, Upstream::Change);
+            let mut holds = false;
             for landed in on_trunk {
-                if ctx
+                holds = ctx
                     .marks
                     .reverts
-                    .in_force(ctx.repo, ctx.trunk_sha, landed)?
-                {
-                    any = true;
+                    .in_force(ctx.repo, ctx.trunk_sha, landed)?;
+                if holds == by_id {
                     break;
                 }
             }
-            if !any {
+            if !holds {
                 return Ok(false);
             }
         }

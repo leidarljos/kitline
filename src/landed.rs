@@ -5,9 +5,9 @@
 //! tell the two apart, so this compares diffs and reads revert messages.
 
 use crate::gitutil;
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::ffi::OsString;
-use std::os::unix::ffi::OsStringExt;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -18,8 +18,23 @@ const MAX_PATHS: usize = 512;
 /// Starts each commit of a patch log. A diff line never starts with it.
 const COMMIT_MARK: u8 = 0x01;
 
-/// Diff of one file without line numbers and blob ids, keyed by its header.
-type FileDiffs = BTreeMap<Vec<u8>, Vec<u8>>;
+/// Lines `start..start + len` on each side. A side without lines names the line
+/// before the gap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Hunk {
+    old: (u64, u64),
+    new: (u64, u64),
+}
+
+/// Diff of one file. `body` has no line numbers, blob ids and paths.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct FileDiff {
+    body: Vec<u8>,
+    hunks: Vec<Hunk>,
+}
+
+/// Keyed by the `diff --git` line.
+type FileDiffs = BTreeMap<Vec<u8>, FileDiff>;
 
 /// A trunk commit whose message says that it takes another commit back.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,7 +53,20 @@ pub struct Reverts {
     /// Quoted subject -> reverting commits. A forge that squashes a revert
     /// keeps the subject and drops the commit id.
     by_subject: HashMap<String, Vec<String>>,
-    judged: Mutex<HashMap<String, bool>>,
+    /// Commits per subject, for reverts only.
+    revert_subjects: HashMap<String, usize>,
+    in_force: Mutex<HashMap<String, bool>>,
+    undone: Mutex<HashMap<String, bool>>,
+}
+
+fn known(cache: &Mutex<HashMap<String, bool>>, sha: &str) -> Option<bool> {
+    let cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+    cache.get(sha).copied()
+}
+
+fn remember(cache: &Mutex<HashMap<String, bool>>, sha: &str, verdict: bool) {
+    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+    cache.insert(sha.to_string(), verdict);
 }
 
 impl Reverts {
@@ -76,33 +104,24 @@ impl Reverts {
                 .entry(quoted.to_string())
                 .or_default()
                 .push(sha.to_string());
+            *self.revert_subjects.entry(subject.to_string()).or_default() += 1;
         }
     }
 
-    /// Whether trunk commit `sha` is still in force: no later trunk commit
-    /// that is itself in force takes it back.
+    /// Whether trunk commit `sha` is still in force. A later commit that may
+    /// take it back counts, unless that commit is surely undone itself.
     pub fn in_force(&self, repo: &Path, trunk: &str, sha: &str) -> Result<bool, String> {
-        if let Some(known) = self
-            .judged
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(sha)
-        {
-            return Ok(*known);
+        if let Some(known) = known(&self.in_force, sha) {
+            return Ok(known);
         }
-        let mut holds = true;
-        // Each reverting commit is a descendant of `sha`, so this ends.
-        let from = before(repo, sha)?;
-        for by in self.taken_back_by(repo, trunk, (&from, sha), &[sha.to_string()])? {
-            if self.in_force(repo, trunk, &by)? {
-                holds = false;
-                break;
+        let holds = match parent(repo, sha)? {
+            Some(from) => !self.taken_back_after(repo, trunk, &from, sha)?,
+            None => {
+                let from = empty_tree(repo)?;
+                !self.taken_back(repo, trunk, (&from, sha), &[sha.to_string()])?
             }
-        }
-        self.judged
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(sha.to_string(), holds);
+        };
+        remember(&self.in_force, sha, holds);
         Ok(holds)
     }
 
@@ -117,60 +136,131 @@ impl Reverts {
         let range = format!("{from}..{to}");
         let commits = text(repo, &["rev-list", "--end-of-options", &range])?;
         let commits: Vec<String> = commits.lines().map(str::to_string).collect();
-        for by in self.taken_back_by(repo, trunk, (from, to), &commits)? {
-            if self.in_force(repo, trunk, &by)? {
+        self.taken_back(repo, trunk, (from, to), &commits)
+    }
+
+    /// Whether a commit after `to` that is not undone may take back one of
+    /// `commits`, or the whole change of one file in `from..to`.
+    fn taken_back(
+        &self,
+        repo: &Path,
+        trunk: &str,
+        (from, to): (&str, &str),
+        commits: &[String],
+    ) -> Result<bool, String> {
+        let mut found = self.named(repo, commits)?;
+        for sha in commits {
+            found.extend(self.named_by_subject(repo, sha)?.1);
+        }
+        let mut paths = changed_paths(repo, from, to)?;
+        let renames = renames_after(repo, to, trunk)?;
+        for rename in &renames {
+            if paths.contains(&rename.from) {
+                paths.insert(rename.to.clone());
+            }
+        }
+        let inverse = file_diffs(&diff(repo, to, from, &[])?);
+        for (by, diffs) in later_diffs(repo, to, trunk, &paths)? {
+            // Without rename detection the old path of a renamed file looks
+            // deleted.
+            let moved: HashSet<Vec<u8>> = renames
+                .iter()
+                .filter(|rename| rename.by == by)
+                .map(|rename| header(&rename.from))
+                .collect();
+            if diffs
+                .iter()
+                .filter(|(file, _)| !moved.contains(*file))
+                .any(|(_, theirs)| inverse.values().any(|ours| ours.body == theirs.body))
+            {
+                found.push(by);
+            }
+        }
+        for by in descendants(repo, to, found) {
+            if !self.undone(repo, trunk, &by)? {
                 return Ok(true);
             }
         }
         Ok(false)
     }
 
-    /// Trunk commits after `to` that take back one of `commits`, or the whole
-    /// change of one file in `from..to`.
-    fn taken_back_by(
-        &self,
-        repo: &Path,
-        trunk: &str,
-        (from, to): (&str, &str),
-        commits: &[String],
-    ) -> Result<Vec<String>, String> {
-        let mut found: Vec<String> = Vec::new();
-        for revert in &self.by_id {
-            let named = commits.iter().any(|sha| match &revert.kept_side {
-                None => sha.starts_with(&revert.of),
-                Some(kept) => {
-                    gitutil::is_ancestor(repo, sha, &revert.of)
-                        && !gitutil::is_ancestor(repo, sha, kept)
-                }
-            });
-            if named {
-                found.push(revert.by.clone());
-            }
+    /// Whether a later commit in force surely takes back all of `sha`. A
+    /// commit that restores another file, or the same lines at another place,
+    /// is not enough: the work that `sha` took back would count as landed.
+    fn undone(&self, repo: &Path, trunk: &str, sha: &str) -> Result<bool, String> {
+        if let Some(known) = known(&self.undone, sha) {
+            return Ok(known);
         }
-        if !self.by_subject.is_empty() {
-            for sha in commits {
-                let subject = text(repo, &["log", "-1", "--format=%s", "--end-of-options", sha])?;
-                found.extend(self.by_subject.get(&subject).into_iter().flatten().cloned());
-            }
+        let mut found = self.named(repo, &[sha.to_string()])?;
+        let (subject, by_subject) = self.named_by_subject(repo, sha)?;
+        if self.revert_subjects.get(&subject) == Some(&1) {
+            found.extend(by_subject);
         }
-        found.retain(|by| by != to && gitutil::is_ancestor(repo, to, by));
-        let inverse = file_diffs(&diff(repo, to, from)?);
-        for (by, diffs) in later_diffs(repo, from, to, trunk)? {
-            if diffs
-                .iter()
-                .any(|(file, body)| inverse.get(file) == Some(body))
-            {
+        let from = before(repo, sha)?;
+        let paths = changed_paths(repo, &from, sha)?;
+        let inverse = file_diffs(&diff(repo, sha, &from, &[])?);
+        for (by, diffs) in later_diffs(repo, sha, trunk, &paths)? {
+            let whole = !inverse.is_empty()
+                && inverse.iter().all(|(file, ours)| {
+                    diffs
+                        .get(file)
+                        .is_some_and(|theirs| theirs.body == ours.body)
+                });
+            if whole && same_places(repo, (sha, &inverse), (&before(repo, &by)?, &diffs), &paths)? {
                 found.push(by);
             }
         }
-        let mut seen = HashSet::new();
-        found.retain(|by| seen.insert(by.clone()));
-        Ok(found)
+        let mut undone = false;
+        // Each step goes to a descendant, so the two judgements end.
+        for by in descendants(repo, sha, found) {
+            if self.in_force(repo, trunk, &by)? {
+                undone = true;
+                break;
+            }
+        }
+        remember(&self.undone, sha, undone);
+        Ok(undone)
+    }
+
+    /// Reverts whose message has the id of one of `commits`.
+    fn named(&self, repo: &Path, commits: &[String]) -> Result<Vec<String>, String> {
+        let takes_back = |revert: &Revert, sha: &String| match &revert.kept_side {
+            None => sha.starts_with(&revert.of),
+            Some(kept) => {
+                gitutil::is_ancestor(repo, sha, &revert.of)
+                    && !gitutil::is_ancestor(repo, sha, kept)
+            }
+        };
+        Ok(self
+            .by_id
+            .iter()
+            .filter(|revert| commits.iter().any(|sha| takes_back(revert, sha)))
+            .map(|revert| revert.by.clone())
+            .collect())
+    }
+
+    /// The subject of `sha`, and the reverts that quote it.
+    fn named_by_subject(&self, repo: &Path, sha: &str) -> Result<(String, Vec<String>), String> {
+        if self.by_subject.is_empty() {
+            return Ok(Default::default());
+        }
+        let subject = text(repo, &["log", "-1", "--format=%s", "--end-of-options", sha])?;
+        let by = self.by_subject.get(&subject).cloned().unwrap_or_default();
+        Ok((subject, by))
     }
 }
 
-/// First parent of `sha`, or the empty tree for a root commit.
-pub fn before(repo: &Path, sha: &str) -> Result<String, String> {
+/// The commits of `found` that have `sha` in their history, each once.
+fn descendants(repo: &Path, sha: &str, found: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    found
+        .into_iter()
+        .filter(|by| seen.insert(by.clone()))
+        .filter(|by| by != sha && gitutil::is_ancestor(repo, sha, by))
+        .collect()
+}
+
+fn parent(repo: &Path, sha: &str) -> Result<Option<String>, String> {
     let parent = format!("{sha}^");
     let out = run(
         repo,
@@ -183,20 +273,96 @@ pub fn before(repo: &Path, sha: &str) -> Result<String, String> {
         ],
         &[],
     )?;
-    if out.status == 0 {
-        return Ok(String::from_utf8_lossy(&out.stdout).trim().to_string());
-    }
+    Ok((out.status == 0).then(|| String::from_utf8_lossy(&out.stdout).trim().to_string()))
+}
+
+fn empty_tree(repo: &Path) -> Result<String, String> {
     text(repo, &["hash-object", "-t", "tree", "/dev/null"])
 }
 
-/// Whether `from..to` and `other_from..other_to` change the same lines, white
-/// space included. A patch id leaves white space out.
+/// First parent of `sha`, or the empty tree for a root commit.
+pub fn before(repo: &Path, sha: &str) -> Result<String, String> {
+    match parent(repo, sha)? {
+        Some(parent) => Ok(parent),
+        None => empty_tree(repo),
+    }
+}
+
+/// Whether `from..to` and `other_from..other_to` change the same lines at the
+/// same places, white space included. A patch id leaves out both white space
+/// and places.
 pub fn same_change(
     repo: &Path,
     (from, to): (&str, &str),
     (other_from, other_to): (&str, &str),
 ) -> Result<bool, String> {
-    Ok(file_diffs(&diff(repo, from, to)?) == file_diffs(&diff(repo, other_from, other_to)?))
+    let ours = file_diffs(&diff(repo, from, to, &[])?);
+    let theirs = file_diffs(&diff(repo, other_from, other_to, &[])?);
+    if ours.len() != theirs.len()
+        || !ours.iter().all(|(file, diff)| {
+            theirs
+                .get(file)
+                .is_some_and(|other| other.body == diff.body)
+        })
+    {
+        return Ok(false);
+    }
+    let paths = changed_paths(repo, from, to)?;
+    same_places(repo, (from, &ours), (other_from, &theirs), &paths)
+}
+
+/// Whether each hunk of `ours`, a diff of `from`, is where `theirs` has it in
+/// `other_from`. The bodies are known to be equal.
+fn same_places(
+    repo: &Path,
+    (from, ours): (&str, &FileDiffs),
+    (other_from, theirs): (&str, &FileDiffs),
+    paths: &BTreeSet<OsString>,
+) -> Result<bool, String> {
+    let between = file_diffs(&diff(repo, from, other_from, &limited(paths))?);
+    Ok(ours.iter().all(|(file, diff)| {
+        let between = between.get(file).map_or(&[][..], |b| b.hunks.as_slice());
+        let theirs = theirs.get(file).map_or(&[][..], |t| t.hunks.as_slice());
+        diff.hunks.len() == theirs.len()
+            && diff
+                .hunks
+                .iter()
+                .zip(theirs)
+                .all(|(ours, theirs)| moved_to(ours.old, between, theirs.old.0))
+    }))
+}
+
+/// First and last gap of a side, where gap `n` follows line `n`.
+fn gaps((start, len): (u64, u64)) -> (u64, u64) {
+    let first = if len == 0 {
+        start
+    } else {
+        start.saturating_sub(1)
+    };
+    (first, first + len)
+}
+
+/// Whether the hunks `between` move the lines `ours` to line `to`.
+fn moved_to(ours: (u64, u64), between: &[Hunk], to: u64) -> bool {
+    let (first, last) = gaps(ours);
+    let mut at = i128::from(ours.0);
+    let mut beside = 0;
+    for hunk in between {
+        let (begin, end) = gaps(hunk.old);
+        let grown = i128::from(hunk.new.1) - i128::from(hunk.old.1);
+        if (begin, end) == (first, first) && first == last {
+            // Two insertions at one place have no order.
+            beside = grown;
+        } else if end <= first {
+            at += grown;
+        } else if begin >= last {
+            break;
+        } else {
+            return false;
+        }
+    }
+    let to = i128::from(to);
+    to == at || to == at + beside
 }
 
 /// Whether a merge in `trunk..branch` has content that neither parent has,
@@ -296,7 +462,7 @@ const DIFF_FLAGS: [&str; 9] = [
     "--full-index",
 ];
 
-fn diff(repo: &Path, from: &str, to: &str) -> Result<Vec<u8>, String> {
+fn diff(repo: &Path, from: &str, to: &str, paths: &[OsString]) -> Result<Vec<u8>, String> {
     let mut args = vec!["diff"];
     args.extend(DIFF_FLAGS);
     args.extend([
@@ -306,16 +472,10 @@ fn diff(repo: &Path, from: &str, to: &str) -> Result<Vec<u8>, String> {
         from,
         to,
     ]);
-    bytes(repo, &args, &[])
+    bytes(repo, &args, paths)
 }
 
-/// Diffs of the commits in `to..trunk` that touch a file `from..to` touched.
-fn later_diffs(
-    repo: &Path,
-    from: &str,
-    to: &str,
-    trunk: &str,
-) -> Result<Vec<(String, FileDiffs)>, String> {
+fn changed_paths(repo: &Path, from: &str, to: &str) -> Result<BTreeSet<OsString>, String> {
     let listed = bytes(
         repo,
         &[
@@ -329,16 +489,76 @@ fn later_diffs(
         ],
         &[],
     )?;
-    let mut paths: Vec<OsString> = listed
+    Ok(listed
         .split(|b| *b == 0)
         .filter(|path| !path.is_empty())
         .map(|path| OsString::from_vec(path.to_vec()))
-        .collect();
+        .collect())
+}
+
+/// `paths` for a command line. An empty list means every path.
+fn limited(paths: &BTreeSet<OsString>) -> Vec<OsString> {
+    if paths.len() > MAX_PATHS {
+        return Vec::new();
+    }
+    paths.iter().cloned().collect()
+}
+
+struct Rename {
+    by: String,
+    from: OsString,
+    to: OsString,
+}
+
+/// The renames in `to..trunk`, oldest first.
+fn renames_after(repo: &Path, to: &str, trunk: &str) -> Result<Vec<Rename>, String> {
+    let range = format!("{to}..{trunk}");
+    let log = bytes(
+        repo,
+        &[
+            "log",
+            "--reverse",
+            "--topo-order",
+            "--no-merges",
+            "--format=%x01%H",
+            "--find-renames",
+            "--diff-filter=R",
+            "--name-status",
+            "-z",
+            "--end-of-options",
+            &range,
+        ],
+        &[],
+    )?;
+    let mut renames = Vec::new();
+    let mut by = String::new();
+    let mut fields = log.split(|b| *b == 0);
+    while let Some(field) = fields.next() {
+        let field = field.strip_prefix(b"\n").unwrap_or(field);
+        if let Some(id) = field.strip_prefix(&[COMMIT_MARK]) {
+            by = String::from_utf8_lossy(id).trim().to_string();
+        } else if field.starts_with(b"R") {
+            if let (Some(from), Some(to)) = (fields.next(), fields.next()) {
+                renames.push(Rename {
+                    by: by.clone(),
+                    from: OsString::from_vec(from.to_vec()),
+                    to: OsString::from_vec(to.to_vec()),
+                });
+            }
+        }
+    }
+    Ok(renames)
+}
+
+/// Diffs of the commits in `to..trunk` that touch one of `paths`.
+fn later_diffs(
+    repo: &Path,
+    to: &str,
+    trunk: &str,
+    paths: &BTreeSet<OsString>,
+) -> Result<Vec<(String, FileDiffs)>, String> {
     if paths.is_empty() {
         return Ok(Vec::new());
-    }
-    if paths.len() > MAX_PATHS {
-        paths.clear();
     }
     let range = format!("{to}..{trunk}");
     let mut args = vec!["log", "--no-merges", "--format=%x01%H"];
@@ -349,7 +569,7 @@ fn later_diffs(
         "--end-of-options",
         &range,
     ]);
-    let log = bytes(repo, &args, &paths)?;
+    let log = bytes(repo, &args, &limited(paths))?;
     let mut rows: Vec<(String, Vec<u8>)> = Vec::new();
     for line in log.split_inclusive(|b| *b == b'\n') {
         if line.first() == Some(&COMMIT_MARK) {
@@ -365,26 +585,54 @@ fn later_diffs(
         .collect())
 }
 
+/// The `diff --git` line of a path that git does not quote.
+fn header(path: &OsStr) -> Vec<u8> {
+    let path = path.as_bytes();
+    [b"diff --git a/", path, b" b/", path, b"\n"].concat()
+}
+
 fn file_diffs(diff: &[u8]) -> FileDiffs {
     let mut files = FileDiffs::new();
     let mut key: Option<Vec<u8>> = None;
+    let mut in_header = false;
     for line in diff.split_inclusive(|b| *b == b'\n') {
         if line.starts_with(b"diff --git ") {
             key = Some(line.to_vec());
+            in_header = true;
             files.entry(line.to_vec()).or_default();
-        } else if let Some(body) = key.as_ref().and_then(|key| files.get_mut(key)) {
-            if line.starts_with(b"index ") {
-                continue;
-            }
-            // Later work above the lines moves the numbers.
-            body.extend_from_slice(if line.starts_with(b"@@ ") {
-                b"@@\n"
-            } else {
-                line
-            });
+            continue;
+        }
+        let Some(file) = key.as_ref().and_then(|key| files.get_mut(key)) else {
+            continue;
+        };
+        if let Some(hunk) = hunk(line) {
+            in_header = false;
+            file.hunks.push(hunk);
+            file.body.extend_from_slice(b"@@\n");
+        } else if !(in_header
+            && [&b"index "[..], b"--- ", b"+++ "]
+                .iter()
+                .any(|start| line.starts_with(start)))
+        {
+            file.body.extend_from_slice(line);
         }
     }
     files
+}
+
+/// Reads `@@ -4,2 +5 @@`. A side without a length has one line.
+fn hunk(line: &[u8]) -> Option<Hunk> {
+    let line = String::from_utf8_lossy(line.strip_prefix(b"@@ ")?).into_owned();
+    let mut sides = line.split(' ');
+    let mut side = |sign: char| {
+        let text = sides.next()?.strip_prefix(sign)?;
+        let (start, len) = text.split_once(',').unwrap_or((text, "1"));
+        Some((start.parse().ok()?, len.parse().ok()?))
+    };
+    Some(Hunk {
+        old: side('-')?,
+        new: side('+')?,
+    })
 }
 
 #[cfg(test)]
@@ -445,13 +693,42 @@ mod tests {
     }
 
     #[test]
-    fn line_numbers_and_blobs_do_not_count() {
+    fn the_body_has_no_line_numbers_blobs_and_paths() {
         let one =
             b"diff --git a/f b/f\nindex 1..2 100644\n--- a/f\n+++ b/f\n@@ -1 +1 @@ x\n-a\n+b\n";
-        let two = b"diff --git a/f b/f\nindex 3..4 100644\n--- a/f\n+++ b/f\n@@ -9 +9 @@\n-a\n+b\n";
-        assert_eq!(file_diffs(one), file_diffs(two));
+        let two = b"diff --git a/g b/g\nindex 3..4 100644\n--- a/g\n+++ b/g\n@@ -9 +9 @@\n-a\n+b\n";
         let space =
             b"diff --git a/f b/f\nindex 3..4 100644\n--- a/f\n+++ b/f\n@@ -9 +9 @@\n-a\n+ b\n";
-        assert_ne!(file_diffs(one), file_diffs(space));
+        let body = |diff: &[u8]| file_diffs(diff).into_values().next().unwrap().body;
+        assert_eq!(body(one), body(two));
+        assert_ne!(body(one), body(space));
+    }
+
+    #[test]
+    fn a_line_that_looks_like_a_header_is_content() {
+        let diff = b"diff --git a/f b/f\nindex 1..2 100644\n--- a/f\n+++ b/f\n@@ -3 +2,0 @@\n--- a\n@@ -7,0 +7,2 @@\n+++ b\n+c\n";
+        let file = file_diffs(diff).into_values().next().unwrap();
+        assert_eq!(file.body, b"@@\n--- a\n@@\n+++ b\n+c\n");
+        let old: Vec<_> = file.hunks.iter().map(|hunk| hunk.old).collect();
+        assert_eq!(old, [(3, 1), (7, 0)]);
+    }
+
+    #[test]
+    fn hunks_above_move_a_place() {
+        let hunk = |old, new| Hunk { old, new };
+        // Two lines more at the top, one line less after line 6.
+        let between = [hunk((0, 0), (1, 2)), hunk((7, 1), (8, 0))];
+        assert!(moved_to((5, 1), &between, 7));
+        assert!(!moved_to((5, 1), &between, 5));
+        assert!(moved_to((9, 1), &between, 10));
+        assert!(moved_to((7, 0), &between, 8));
+        assert!(!moved_to((7, 1), &between, 9), "the line itself is gone");
+        // An insertion beside another one may be above or below it.
+        let beside = [hunk((4, 0), (5, 3))];
+        assert!(moved_to((4, 0), &beside, 4));
+        assert!(moved_to((4, 0), &beside, 7));
+        assert!(!moved_to((4, 0), &beside, 5));
+        assert!(moved_to((5, 1), &beside, 8));
+        assert!(!moved_to((4, 2), &beside, 4), "split by the insertion");
     }
 }

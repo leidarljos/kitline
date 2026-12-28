@@ -364,3 +364,198 @@ fn a_binary_file_replaced_later_stays_landed() {
     repo.commit("drop the blob");
     assert_contained(&repo, "patch-equal");
 }
+
+/// Three equal blocks, so that an edit has the same surroundings in each.
+fn blocks(repo: &Repo) -> String {
+    let block = "begin\none\ntwo\nthree\nvalue\nfour\nfive\nsix\nend\n";
+    repo.write("code.txt", &block.repeat(3));
+    repo.commit("start with blocks");
+    block.to_string()
+}
+
+#[test]
+fn the_same_edit_at_another_place_is_not_the_branch() {
+    let repo = Repo::new();
+    let block = blocks(&repo);
+    let edited = block.replace("value", "VALUE");
+    stem(&repo);
+    repo.write("code.txt", &format!("{block}{block}{edited}"));
+    repo.commit("shout the third value");
+    repo.git(&["checkout", "-q", "main"]);
+    repo.write("code.txt", &format!("{edited}{block}{block}"));
+    repo.commit("shout the first value");
+    let (section, _, reason) = repo.topic();
+    assert_eq!(section, "REST");
+    assert_eq!(reason, "patch-equal without no-op");
+}
+
+#[test]
+fn a_landing_below_new_lines_is_the_branch() {
+    let repo = Repo::new();
+    let block = blocks(&repo);
+    let edited = block.replace("value", "VALUE");
+    stem(&repo);
+    repo.write("code.txt", &format!("{block}{block}{edited}"));
+    let topic = repo.commit("shout the third value");
+    repo.git(&["checkout", "-q", "main"]);
+    repo.write("code.txt", &format!("top\n{block}{block}{block}"));
+    repo.commit("move the trunk");
+    repo.git(&["cherry-pick", &topic]);
+    let later = block.replace("value", "Value");
+    repo.write("code.txt", &format!("top\n{block}{block}{later}"));
+    repo.commit("only one capital");
+    assert_contained(&repo, "patch-equal");
+}
+
+#[test]
+fn two_commits_that_undo_each_other_side_by_side_end() {
+    let repo = Repo::new();
+    stem(&repo);
+    let topic = repo.change("line 5", "five", "spell five");
+    repo.git(&["checkout", "-q", "-b", "left", "main"]);
+    repo.write("other.txt", "left\n");
+    repo.commit("move the left");
+    repo.git(&["cherry-pick", &topic]);
+    repo.git(&["checkout", "-q", "-b", "right", "main"]);
+    repo.change("line 5", "five", "try it");
+    repo.change("five", "line 5", "not yet");
+    // Without an edit that stays, git leaves this side out of the file's log.
+    repo.change("line 1", "one", "spell one");
+    repo.git(&["checkout", "-q", "main"]);
+    repo.git(&["merge", "-q", "--no-ff", "--no-edit", "left"]);
+    repo.git(&["merge", "-q", "--no-ff", "--no-edit", "right"]);
+    repo.change("five", "FIVE", "shout five");
+    assert_contained(&repo, "patch-equal");
+}
+
+#[test]
+fn a_branch_that_landed_as_a_merge_is_landed() {
+    for revert in ["none", "merge", "commit"] {
+        let repo = Repo::new();
+        stem(&repo);
+        repo.change("line 5", "five", "spell five");
+        repo.change("line 6", "six", "spell six");
+        repo.git(&["checkout", "-q", "-b", "side", "main"]);
+        repo.change("line 6", "six", "six first");
+        let last = repo.change("line 5", "five", "then five");
+        repo.git(&["checkout", "-q", "main"]);
+        repo.write("other.txt", "trunk moves\n");
+        repo.commit("move the trunk");
+        repo.git(&["merge", "-q", "--no-ff", "--no-edit", "side"]);
+        let merge = repo.git(&["rev-parse", "HEAD"]);
+        repo.change("line 10", "ten", "spell ten");
+        match revert {
+            "none" => {
+                repo.change("six", "SIX", "shout six");
+                assert_contained(&repo, "squash-equal");
+            }
+            "merge" => {
+                repo.git(&["revert", "--no-edit", "-m", "1", &merge]);
+                assert_reverted(&repo);
+            }
+            _ => {
+                repo.git(&["revert", "--no-edit", &last]);
+                assert_reverted(&repo);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_revert_under_a_new_name_ends_it() {
+    let (repo, _) = picked();
+    repo.git(&["mv", "code.txt", "moved.txt"]);
+    repo.commit("move the code");
+    repo.git(&["mv", "moved.txt", "again.txt"]);
+    repo.commit("move it again");
+    let path = repo.dir().join("again.txt");
+    let text = fs::read_to_string(&path).unwrap();
+    fs::write(&path, text.replace("line 4\nfive", "four\nfive")).unwrap();
+    repo.commit("spell four");
+    let text = fs::read_to_string(&path).unwrap();
+    fs::write(&path, text.replace("five", "line 5")).unwrap();
+    repo.write("other.txt", "in the same commit\n");
+    repo.commit("tidy");
+    assert_reverted(&repo);
+}
+
+#[test]
+fn a_renamed_file_stays_landed() {
+    let repo = Repo::new();
+    stem(&repo);
+    repo.write("new.txt", "a\nb\nc\n");
+    let topic = repo.commit("add a file");
+    repo.git(&["checkout", "-q", "main"]);
+    repo.write("other.txt", "trunk moves\n");
+    repo.commit("move the trunk");
+    repo.git(&["cherry-pick", &topic]);
+    repo.git(&["mv", "new.txt", "name.txt"]);
+    repo.commit("a better name");
+    assert_contained(&repo, "patch-equal");
+    repo.git(&["rm", "-q", "name.txt"]);
+    repo.commit("drop it");
+    assert_reverted(&repo);
+}
+
+#[test]
+fn restoring_something_else_does_not_undo_a_revert() {
+    // The revert also touched another file, and only that file came back.
+    let (repo, _) = picked();
+    repo.edit("five", "line 5");
+    repo.write("other.txt", "in the same commit\n");
+    repo.commit("tidy");
+    repo.write("other.txt", "trunk moves\n");
+    repo.commit("restore the other file");
+    assert_reverted(&repo);
+
+    // The same line came back at another place.
+    let repo = Repo::new();
+    let block = blocks(&repo);
+    let edited = block.replace("value", "VALUE");
+    stem(&repo);
+    repo.write("code.txt", &format!("{block}{block}{edited}"));
+    let topic = repo.commit("shout the third value");
+    repo.git(&["checkout", "-q", "main"]);
+    repo.write("other.txt", "trunk moves\n");
+    repo.commit("move the trunk");
+    repo.git(&["cherry-pick", &topic]);
+    repo.write("code.txt", &block.repeat(3));
+    repo.commit("calm down");
+    repo.write("code.txt", &format!("{edited}{block}{block}"));
+    repo.commit("shout the first value");
+    assert_reverted(&repo);
+}
+
+#[test]
+fn a_manual_revert_that_was_undone_does_not_count() {
+    let (repo, _) = picked();
+    repo.change("five", "line 5", "tidy");
+    repo.write("other.txt", "in between\n");
+    repo.commit("something else");
+    repo.change("line 5", "five", "untidy");
+    repo.change("five", "FIVE", "shout five");
+    assert_contained(&repo, "patch-equal");
+}
+
+#[test]
+fn another_commit_with_the_subject_does_not_hide_a_revert() {
+    let subject = "spell the fifth line of the code in letters";
+    for reverted in [false, true] {
+        let repo = Repo::new();
+        stem(&repo);
+        repo.change("line 5", "five", subject);
+        repo.git(&["checkout", "-q", "main"]);
+        let landed = repo.change("line 5", "Five", subject);
+        repo.change("line 9", "Nine", subject);
+        if reverted {
+            repo.change(
+                "Five",
+                "line 5",
+                &format!("back to digits\n\nThis reverts commit {landed}."),
+            );
+            assert_reverted(&repo);
+        } else {
+            assert_contained(&repo, "subject");
+        }
+    }
+}
