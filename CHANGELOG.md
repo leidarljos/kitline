@@ -24,6 +24,8 @@
   absent.
 - A pin on a commit that is in the clone, but on no trunk and in no
   planned branch, is refused with that reason instead of `pin sha absent`.
+- The report of `--public` no longer names private nodes and their
+  repositories in the batch list, notes, reasons and manual steps.
 
 ## 0.8.0 - 2026-12-25
 

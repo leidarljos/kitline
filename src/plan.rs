@@ -220,7 +220,15 @@ fn wire_plan_report(rep: &Report) -> kitline_core::wire::WirePlanReport {
             })
             .collect(),
         notes: rep.notes.clone(),
-        batches: rep.batches.clone(),
+        batches: rep
+            .batches
+            .iter()
+            .enumerate()
+            .map(|(i, ids)| {
+                let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+                crate::emit::batch_line(i, &ids)
+            })
+            .collect(),
         blocks: rep
             .blocks
             .iter()
@@ -437,7 +445,7 @@ fn build(cli: &Cli) -> Result<Report, String> {
     let batch = if ready.is_empty() {
         Vec::new()
     } else {
-        vec![format!("batch 1 unordered: {}", ready.join(", "))]
+        vec![ready.clone()]
     };
     let (waves, critical_path, max_parallelism) = if cyc.is_empty() {
         compute_wave_schedule(&lives, &edges)

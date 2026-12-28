@@ -4539,6 +4539,40 @@ fn public_report_does_not_name_the_private_node_waited_for() {
 }
 
 #[test]
+fn public_report_names_no_private_repository() {
+    let root = tmp();
+    for repo in ["shop", "vault"] {
+        let dir = init(&root, repo);
+        branch_new(&dir, "fix/a");
+        git(&dir, &["commit", "--allow-empty", "-qm", "a"]);
+    }
+    let ws = format!(
+        "manual = [\"tell the owners of vault and vault-docs\"]\n\n{}\n{}\nprivate = true\n",
+        node("shop-1", "shop", "develop", "fix/a"),
+        node("vault-1", "vault", "develop", "fix/a").trim_end(),
+    );
+    let out = plan(&root, &ws, &["--public"]);
+    assert_eq!(out.code, 0, "{}", out.report);
+    has(&out.report, "batch 1 unordered: shop-1, vault-1\n");
+    has(
+        &out.report,
+        "manual: tell the owners of vault and vault-docs\n",
+    );
+    let public = fs::read_to_string(root.join("out.public.org")).unwrap();
+    has(&public, "batch 1 unordered: shop-1\n");
+    has(
+        &public,
+        "manual: tell the owners of (private) and vault-docs\n",
+    );
+    not_has(&public, "vault-1");
+
+    let ws = ws.replace("id = \"shop-1\"", "id = \"shop-1\"\nprivate = true");
+    plan(&root, &ws, &["--public"]);
+    let public = fs::read_to_string(root.join("out.public.org")).unwrap();
+    not_has(&public, "* Batches");
+}
+
+#[test]
 fn depends_on_names_whole_ids() {
     let root = tmp();
     let app = init(&root, "app");

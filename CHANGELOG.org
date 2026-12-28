@@ -14,6 +14,7 @@
 - =kitline report verify= and =publish= take a relative =--request DIR= when the request has a sibling bundle. They looked for the bundle below =DIR= twice and exited 2.
 - The planner accepts a pin on =origin/develop= or =origin/main= in a clone that has no local branch of that name. It refused such a pin as absent.
 - A pin on a commit that is in the clone, but on no trunk and in no planned branch, is refused with that reason instead of =pin sha absent=.
+- The report of =--public= no longer names private nodes and their repositories. The batch list leaves them out. In notes, reasons, manual steps and the lines of public nodes, =(private)= stands for the name.
 
 * 0.8.0 (2026-12-25)
 
