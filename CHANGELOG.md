@@ -29,6 +29,9 @@
 
 ### Fixed
 
+- `kitline triage` keeps a landed branch in DROP when a later trunk commit
+  changes the same lines, and moves it to REST when the trunk took the
+  work back.
 - The encoded log upload stays within 8 MiB. Large steps retain excerpts
   and the digest of the full log in the report archive.
 - What waited for a covered plan node now waits for the outermost cover.

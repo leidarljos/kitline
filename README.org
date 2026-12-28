@@ -105,6 +105,13 @@ STACKS, and ORDER. RUNS names a copy-run when one exists.
 =kitline triage check <repo>= fails when a non-KEEP head remains,
 or when a literal =--keep= name is missing.
 
+A branch is in DROP when its work is on the trunk. It stays there when
+a later trunk commit changes the same lines. It is in REST once a trunk
+commit takes the work back: a commit that reverses a whole file of it,
+or one with the message or the subject that =git revert= writes. A
+branch whose own commits are in the trunk's history is an ancestor and
+stays in DROP either way.
+
 =--check-cmd CMD= runs a shell command in a private checkout of a
 clean merge tree. The result is the =builds= column, and the
 =TriageRow.builds= Cap'n Proto field. It stays apart from the
