@@ -200,6 +200,19 @@ kitline restack main..feature --onto origin/main --repo .
 
 A request does not hold whole repositories. The base is the commit where =SHA= left the default branch of =origin=, or =origin/BRANCH= when that is not known, and =--base REV= sets it. With neither, =request= exits 1 and names the flag. When the base is =SHA= itself, no bundle is written. =ci-run.sh OUT_DIR CLONE [NAME=SIBLING_CLONE]...= takes the base from a clone of the repository and one of each sibling, and the commits after it from the bundles. When a clone does not have the base, the runner names that commit and exits 2. =request.json= and =REQUEST.md= name the base of the repository, of each sibling, and of the standards. For a sibling or a standards repository, =origin/main= and =origin/master= stand in for an unknown default branch. With none of them it gets no bundle, and its clone needs the exact commit. The review needs the clone of the standards, =ci-run.sh= does not.
 
+A release check can ask for tags in the recipe. For example, this check needs the last release of the project and a tag from the sibling named =lib=.
+
+#+begin_src toml
+[[tag]]
+name = "v1.2.0"
+
+[[tag]]
+sibling = "lib"
+name = "v0.4.1"
+#+end_src
+
+Each tag must point directly to a commit in the history of its checkout. The request records the tag object and commit in =request.json=. For an annotated tag it also scans and saves the original bytes, including any signature. The runner checks the object ID and restores only the requested tags in its private checkouts. It leaves the supplied clones unchanged. Without a =[[tag]]= entry the runner brings in no tags.
+
 Matrix values are substituted into job =env=, =with=, and =run= text. An unresolved =runs-on= expression is skipped. A workflow or matrix secret is not exported, and a step whose =with:= input or =env:= value reads it through =${{ env.NAME }}= is =needs-secret=. =ci-run.sh= accepts a relative output directory and writes there. Its timeout watchdog closes its own pipes so its =sleep= cannot keep the runner's pipes open. A step with a timeout runs in its own session (=setsid=, or =perl= when =setsid= is missing). On timeout the runner freezes every process in that session (matching its process group or session id) and in the step's process tree before it signals any of them. It sends =SIGTERM= only to the leaves, waits up to one second (returning early once the original leaves have exited), then sends =SIGKILL= to every frozen process and to the step's process group, polling and killing any remaining processes in that tree, group, or session for up to 3 seconds before copying and hashing the log. This stops a =SIGTERM=-ignoring parent and any in-session writer forked from a handler, including one that calls =setpgid=. Two escapes remain on a host without cgroup or PID-namespace isolation: a process that calls =setsid= after its parent has exited, and, when neither =setsid= nor =perl= is available, a leaf handler that forks a reparented writer (since the step stays in the runner's process group and only the process tree is stopped). =request= lists history with replace refs and grafts off, and a =pin:= file matches the repository name exactly. Timestamps use a four-digit year. =verify= and =publish= refuse a token-shaped string in a report or request field, decoded from JSON escapes, before they print it. A =pin:= window starts at the beginning of the line, so a =rev= written before the name counts.
 
 Exit codes are 0 for pass, 1 for usage or I/O error, 2 for an invalid report, 3 for a valid FAIL report, 4 for no recipe or a valid ERROR report, 5 for a GitHub API error, and 6 for a prose check or redaction refusal. A missing report directory is exit 1, except that =--strict= without =--request= exits 2 first. A directory that exists without =SHA256SUMS= is exit 2.

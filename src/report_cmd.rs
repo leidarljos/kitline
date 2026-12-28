@@ -12,6 +12,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::gitutil;
 
+mod tags;
+
 pub const SCHEMA_V1: &str = "kitline.report/1";
 pub const EXIT_PASS: i32 = 0;
 pub const EXIT_USAGE: i32 = 1;
@@ -342,6 +344,8 @@ pub struct Recipe {
     pub tools: BTreeMap<String, ToolSpec>,
     #[serde(default)]
     pub sibling: Vec<SiblingSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tag: Vec<tags::TagSpec>,
     #[serde(default)]
     pub job: Vec<JobSpec>,
     #[serde(default)]
@@ -590,6 +594,7 @@ fn autodetect_recipe(repo_dir: &Path, sha: &str) -> Option<Recipe> {
         skip: Vec::new(),
         standards: None,
         logs_repo: None,
+        tag: Vec::new(),
     })
 }
 
@@ -660,6 +665,7 @@ fn derive_from_workflows(repo_dir: &Path, sha: &str) -> Result<Option<Recipe>, C
         skip: Vec::new(),
         standards: None,
         logs_repo: None,
+        tag: Vec::new(),
     };
     for rel in paths {
         if let Some(yaml) = git_show_file(repo_dir, sha, &rel) {
@@ -1883,6 +1889,7 @@ fn cmd_request(opts: RequestOpts) -> Result<i32, CmdErr> {
         return Err(CmdErr::new(EXIT_USAGE, "recipe requires --standards"));
     }
     let pinned = pin_and_scan_siblings(&work_repo, &target_sha, &resolved.recipe, &siblings)?;
+    let tags = tags::resolve(&resolved.recipe.tag, &work_repo, &target_sha, &pinned)?;
     scan_reachable_tokens(&work_repo, &target_sha)?;
     if let Some(std_path) = &opts.standards {
         scan_standards_source(std_path)?;
@@ -1896,6 +1903,7 @@ fn cmd_request(opts: RequestOpts) -> Result<i32, CmdErr> {
         armed: created_out,
     };
 
+    tags::write_annotations(&opts.out, &tags)?;
     let bundle_path = opts.out.join("repo.bundle");
     let bundled = create_bundle(&work_repo, &target_sha, &base, &bundle_path)?;
     let split_parts = if bundled {
@@ -1933,6 +1941,7 @@ fn cmd_request(opts: RequestOpts) -> Result<i32, CmdErr> {
         &nonce,
         split_parts > 0,
         &staged_siblings,
+        &tags,
     );
     let runner_path = opts.out.join("ci-run.sh");
     fs::write(&runner_path, &runner_script)
@@ -1954,6 +1963,7 @@ fn cmd_request(opts: RequestOpts) -> Result<i32, CmdErr> {
         &runner_sha256,
         &resolved.recipe.timeout,
         &staged_siblings,
+        &tags,
         standards.as_ref(),
     );
     fs::write(opts.out.join("request.json"), &request_json)
@@ -1968,6 +1978,7 @@ fn cmd_request(opts: RequestOpts) -> Result<i32, CmdErr> {
         &nonce,
         &resolved.recipe.timeout,
         &staged_siblings,
+        &tags,
         opts.standards.is_some().then_some(standards.as_ref()),
     );
     fs::write(opts.out.join("REQUEST.md"), &request_md)
@@ -2220,7 +2231,7 @@ fn reject_bundle_config(path: &Path) -> Result<(), CmdErr> {
     Ok(())
 }
 
-fn git_as_packed(dir: &Path, args: &[&str]) -> gitutil::GitOut {
+fn git_object_output(dir: &Path, args: &[&str]) -> std::io::Result<kitline_core::TimedOutput> {
     let mut cmd = gitutil::git_cmd(dir);
     cmd.env("GIT_NO_REPLACE_OBJECTS", "1")
         .env("GIT_GRAFT_FILE", "/dev/null")
@@ -2228,17 +2239,11 @@ fn git_as_packed(dir: &Path, args: &[&str]) -> gitutil::GitOut {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let child = match cmd.spawn() {
-        Ok(child) => child,
-        Err(err) => {
-            return gitutil::GitOut {
-                status: 1,
-                stdout: String::new(),
-                stderr: err.to_string(),
-            };
-        }
-    };
-    match kitline_core::wait_output_with_timeout(child, None, kitline_core::git_timeout(), "git") {
+    kitline_core::wait_output_with_timeout(cmd.spawn()?, None, kitline_core::git_timeout(), "git")
+}
+
+fn git_as_packed(dir: &Path, args: &[&str]) -> gitutil::GitOut {
+    match git_object_output(dir, args) {
         Ok(out) => gitutil::GitOut {
             status: out.status.code().unwrap_or(1),
             stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -2762,6 +2767,7 @@ fn generate_ci_run_sh(
     nonce: &str,
     is_split: bool,
     siblings: &[StagedSibling],
+    tags: &[tags::Tag],
 ) -> String {
     let mut s = String::new();
     s.push_str(include_str_runner_head());
@@ -2794,6 +2800,7 @@ fn generate_ci_run_sh(
     for sib in siblings {
         emit_sibling_clone(&mut s, sib);
     }
+    tags::emit(&mut s, tags);
     s.push_str("cd \"$WORK_DIR/repo\"\n");
     s.push_str(include_str_run_step());
     s.push_str(": > \"$WORK_DIR/steps.tsv\"\n");
@@ -3319,6 +3326,7 @@ fn render_request_json(
     runner_sha256: &str,
     timeout: &str,
     siblings: &[StagedSibling],
+    tags: &[tags::Tag],
     standards: Option<&StagedStandards>,
 ) -> String {
     let mut sib_arr = Vec::new();
@@ -3357,6 +3365,12 @@ fn render_request_json(
     );
     root.insert("timeout".to_string(), JsonValue::Str(timeout.to_string()));
     root.insert("siblings".to_string(), JsonValue::Array(sib_arr));
+    if !tags.is_empty() {
+        root.insert(
+            "tags".to_string(),
+            JsonValue::Array(tags.iter().map(tags::Tag::json).collect()),
+        );
+    }
     if let Some(std) = standards {
         let mut obj = BTreeMap::new();
         obj.insert("repo".to_string(), JsonValue::Str(std.repo.clone()));
@@ -3377,6 +3391,7 @@ fn render_request_md(
     nonce: &str,
     timeout: &str,
     siblings: &[StagedSibling],
+    tags: &[tags::Tag],
     // `Some(None)` is a standards bundle that the caller gave.
     standards: Option<Option<&StagedStandards>>,
 ) -> String {
@@ -3404,6 +3419,9 @@ fn render_request_md(
             "- {}\n",
             clone_line(&format!("sibling `{}`", s.name), &s.sha, &s.base, file)
         ));
+    }
+    if !tags.is_empty() {
+        out.push_str("\nThe runner restores the exact tags listed in `request.json`.\n");
     }
     if let Some(Some(std)) = standards {
         let what = format!("for the review, the standards `{}`", std.repo);
@@ -6344,6 +6362,7 @@ jobs:
             skip: Vec::new(),
             standards: None,
             logs_repo: None,
+            tag: Vec::new(),
         };
         apply_workflow_jobs(
             &mut recipe,
@@ -6390,6 +6409,7 @@ jobs:
             skip: Vec::new(),
             standards: None,
             logs_repo: None,
+            tag: Vec::new(),
         };
         apply_workflow_jobs(
             &mut recipe,
@@ -6472,6 +6492,7 @@ jobs:
             skip: Vec::new(),
             standards: None,
             logs_repo: None,
+            tag: Vec::new(),
         };
         apply_workflow_jobs(
             &mut recipe,

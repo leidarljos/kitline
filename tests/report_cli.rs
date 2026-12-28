@@ -974,6 +974,162 @@ fn request_for_a_published_commit_has_no_bundle() {
     assert_code(&run_request("sh", &req, &out, &t.clone), 0, "runner");
 }
 
+fn tag_recipe(dir: &Path, pins: &str, check: &str) -> PathBuf {
+    let path = dir.join("selected.toml");
+    fs::write(
+        &path,
+        format!(
+            "version = 1\n{pins}\n[[job]]\nname = 'release'\n\
+             [[job.step]]\nname = 'inspect'\nrun = '''\nset -eu\n{check}\n'''\n"
+        ),
+    )
+    .unwrap();
+    path
+}
+
+#[test]
+fn report_restores_only_pinned_tags_in_their_own_checkouts() {
+    let t = tracked();
+    let lib = tracked();
+    let (lib_sha, _) = commit_file(&lib.repo, "lib", "lib\n", "feat: add library");
+    git(
+        &t.repo,
+        &["tag", "-a", "v1.0", "-m", "first release", &t.base],
+    );
+    git(&t.repo, &["tag", "tip", &t.sha]);
+    git(&t.repo, &["tag", "local-only", &t.sha]);
+    git(&lib.repo, &["tag", "v1.0", &lib_sha]);
+    let object = git(&t.repo, &["rev-parse", "refs/tags/v1.0"]);
+    let pins = "[[tag]]\nname = 'v1.0'\n[[tag]]\nname = 'tip'\n\
+                [[tag]]\nname = 'v1.0'\nsibling = 'lib'";
+    let checks = format!(
+        r#"test "$(git rev-parse refs/tags/v1.0)" = "{object}"
+test "$(git cat-file -t v1.0)" = tag
+test "$(git describe --abbrev=0)" = v1.0
+test "$(git rev-parse refs/tags/tip)" = "{}"
+test "$(git tag --list | wc -l)" -eq 2
+test "$(git -C ../sibling-lib rev-parse refs/tags/v1.0)" = "{lib_sha}"
+test "$(git -C ../sibling-lib tag --list)" = v1.0"#,
+        t.sha
+    );
+    let recipe = tag_recipe(t.scratch.path(), pins, &checks);
+    let req = t.scratch.path().join("req");
+    let pair = format!("lib={}", lib.repo.display());
+    let staged = request_from(
+        &t.repo,
+        &t.sha,
+        &req,
+        &["--recipe", recipe.to_str().unwrap(), "--sibling", &pair],
+    )
+    .output()
+    .unwrap();
+    assert_code(&staged, 0, "tag request");
+    git(&t.repo, &["tag", "after-request", &t.sha]);
+    let file = format!("tag-{object}.txt");
+    let json = fs::read_to_string(req.join("request.json")).unwrap();
+    for value in [&object, &t.base, &lib_sha, &file] {
+        assert!(json.contains(value));
+    }
+    assert!(!json.contains("local-only"));
+    assert!(fs::read_to_string(req.join("SHA256SUMS"))
+        .unwrap()
+        .contains(&file));
+    let run = |out: &str| {
+        Command::new("sh")
+            .arg(req.join("ci-run.sh"))
+            .arg(t.scratch.path().join(out))
+            .arg(&t.clone)
+            .arg(format!("lib={}", lib.clone.display()))
+            .output()
+            .unwrap()
+    };
+    assert_code(&run("out"), 0, "checkout tags");
+    let out = t.scratch.path().join("out");
+    let verified = kitline(&[
+        "report",
+        "verify",
+        out.to_str().unwrap(),
+        "--request",
+        req.to_str().unwrap(),
+        "--strict",
+    ]);
+    assert_code(&verified, 0, "verify with selected tags");
+    for repo in [&t.clone, &lib.clone] {
+        assert!(git(repo, &["tag", "--list"]).is_empty());
+    }
+
+    let path = req.join(file);
+    let edited = fs::read_to_string(&path)
+        .unwrap()
+        .replace("first release", "other release");
+    fs::write(path, edited).unwrap();
+    assert_code(&run("tampered"), 2, "changed annotation");
+}
+
+#[test]
+fn tags_on_the_base_need_no_bundle_or_tags_in_the_receiving_clone() {
+    let t = tracked();
+    git(&t.repo, &["tag", "release/one", &t.base]);
+    let recipe = tag_recipe(
+        t.scratch.path(),
+        "[[tag]]\nname = 'release/one'",
+        "test \"$(git tag --list)\" = release/one",
+    );
+    let req = t.scratch.path().join("req");
+    let staged = request_from(
+        &t.repo,
+        &t.base,
+        &req,
+        &["--base", &t.base, "--recipe", recipe.to_str().unwrap()],
+    )
+    .output()
+    .unwrap();
+    assert_code(&staged, 0, "tag on base");
+    assert!(!req.join("repo.bundle").exists());
+    let out = t.scratch.path().join("out");
+    assert_code(
+        &run_request("sh", &req, &out, &t.clone),
+        0,
+        "tag without bundle",
+    );
+    assert!(git(&t.clone, &["tag", "--list"]).is_empty());
+}
+
+#[test]
+fn report_rejects_tags_outside_the_selected_history_or_scope() {
+    let t = tracked();
+    git(&t.repo, &["tag", "later", &t.sha]);
+    git(&t.repo, &["tag", "base", &t.base]);
+    git(&t.repo, &["tag", "-a", "direct", "-m", "release", &t.base]);
+    git(&t.repo, &["tag", "-a", "nested", "-m", "alias", "direct"]);
+    let sample = ["gh", "p_", "1234567890abcdef1234"].concat();
+    git(&t.repo, &["tag", "-a", "private", "-m", &sample, &t.base]);
+    for (pins, code) in [
+        ("name = 'later'", 1),
+        ("name = 'missing'", 1),
+        ("name = 'nested'", 1),
+        ("name = 'refs/tags/base'", 1),
+        ("name = '../base'", 1),
+        ("name = 'base'\nsibling = 'absent'", 1),
+        ("name = 'base'\n[[tag]]\nname = 'base'", 1),
+        ("name = 'private'", 6),
+    ] {
+        let recipe = tag_recipe(t.scratch.path(), &format!("[[tag]]\n{pins}"), "true");
+        let req = t.scratch.path().join("refused");
+        let staged = request_from(
+            &t.repo,
+            &t.base,
+            &req,
+            &["--base", &t.base, "--recipe", recipe.to_str().unwrap()],
+        )
+        .output()
+        .unwrap();
+        assert_code(&staged, code, pins);
+        assert!(!combined(&staged).contains(&sample));
+        assert!(!req.exists());
+    }
+}
+
 #[test]
 fn request_names_the_flag_when_it_finds_no_base() {
     let t = tracked();

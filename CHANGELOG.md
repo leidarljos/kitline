@@ -4,6 +4,9 @@
 
 ### Added
 
+- `kitline report request` accepts `[[tag]]` entries for the project and
+  its siblings. Release checks see the selected tags, including their
+  original annotations, even when the supplied clones have no tags.
 - `kitline land --merge` makes a merge commit for each branch in place of
   a squash, so that a forge marks each pull request as merged. It stops at
   the first conflict. After the conflict is resolved, the same command
