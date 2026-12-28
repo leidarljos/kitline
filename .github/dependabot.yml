@@ -4,6 +4,10 @@ updates:
     directory: "/"
     schedule:
       interval: weekly
+    ignore:
+      # Needs Rust 1.95. Remove this when rust-version in Cargo.toml allows it.
+      - dependency-name: gix
+        versions: [">=0.91"]
   - package-ecosystem: github-actions
     directory: "/"
     schedule:
