@@ -3,6 +3,10 @@
 
 * Unreleased
 
+** Added
+
+- A plan node that cannot land on its own base, but whose head is inside another open node for the same trunk, is covered by that node. The report says =covered by: ID= in place of a refusal, and what waited for the covered node waits for =ID=. Before, such a node held up the node that contains it, so a pull request that joins several older ones was in no wave. A node whose base has a pull request that ended counts too when the workspace gives =base_pr_state = "closed"= or ="merged"=.
+
 ** Fixed
 
 - =kitline report verify= and =publish= take a relative =--request DIR= when the request has a sibling bundle. They looked for the bundle below =DIR= twice and exited 2.

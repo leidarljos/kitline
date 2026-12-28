@@ -4363,6 +4363,98 @@ fn child_of_a_parent_that_cannot_land_is_in_no_wave() {
     not_has(&landed.report, "waits for: ");
 }
 
+/// `old` conflicts with develop, and `join` holds it merged with develop.
+fn joined_pull_request(root: &Path) -> PathBuf {
+    let app = init(root, "app");
+    write_file(&app, "shared.txt", "one\n");
+    commit_all(&app, "shared");
+    branch_new(&app, "old");
+    write_file(&app, "shared.txt", "old\n");
+    commit_all(&app, "old");
+    branch_new(&app, "next");
+    write_file(&app, "next.txt", "next\n");
+    commit_all(&app, "next");
+    checkout(&app, "develop");
+    write_file(&app, "shared.txt", "trunk\n");
+    commit_all(&app, "trunk moves");
+    checkout(&app, "old");
+    git(&app, &["checkout", "-qb", "join"]);
+    git(&app, &["merge", "-q", "-s", "ours", "develop"]);
+    write_file(&app, "join.txt", "join\n");
+    commit_all(&app, "join");
+    app
+}
+
+#[test]
+fn head_inside_a_pull_request_that_lands_is_covered_by_it() {
+    let root = tmp();
+    let app = joined_pull_request(&root);
+    let tag = "[[node]]\nid = \"cut\"\nrepo = \"app\"\ngate = \"tag\"\ntag = \"v9\"\n\n";
+    let old = node("old", "app", "develop", "old");
+    let join = node("join", "app", "develop", "join");
+    let next = node("next", "app", "old", "next");
+    let ws = format!("{}\nneeds = [\"cut\"]\n\n{join}{next}{tag}", old.trim_end());
+    let out = plan(&root, &ws, &["--strict"]);
+    assert_eq!(out.code, 0, "{}", out.report);
+    has(
+        &out.report,
+        "covered by: join contains this head (merge-tree conflict)\n",
+    );
+    not_has(&out.report, "refused: ");
+    not_has(&out.report, "waits for: ");
+    // The gate that `old` needs holds up the node that brings `old` in, and
+    // the pull request on top of `old` comes after it.
+    has(&out.report, "wave 1: cut\nwave 2: join\nwave 3: next\n");
+    not_has(&out.script, "refs/heads/old'");
+
+    // Alone, or with a join that cannot land either, it stays refused.
+    has(
+        &plan(&root, &old, &[]).report,
+        "refused: merge-tree conflict\n",
+    );
+    let held = format!("{old}{}\nland = false\n", join.trim_end());
+    has(
+        &plan(&root, &held, &[]).report,
+        "refused: merge-tree conflict\n",
+    );
+
+    let secret = join.replace("\"join\"\nrepo", "\"secret\"\nrepo");
+    let secret = format!("{old}{}\nprivate = true\n", secret.trim_end());
+    plan(&root, &secret, &["--public"]);
+    let public = fs::read_to_string(root.join("out.public.org")).unwrap();
+    has(&public, "covered by: a private node contains this head");
+    not_has(&public, "covered by: secret");
+
+    // A stack is no cover: its tip lands on the branch that conflicts.
+    checkout(&app, "develop");
+    let stack = plan(&root, &format!("{old}{next}"), &[]);
+    has(&stack.report, "waits for: old (merge-tree conflict)\n");
+    not_has(&stack.report, "covered by: ");
+}
+
+#[test]
+fn head_for_another_trunk_is_not_covered() {
+    let root = tmp();
+    let app = joined_pull_request(&root);
+    git(&app, &["branch", "release", "develop"]);
+    let join = node("join", "app", "develop", "join");
+    let old = node("old", "app", "release", "old");
+    let out = plan(&root, &format!("{old}{join}"), &[]);
+    has(&out.report, "refused: merge-tree conflict\n");
+    not_has(&out.report, "covered by: ");
+
+    let ended = format!(
+        "{}\nbase_pr = 7\nbase_pr_state = \"closed\"\n\n{join}",
+        old.trim_end()
+    );
+    let out = plan(&root, &ended, &[]);
+    has(
+        &out.report,
+        "covered by: join contains this head (base pull request 7 is closed, merge-tree conflict)\n",
+    );
+    has(&out.report, "wave 1: join\n");
+}
+
 #[test]
 fn public_report_does_not_name_the_private_node_waited_for() {
     let root = tmp();
