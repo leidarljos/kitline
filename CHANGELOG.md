@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Added
+
+- A plan node that cannot land on its own base, but whose head is inside
+  another open node for the same trunk, is covered by that node. The
+  report says `covered by: ID` in place of a refusal, and what waited for
+  the covered node waits for `ID`.
+
 ### Fixed
 
 - `kitline report verify` and `publish` take a relative `--request DIR`
