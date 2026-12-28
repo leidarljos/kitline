@@ -3932,6 +3932,101 @@ fn publish_pending_rejects_strict_with_exit_two() {
 }
 
 #[test]
+fn oversized_log_keeps_the_verified_archive_and_fits_the_encoded_update() {
+    let scratch = Scratch::new();
+    let dir = scratch.path();
+    let repo = dir.join("repo");
+    let (sha, tree) = init_repo_with_recipe(&repo);
+    let req = dir.join("req");
+    assert_code(&stage_request(&repo, &sha, &req), 0, "request");
+    let out = dir.join("out");
+    let mut log = banner(&tree, &sha);
+    let ending = "end of step\n".repeat(41);
+    log.push_str(&"a".repeat(22_701_750 - log.len() - ending.len()));
+    log.push_str(&ending);
+    write_report(&ReportSpec {
+        out: &out,
+        req: &req,
+        repo: "HaoZeke/demo",
+        sha: &sha,
+        tree: &tree,
+        nonce: &nonce_of(&req),
+        overall: "PASS",
+        infra: false,
+        log_body: &log,
+        tamper_log_sha: false,
+        tail_lines: None,
+    });
+    let sums = fs::read(out.join("SHA256SUMS")).unwrap();
+    let stub = dir.join("capture.sh");
+    let blob = "a".repeat(64);
+    write_exec(
+        &stub,
+        &format!(
+            "#!/bin/sh\nset -eu\ncase \"$3\" in\n\
+             GET) echo '{{\"sha\":\"{blob}\"}}'\n             exit 0 ;;\n\
+             PUT) cat > \"$(dirname \"$0\")/put.json\" ;;\n\
+             POST) cat >/dev/null ;;\n\
+             *) exit 9 ;;\nesac\necho '{{}}'\n"
+        ),
+    );
+    let args = [
+        "report",
+        "publish",
+        out.to_str().unwrap(),
+        "--repo",
+        "HaoZeke/demo",
+        "--request",
+        req.to_str().unwrap(),
+        "--logs-repo",
+        "owner/logs",
+        "--gh-bin",
+        stub.to_str().unwrap(),
+        "--status",
+    ];
+    let dry = kitline(&[&args[..], &["--dry-run"]].concat());
+    assert_code(&dry, 0, "preview oversized report");
+    assert!(!dir.join("put.json").exists());
+    let preview = String::from_utf8(dry.stdout).unwrap();
+    let size = preview
+        .split_once("\"content_bytes\":")
+        .unwrap()
+        .1
+        .split(|c: char| !c.is_ascii_digit())
+        .next()
+        .unwrap()
+        .parse::<usize>()
+        .unwrap();
+    assert!(size > 0 && size < log.len());
+    assert_code(&kitline(&args), 0, "capture encoded update");
+    let body = fs::read_to_string(dir.join("put.json")).unwrap();
+    assert!(body.len() <= 8 * 1024 * 1024);
+    assert!(body.contains(&format!("\"sha\":\"{blob}\"")));
+    let encoded = body
+        .split_once("\"content\":\"")
+        .unwrap()
+        .1
+        .split('"')
+        .next()
+        .unwrap();
+    assert_eq!(encoded.len(), size.div_ceil(3) * 4);
+    assert_eq!(fs::read(out.join("SHA256SUMS")).unwrap(), sums);
+    assert_eq!(
+        fs::read(out.join("logs/test-unit.log")).unwrap(),
+        log.as_bytes()
+    );
+    let verify = kitline(&[
+        "report",
+        "verify",
+        out.to_str().unwrap(),
+        "--request",
+        req.to_str().unwrap(),
+        "--strict",
+    ]);
+    assert_code(&verify, 0, "full archive after upload");
+}
+
+#[test]
 fn publish_commits_scrubbed_logs_to_logs_repo_and_links_only() {
     let scratch = Scratch::new();
     let repo = scratch.path().join("repo");

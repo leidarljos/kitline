@@ -20,6 +20,8 @@
 
 ### Fixed
 
+- The encoded log upload stays within 8 MiB. Large steps retain excerpts
+  and the digest of the full log in the report archive.
 - What waited for a covered plan node now waits for the outermost cover.
   A cover inside a larger one has no wave of its own, so those nodes had
   waited for the inner cover.

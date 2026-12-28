@@ -12,6 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::gitutil;
 
+mod logs;
 mod tags;
 
 pub const SCHEMA_V1: &str = "kitline.report/1";
@@ -4360,15 +4361,15 @@ fn publish_with(opts: &PublishOpts, env_secrets: &[(String, String)]) -> Result<
 
     let logs_plan = if let Some(lr) = logs_repo {
         let path = logs_repo_path(&opts.repo, &verified.sha)?;
-        let md = render_logs_markdown(out_dir, &verified)?;
-        if let Some(hit) = find_secret_in_loose_text(&md, env_secrets) {
-            return Err(output_refused(&hit));
-        }
         let message = format!(
             "agent-ci logs for {} ({})",
             short_sha(&verified.sha),
             sanitize_inline(&opts.repo)
         );
+        let md = render_logs_markdown(out_dir, &verified, &message, env_secrets)?;
+        if let Some(hit) = find_secret_in_loose_text(&md, env_secrets) {
+            return Err(output_refused(&hit));
+        }
         let default_url = logs_blob_url(lr, &path);
         refuse_if_secret(&default_url, env_secrets)?;
         Some((lr.to_string(), path, md, message, default_url))
@@ -4473,7 +4474,12 @@ fn logs_blob_url(logs_repo: &str, path: &str) -> String {
 
 /// Step logs go through `read_regular_file` because `verify` does not check
 /// the log path of a skipped step with a non-zero exit.
-fn render_logs_markdown(out_dir: &Path, v: &VerifiedReport) -> Result<String, CmdErr> {
+fn render_logs_markdown(
+    out_dir: &Path,
+    v: &VerifiedReport,
+    message: &str,
+    env_secrets: &[(String, String)],
+) -> Result<String, CmdErr> {
     let mut out = String::new();
     out.push_str(&format!(
         "# agent-ci logs for {} ({}@{}) {}\n\n",
@@ -4493,29 +4499,8 @@ fn render_logs_markdown(out_dir: &Path, v: &VerifiedReport) -> Result<String, Cm
             sanitize_inline(&v.toolchain_summary)
         ));
     }
-    for st in &v.steps {
-        out.push_str(&format!(
-            "\n## {} ({}, exit {})\n\n",
-            sanitize_inline(&st.id),
-            st.status,
-            st.exit
-        ));
-        if st.log.is_empty() {
-            continue;
-        }
-        let bytes = read_regular_file(out_dir, &st.log)?;
-        let text = String::from_utf8_lossy(&bytes);
-        let fence = fence_for(&text);
-        out.push_str(&fence);
-        out.push('\n');
-        out.push_str(&text);
-        if !text.ends_with('\n') {
-            out.push('\n');
-        }
-        out.push_str(&fence);
-        out.push('\n');
-    }
-    Ok(out)
+    let budget = logs::markdown_budget(message)?;
+    logs::render(out_dir, &out, &v.steps, budget, env_secrets)
 }
 
 fn build_logs_put_dry_run(logs_repo: &str, path: &str, md: &str, message: &str) -> PlannedRequest {
@@ -5356,6 +5341,9 @@ fn call_gh_api(
     env_secrets: &[(String, String)],
 ) -> Result<String, CmdErr> {
     let payload = json_stringify(&req.body);
+    if req.method == "PUT" && payload.len() > logs::INPUT_LIMIT {
+        return Err(logs::too_large());
+    }
     let mut child = Command::new(gh_bin)
         .args(["api", "-X", &req.method, &req.endpoint, "--input", "-"])
         .stdin(Stdio::piped())
