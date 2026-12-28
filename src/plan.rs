@@ -1606,7 +1606,13 @@ fn match_pin(
             (!n.base_sha.is_empty() && gitutil::is_ancestor(&dir, &full, &n.base_sha))
                 || (!n.target_sha.is_empty() && gitutil::is_ancestor(&dir, &full, &n.target_sha))
         });
-        let on_named = ["develop", "main"].iter().any(|name| {
+        let trunks = [
+            "refs/heads/develop",
+            "refs/heads/main",
+            "refs/remotes/origin/develop",
+            "refs/remotes/origin/main",
+        ];
+        let on_named = trunks.iter().any(|name| {
             gitutil::rev(&dir, name)
                 .map(|tip| gitutil::is_ancestor(&dir, &full, &tip))
                 .unwrap_or(false)
@@ -1642,9 +1648,14 @@ fn match_pin(
             return;
         }
         if hits.is_empty() {
+            let why = if tree.is_empty() {
+                "pin sha absent"
+            } else {
+                "pin on no trunk or planned branch"
+            };
             lives[consumer_idx]
                 .refused
-                .push(format!("pin sha absent {}", pin.sha));
+                .push(format!("{why} {}", pin.sha));
             return;
         }
         contained = hits;
