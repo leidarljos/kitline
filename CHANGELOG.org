@@ -3,6 +3,11 @@
 
 * Unreleased
 
+** Added
+
+- =kitline land --merge= makes a merge commit for each branch in place of a squash. Its second parent is the head of the branch, so a forge marks the pull request as merged. A branch that another one contains goes first. The run stops at the first branch that does not land. After a conflict is resolved, with =--answers= or by a merge by hand, the same command skips what is there and goes on with the rest.
+- =kitline land --into BRANCH= lands on a side branch and leaves the trunk where it is. It makes the branch at the trunk when it does not exist. The trunk can then be a remote one, such as =origin/main=.
+
 ** Fixed
 
 - =kitline report verify= and =publish= take a relative =--request DIR= when the request has a sibling bundle. They looked for the bundle below =DIR= twice and exited 2.
