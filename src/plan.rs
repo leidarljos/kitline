@@ -39,6 +39,7 @@ struct Cli {
     online: bool,
 }
 
+#[derive(Clone)]
 struct Live {
     id: String,
     kind: String,
@@ -282,10 +283,33 @@ fn build(cli: &Cli) -> Result<Report, String> {
     }
     mark_done(&mut lives, &run);
     mark_publish(&mut lives, &ws, check);
+    pass_refusals(&mut lives);
+    mark_supersede(&mut lives);
 
+    // Pins and contracts can hold a node after it was chosen as a cover. The
+    // plan then starts again without that cover.
+    let mut held = BTreeSet::new();
+    loop {
+        match assemble(cli, &ws, &ws_dir, &run, check, lives.clone(), &held) {
+            Ok(report) => return Ok(report),
+            Err(more) => held.extend(more),
+        }
+    }
+}
+
+/// The report on the inspected nodes, or the ids of the covers that turned out
+/// not to land. No node in `held` is taken as a cover.
+fn assemble(
+    cli: &Cli,
+    ws: &Workspace,
+    ws_dir: &Path,
+    run: &RunFile,
+    check: Option<i32>,
+    mut lives: Vec<Live>,
+    held: &BTreeSet<String>,
+) -> Result<Report, Vec<String>> {
     let mut reasons = Vec::new();
     let mut exit2 = false;
-    pass_refusals(&mut lives);
     let mut edges: Vec<(String, String, String)> = Vec::new();
     let mut rewrites: Vec<Rewrite> = Vec::new();
     let mut pins_out: Vec<PinRep> = Vec::new();
@@ -294,8 +318,7 @@ fn build(cli: &Cli) -> Result<Report, String> {
         notes.push("on remote: skipped".into());
     }
 
-    mark_supersede(&mut lives);
-    mark_covered(&mut lives);
+    mark_covered(&mut lives, held);
     add_ancestry(&lives, &mut edges);
     add_stale_stacks(&lives, &mut edges);
     add_needs(&lives, &mut edges);
@@ -341,8 +364,8 @@ fn build(cli: &Cli) -> Result<Report, String> {
                 continue;
             }
             match_pin(
-                &ws,
-                &run,
+                ws,
+                run,
                 check,
                 &mut lives,
                 i,
@@ -363,22 +386,19 @@ fn build(cli: &Cli) -> Result<Report, String> {
 
     apply_claims(
         &mut lives,
-        &ws,
+        ws,
         &mut edges,
         &mut notes,
         &mut exit2,
         &mut reasons,
     );
-    apply_contracts(&mut lives, &ws, &mut notes, &mut exit2, &mut reasons);
-    apply_records(
-        &ws,
-        &lives,
-        &mut edges,
-        &mut notes,
-        &mut exit2,
-        &mut reasons,
-    );
-    note_publish_tags(&lives, &ws, check, &mut notes);
+    apply_contracts(&mut lives, ws, &mut notes, &mut exit2, &mut reasons);
+    let lost = held_covers(&lives);
+    if !lost.is_empty() {
+        return Err(lost);
+    }
+    apply_records(ws, &lives, &mut edges, &mut notes, &mut exit2, &mut reasons);
+    note_publish_tags(&lives, ws, check, &mut notes);
     sibling_notes(&lives, &mut notes);
     stacked_heads(&mut lives);
     restack_notes(&mut lives);
@@ -434,7 +454,7 @@ fn build(cli: &Cli) -> Result<Report, String> {
         let Some(n) = lives.iter().find(|n| n.id == *id) else {
             continue;
         };
-        let lines = block_lines(n, &rewrites, &ws);
+        let lines = block_lines(n, &rewrites, ws);
         if lines.is_empty() {
             continue;
         }
@@ -520,8 +540,8 @@ fn build(cli: &Cli) -> Result<Report, String> {
         max_parallelism,
         conflicts,
         blocks,
-        ci: ws.ci.unwrap_or_default(),
-        manuals: ws.manual,
+        ci: ws.ci.clone().unwrap_or_default(),
+        manuals: ws.manual.clone(),
         script,
         write_script,
     })
@@ -951,7 +971,7 @@ fn mark_supersede(lives: &mut [Live]) {
 
 /// A node that cannot land by itself, but whose head is contained in one that
 /// can, comes in with it. It gets no wave of its own.
-fn mark_covered(lives: &mut [Live]) {
+fn mark_covered(lives: &mut [Live], held: &BTreeSet<String>) {
     let mut found: Vec<(usize, String)> = Vec::new();
     for (i, n) in lives.iter().enumerate() {
         if n.kind == "gate" || n.done || !n.land || !n.superseded_by.is_empty() {
@@ -965,7 +985,7 @@ fn mark_covered(lives: &mut [Live]) {
             .filter(|c| {
                 c.kind != "gate"
                     && schedulable(c)
-                    && !on_open_branch(c, lives)
+                    && !held.contains(&c.id)
                     && inside(n, c)
                     && lands_on_trunk_of(c, n, lives)
             })
@@ -981,6 +1001,16 @@ fn mark_covered(lives: &mut [Live]) {
     }
 }
 
+/// The covers that do not land after all.
+fn held_covers(lives: &[Live]) -> Vec<String> {
+    lives
+        .iter()
+        .filter(|c| c.covered_by.is_empty() && !schedulable(c))
+        .filter(|c| lives.iter().any(|n| n.covered_by == c.id))
+        .map(|c| c.id.clone())
+        .collect()
+}
+
 fn cover_with(lives: &mut [Live], i: usize, cover: String, why: &str) {
     // The public report prints the notes of a public node.
     let secret = !lives[i].private && lives.iter().any(|n| n.id == cover && n.private);
@@ -990,15 +1020,16 @@ fn cover_with(lives: &mut [Live], i: usize, cover: String, why: &str) {
     lives[i].covered_by = cover;
 }
 
-/// A node that waits for a covered one can be inside the same cover. The cover
-/// then brings it in too: neither of the two can land before the other.
+/// A node that waits for a covered one can be inside the same cover, and so can
+/// the node that brings the waiting one in. The cover then brings it in too:
+/// neither of the two can land before the other.
 fn cover_followers(lives: &mut [Live], edges: &[(String, String, String)]) {
     loop {
         let found = edges.iter().find_map(|(from, to, _)| {
             let first = lives.iter().find(|n| n.id == *from)?;
             let cover = last_cover(first, lives);
-            let i = lives.iter().position(|n| n.id == *to)?;
-            let n = &lives[i];
+            let n = last_cover(lives.iter().find(|n| n.id == *to)?, lives);
+            let i = lives.iter().position(|other| other.id == n.id)?;
             (cover.id != first.id
                 && n.kind != "gate"
                 && schedulable(n)
@@ -1041,23 +1072,23 @@ fn base_node<'a>(n: &Live, lives: &'a [Live]) -> Option<&'a Live> {
     })
 }
 
-fn on_open_branch(n: &Live, lives: &[Live]) -> bool {
-    base_node(n, lives).is_some()
-}
-
-/// Whether landing `cover` brings `n` to where `n` was to go. They share the
-/// trunk, or the workspace says that the pull request of the base has ended. A
-/// base that merely differs may be a release branch that still wants `n`.
+/// Whether landing `cover` brings `n` to where `n` was to go: `cover` lands on
+/// the base of `n` or on one further down its stack, or the workspace says that
+/// the pull request of the last base has ended. A base that merely differs may
+/// be a release branch that still wants `n`.
 fn lands_on_trunk_of(cover: &Live, n: &Live, lives: &[Live]) -> bool {
+    let target = base_name(&cover.base_ref);
     let mut at = n;
     for _ in 0..lives.len() {
+        if is_base(&at.base_ref, target) {
+            return true;
+        }
         match base_node(at, lives) {
             Some(parent) => at = parent,
             None => break,
         }
     }
-    is_base(&at.base_ref, base_name(&cover.base_ref))
-        || matches!(at.base_pr_state.as_str(), "closed" | "merged")
+    matches!(at.base_pr_state.as_str(), "closed" | "merged") && base_node(cover, lives).is_none()
 }
 
 /// The node that brings a covered one in takes over its place in the order.
@@ -1066,18 +1097,26 @@ fn order_after_cover(lives: &[Live], edges: &mut Vec<(String, String, String)>) 
         return;
     }
     let node = |id: &str| lives.iter().find(|n| n.id == id);
+    let mut elsewhere: Vec<(String, String)> = Vec::new();
     for (from, to, kind) in std::mem::take(edges) {
         let (Some(old), Some(then)) = (node(&from), node(&to)) else {
             add_edge(edges, &from, &to, &kind);
             continue;
         };
         let (first, then) = (last_cover(old, lives), last_cover(then, lives));
-        // What the cover contains cannot wait for it.
         if first.id != old.id && inside(then, first) {
-            continue;
+            // What the cover contains cannot wait for it, except to land on a
+            // branch that the cover does not reach. The cover then goes first.
+            if lands_on_trunk_of(first, then, lives) {
+                continue;
+            }
+            elsewhere.push((then.id.clone(), first.id.clone()));
         }
         add_edge(edges, &first.id, &then.id, &kind);
     }
+    edges.retain(|(from, to, kind)| {
+        kind != "ancestry" || !elsewhere.iter().any(|(a, b)| a == from && b == to)
+    });
 }
 
 /// The node that `n` lands with. A cover can itself be inside a larger one.

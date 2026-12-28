@@ -10,7 +10,8 @@
 - `kitline land --merge` makes a merge commit for each branch in place of
   a squash, so that a forge marks each pull request as merged. It stops at
   the first conflict. After the conflict is resolved, the same command
-  goes on with the rest.
+  goes on with the rest. With `--push` it also pushes a merge made by
+  hand.
 - `kitline land --into BRANCH` lands on a side branch and leaves the trunk
   where it is.
 - A plan node that cannot land on its own base, but whose head is inside
@@ -29,6 +30,10 @@
 
 ### Fixed
 
+- The plan drops a cover that a pin or a contract holds, and takes the next open node that contains the head.
+  A trunk with a pull request of its own can be a cover.
+  A head inside a cover that lands on another branch waits for that cover when it needs something the cover brings in, and the cover of such a waiting head comes in with a larger cover.
+- `kitline land --merge` takes an annotated tag as the commit it names, and `--into` refuses a symbolic branch.
 - `kitline triage` keeps a landed branch in DROP when a later trunk commit
   changes the same lines, and moves it to REST when the trunk took the
   work back.
