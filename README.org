@@ -91,7 +91,7 @@ A node whose =base= is another node's branch lands in a later wave than that nod
 When it does not contain that branch's tip, the report adds a =restack:= line and a =restack= edge.
 A =base= written as a remote-tracking ref, such as =refs/remotes/origin/parent=, means the commit of that ref, so it adds no =restack= edge to the node of the local =parent=.
 A node that waits for a closed, refused, held, or superseded node, or for a crate that is not published, is in no wave. The report adds a =waits for:= line to it.
-A node that conflicts with its base, or whose base pull request is closed, can still have its whole head inside another open node that lands on the same trunk. The report then adds =covered by: ID= in place of the refusal. The covered node is in no wave, and what waited for it waits for =ID=. When the two bases differ, this needs =base_pr_state = "closed"= or ="merged"= on the node, because a release branch may still want the head.
+A node that conflicts with its base, or whose base pull request is closed, can still have its whole head inside another open node that lands on the same trunk. The report then adds =covered by: ID= in place of the refusal. The covered node is in no wave, and what waited for it waits for =ID=, or is covered too when =ID= contains it. When the two bases differ, this needs =base_pr_state = "closed"= or ="merged"= on the node, because a release branch may still want the head.
 A =Depends-on:= line in a commit message orders the node after each node whose whole id it names.
 A run file marks nodes that have already merged.
 =--tickets= is optional.

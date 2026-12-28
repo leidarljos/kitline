@@ -323,9 +323,12 @@ fn run(cli: &LandCli) -> Result<i32, String> {
     if cli.merge {
         branches = contained_first(&repo, branches);
     }
-    let (trunk, trunk_sha) = match &cli.into {
-        Some(into) => (into.clone(), open_side_branch(&repo, into, &cli.trunk)?),
-        None => (cli.trunk.clone(), resolve_trunk(&repo, &cli.trunk)?),
+    let (trunk, trunk_sha, missing) = match &cli.into {
+        Some(into) => {
+            let (sha, missing) = side_branch(&repo, into, &cli.trunk)?;
+            (into.clone(), sha, missing)
+        }
+        None => (cli.trunk.clone(), resolve_trunk(&repo, &cli.trunk)?, false),
     };
     let answers = match &cli.answers {
         Some(path) => load_answers(path)?,
@@ -344,6 +347,9 @@ fn run(cli: &LandCli) -> Result<i32, String> {
     )?;
     let timeout = Duration::from_secs(cli.check_timeout);
     let baseline = capture_baseline(cli, &session.wt, timeout)?;
+    if missing {
+        make_side_branch(&repo, &trunk, &trunk_sha)?;
+    }
     let mut ctx = Ctx {
         repo: repo.clone(),
         trunk: trunk.clone(),
@@ -435,26 +441,30 @@ fn contained_first(repo: &Path, branches: Vec<String>) -> Vec<String> {
     out
 }
 
-/// The tip of `into`, which is made at `trunk` when it does not exist.
-fn open_side_branch(repo: &Path, into: &str, trunk: &str) -> Result<String, String> {
+/// The tip of `into`, or the tip of `trunk` and true when `into` does not exist.
+fn side_branch(repo: &Path, into: &str, trunk: &str) -> Result<(String, bool), String> {
     validate_trunk(into).map_err(|e| format!("--into: {e}"))?;
     if let Ok(sha) = resolve_trunk(repo, into) {
-        return Ok(sha);
+        return Ok((sha, false));
     }
     let start = resolve_trunk(repo, trunk).or_else(|err| {
         crate::gitutil::rev(repo, &format!("refs/remotes/{trunk}"))
             .filter(|sha| is_oid(sha))
             .ok_or(err)
     })?;
+    Ok((start, true))
+}
+
+fn make_side_branch(repo: &Path, into: &str, start: &str) -> Result<(), String> {
     // An empty old value makes git refuse a branch that appeared meanwhile.
-    let made = plain_git(repo, &["update-ref", &trunk_ref(into), &start, ""]);
+    let made = plain_git(repo, &["update-ref", &trunk_ref(into), start, ""]);
     if made.status != 0 {
         return Err(format!(
             "--into: {}",
             first_line(&made.stderr, &made.stdout)
         ));
     }
-    Ok(start)
+    Ok(())
 }
 
 fn selected_branches(cli: &LandCli) -> Result<Vec<String>, String> {

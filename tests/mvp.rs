@@ -4499,6 +4499,98 @@ fn head_inside_a_pull_request_that_lands_is_covered_by_it() {
 }
 
 #[test]
+fn stack_whose_cover_contains_the_follow_up_has_no_cycle() {
+    let root = tmp();
+    let app = joined_pull_request(&root);
+    // `all` holds `old`, `next` on top of it, and `tip` on top of that.
+    checkout(&app, "next");
+    branch_new(&app, "tip");
+    write_file(&app, "tip.txt", "tip\n");
+    commit_all(&app, "tip");
+    git(&app, &["checkout", "-qb", "all"]);
+    git(&app, &["merge", "-q", "-s", "ours", "develop"]);
+    write_file(&app, "all.txt", "all\n");
+    commit_all(&app, "all");
+    checkout(&app, "develop");
+
+    let old = node("old", "app", "develop", "old");
+    let next = node("next", "app", "old", "next");
+    let tip = node("tip", "app", "next", "tip");
+    let all = node("all", "app", "develop", "all");
+    let out = plan(&root, &format!("{old}{next}{tip}{all}"), &["--strict"]);
+    assert_eq!(out.code, 0, "{}", out.report);
+    not_has(&out.report, "cycle");
+    has(&out.report, "wave 1: all\n");
+    has(&out.report, "waves: 1 ");
+    has(
+        &out.report,
+        "covered by: all contains this head (and one that it waits for)\n",
+    );
+
+    // A held follow-up holds the cover up, and makes no cycle either.
+    for held in ["land = false", "lease = \"HEAD~1\"", "fix = true"] {
+        let next = format!("{}\n{held}\n\n", next.trim_end());
+        let out = plan(&root, &format!("{old}{next}{tip}{all}"), &[]);
+        assert_ne!(out.code, 3, "{held}: {}", out.report);
+        not_has(&out.report, "cycle");
+        has(&out.report, "waits for: next (");
+    }
+
+    // Based on the trunk, but declared to come after `old`.
+    let next = format!(
+        "{}\nneeds = [\"old\"]\n\n",
+        node("next", "app", "develop", "tip").trim_end()
+    );
+    let out = plan(&root, &format!("{old}{next}{all}"), &[]);
+    assert_eq!(out.code, 0, "{}", out.report);
+    has(&out.report, "wave 1: all\n");
+    has(&out.report, "waves: 1 ");
+}
+
+#[test]
+fn trunk_of_origin_is_the_trunk_for_a_covered_node() {
+    let root = tmp();
+    let app = joined_pull_request(&root);
+    git(
+        &app,
+        &["update-ref", "refs/remotes/origin/develop", "develop"],
+    );
+    git(&app, &["update-ref", "refs/remotes/origin/join", "join"]);
+    for (old, join) in [
+        ("origin/develop", "develop"),
+        ("develop", "origin/develop"),
+        ("refs/remotes/origin/develop", "refs/heads/develop"),
+    ] {
+        let ws = node("old", "app", old, "old") + &node("join", "app", join, "join");
+        let out = plan(&root, &ws, &[]);
+        has(&out.report, "covered by: join contains this head");
+        has(&out.report, "wave 1: join\n");
+    }
+
+    // A node that brings the trunk itself to origin is no stack below `join`.
+    let trunk = node("trunk", "app", "origin/develop", "develop");
+    let ws = node("old", "app", "origin/develop", "old")
+        + &node("join", "app", "origin/develop", "join")
+        + &trunk;
+    has(
+        &plan(&root, &ws, &[]).report,
+        "covered by: join contains this head",
+    );
+
+    // `join` lands on the branch of an open node, also when origin names it.
+    let mid = node("mid", "app", "develop", "develop-2");
+    git(&app, &["branch", "develop-2", "develop"]);
+    git(
+        &app,
+        &["update-ref", "refs/remotes/origin/develop-2", "develop"],
+    );
+    let ws = node("old", "app", "develop-2", "old")
+        + &node("join", "app", "origin/develop-2", "join")
+        + &mid;
+    not_has(&plan(&root, &ws, &[]).report, "covered by: ");
+}
+
+#[test]
 fn head_for_another_trunk_is_not_covered() {
     let root = tmp();
     let app = joined_pull_request(&root);
@@ -4536,6 +4628,40 @@ fn public_report_does_not_name_the_private_node_waited_for() {
     let public = fs::read_to_string(root.join("out.public.org")).unwrap();
     has(&public, "waits for: a private node\n");
     not_has(&public, "secret");
+}
+
+#[test]
+fn public_report_names_no_private_repository() {
+    let root = tmp();
+    for repo in ["shop", "vault"] {
+        let dir = init(&root, repo);
+        branch_new(&dir, "fix/a");
+        git(&dir, &["commit", "--allow-empty", "-qm", "a"]);
+    }
+    let ws = format!(
+        "manual = [\"tell the owners of vault and vault-docs\"]\n\n{}\n{}\nprivate = true\n",
+        node("shop-1", "shop", "develop", "fix/a"),
+        node("vault-1", "vault", "develop", "fix/a").trim_end(),
+    );
+    let out = plan(&root, &ws, &["--public"]);
+    assert_eq!(out.code, 0, "{}", out.report);
+    has(&out.report, "batch 1 unordered: shop-1, vault-1\n");
+    has(
+        &out.report,
+        "manual: tell the owners of vault and vault-docs\n",
+    );
+    let public = fs::read_to_string(root.join("out.public.org")).unwrap();
+    has(&public, "batch 1 unordered: shop-1\n");
+    has(
+        &public,
+        "manual: tell the owners of (private) and vault-docs\n",
+    );
+    not_has(&public, "vault-1");
+
+    let ws = ws.replace("id = \"shop-1\"", "id = \"shop-1\"\nprivate = true");
+    plan(&root, &ws, &["--public"]);
+    let public = fs::read_to_string(root.join("out.public.org")).unwrap();
+    not_has(&public, "* Batches");
 }
 
 #[test]
