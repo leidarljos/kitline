@@ -653,7 +653,7 @@ fn land_one(ctx: &mut Ctx<'_>, wt: &Path, branch: &str) -> Row {
     if ctx.merge && crate::gitutil::is_ancestor(&ctx.repo, &sha, &ctx.trunk_sha) {
         let mut detail = format!("already on {}", trunk_short(&ctx.trunk));
         // A merge by hand is on the local branch only.
-        if ctx.push && !on_remote(ctx, &sha) {
+        if ctx.push && !on_remote(ctx, wt, &sha) {
             let tip = ctx.trunk_sha.clone();
             if let Some(stopped) = push_verified(ctx, wt, branch, &tip, &tip) {
                 return stopped;
@@ -1536,10 +1536,21 @@ fn push_verified(ctx: &Ctx<'_>, wt: &Path, branch: &str, before: &str, after: &s
     }
 }
 
-/// Whether the remote branch contains `sha`, as far as this clone can tell.
-fn on_remote(ctx: &Ctx<'_>, sha: &str) -> bool {
-    remote_tip(&ctx.repo, &ctx.remote, &ctx.trunk)
-        .is_some_and(|tip| crate::gitutil::is_ancestor(&ctx.repo, sha, &tip))
+/// Whether the remote branch contains `sha`. Its tip is fetched when this clone
+/// does not have it, because someone else can have pushed on top of `sha`.
+fn on_remote(ctx: &Ctx<'_>, wt: &Path, sha: &str) -> bool {
+    let Some(tip) = remote_tip(&ctx.repo, &ctx.remote, &ctx.trunk) else {
+        return false;
+    };
+    let commit = format!("{tip}^{{commit}}");
+    if plain_git(wt, &["cat-file", "-e", &commit]).status != 0 {
+        let from = trunk_ref(&ctx.trunk);
+        let args = ["fetch", "-q", "--no-tags", "--", &ctx.remote, &from];
+        if writing_git(wt, &args).status != 0 {
+            return false;
+        }
+    }
+    plain_git(wt, &["merge-base", "--is-ancestor", sha, &tip]).status == 0
 }
 
 fn advance_trunk(ctx: &Ctx<'_>, before: &str, after: &str) -> Result<(), String> {
