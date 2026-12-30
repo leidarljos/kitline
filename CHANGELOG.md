@@ -21,7 +21,7 @@
 
 ### Changed
 
-- The `capnp` crate is 0.28.7. `crates/kitline-core/src/kitline_capnp.rs` is
+- The `capnp` crate is 0.28.8. `crates/kitline-core/src/kitline_capnp.rs` is
   regenerated from `schema/kitline.capnp` with capnpc 0.28.5 and capnp 1.5.0.
   The schema is unchanged, so the wire format is unchanged. capnp 0.28 passes
   the capability table into `imbue` directly and has no `CapTableReader` or
